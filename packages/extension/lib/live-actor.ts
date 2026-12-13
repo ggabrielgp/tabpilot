@@ -1,0 +1,875 @@
+import {
+  httpUrlProblem,
+  type BridgeErrorCode,
+  type LiveAction,
+  type Locator,
+  type Step,
+  type Target,
+} from "@tabpilot/shared";
+import { getStrings, normalizeLocale, type Locale } from "./i18n.js";
+import { isVisible, normalize, resolveTarget } from "./locate.js";
+import { buildTarget } from "./locator-builder.js";
+import { createLiveOverlay, type LiveOverlay } from "./live-overlay.js";
+import {
+  createRefRegistry,
+  isPasswordInput,
+  isTabPilotUi,
+  takeSnapshot,
+  visiblePageText,
+  type PageSnapshot,
+  type SnapshotOptions,
+} from "./live-snapshot.js";
+
+/**
+ * Live page batch actor (S1, S2, S3, S4).
+ * Pure DOM TypeScript: owns a RefRegistry and LiveOverlay, executes multi-step
+ * batches with visual feedback, reactive SPA DOM-settle, live step tracing,
+ * Pause/Takeover, password refusal, and goto handoff.
+ */
+
+export type LiveActionInput = LiveAction;
+
+export interface BatchStepInfo {
+  index: number;
+  op: LiveActionInput["op"];
+  locatorsTried: Locator[];
+}
+
+export interface BatchSuccess {
+  ok: true;
+  completedSteps: number;
+  navigateTo?: string;
+  nextIndex?: number;
+  remainingActions?: LiveActionInput[];
+  snapshot?: PageSnapshot;
+  recordedSteps?: Step[];
+}
+
+export interface BatchFailure {
+  ok: false;
+  code: BridgeErrorCode;
+  message: string;
+  completedSteps: number;
+  paused?: true;
+  step?: BatchStepInfo;
+  recordedSteps?: Step[];
+}
+
+export type BatchResult = BatchSuccess | BatchFailure;
+
+export type HumanWaitResult =
+  | { ok: true; resumed: true; url: string; title: string }
+  | { ok: false; code: "timeout"; message: string };
+
+export interface LiveActorOptions {
+  animationMs?: number;
+  pollMs?: number;
+  locale?: Locale;
+  settleQuietMs?: number;
+  settleMaxMs?: number;
+}
+
+export interface RunBatchOptions {
+  visual?: boolean;
+  snapshotAfter?: boolean;
+  onGoto?: (url: string) => Promise<void>;
+}
+
+export interface LiveActor {
+  snapshot(opts?: SnapshotOptions): PageSnapshot;
+  setLocale(locale: Locale): void;
+  setStandby(text?: string): void;
+  hideOverlay(): void;
+  startHandoff(reason: string, onResume?: () => void): void;
+  pause(): void;
+  isPaused(): boolean;
+  waitForHuman(reason: string, timeoutMs?: number): Promise<HumanWaitResult>;
+  resumeHuman(): void;
+  runBatch(actions: LiveActionInput[], options?: RunBatchOptions): Promise<BatchResult>;
+  destroy(): void;
+}
+
+const DEFAULT_SCROLL_AMOUNT = 500;
+const DEFAULT_WAIT_FOR_TIMEOUT_MS = 5_000;
+const DEFAULT_POLL_MS = 50;
+const DEFAULT_SETTLE_QUIET_MS = 150;
+const DEFAULT_SETTLE_MAX_MS = 1_200;
+const NON_FILLABLE_INPUT_TYPES = new Set([
+  "button",
+  "submit",
+  "reset",
+  "image",
+  "checkbox",
+  "radio",
+  "file",
+  "hidden",
+]);
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function isDisabled(el: Element): boolean {
+  return (el as HTMLButtonElement).disabled === true || el.getAttribute("aria-disabled") === "true";
+}
+
+function isEditableContent(el: Element): boolean {
+  const attr = el.getAttribute("contenteditable");
+  if ((el as HTMLElement).isContentEditable) return true;
+  if (attr === null) return false;
+  const normalized = attr.trim().toLowerCase();
+  return normalized === "" || normalized === "true";
+}
+
+function dispatchEvent(el: Element, type: string) {
+  const view = el.ownerDocument.defaultView!;
+  el.dispatchEvent(new view.Event(type, { bubbles: true }));
+}
+
+/** Sets value with the prototype setter so React/Vue input trackers observe the update. */
+function setNativeValue(el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement, value: string) {
+  const proto = Object.getPrototypeOf(el);
+  const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+  if (setter) setter.call(el, value);
+  else el.value = value;
+}
+
+function isOverlayNode(node: Node | null): boolean {
+  if (!node) return false;
+  if (node.nodeType === 1) return isTabPilotUi(node as Element);
+  if (node.parentElement) return isTabPilotUi(node.parentElement);
+  return false;
+}
+
+function isNonOverlayMutation(record: MutationRecord): boolean {
+  if (isOverlayNode(record.target)) return false;
+  if (record.type === "childList") {
+    const changed = [...Array.from(record.addedNodes), ...Array.from(record.removedNodes)];
+    if (changed.length > 0 && changed.every(isOverlayNode)) return false;
+  }
+  return true;
+}
+
+interface DomSettler {
+  wait(): Promise<void>;
+  cancel(): void;
+}
+
+const NOOP_SETTLER: DomSettler = {
+  wait: () => Promise.resolve(),
+  cancel: () => {},
+};
+
+/**
+ * Reactive SPA DOM-settle observer (S1): attaches BEFORE click / Enter fires,
+ * ignores mutations inside `[data-tabpilot-ui="true"]`, resolves once mutations
+ * stay quiet for `quietMs` (or immediately after `quietMs` if none occur),
+ * capped strictly at `maxMs`.
+ */
+function createDomSettler(
+  doc: Document,
+  quietMs: number,
+  maxMs: number,
+  activeCancels: Set<() => void>,
+): DomSettler {
+  if (quietMs <= 0 || maxMs <= 0) return NOOP_SETTLER;
+  const root = doc.body ?? doc.documentElement;
+  const ObserverCtor = doc.defaultView?.MutationObserver ?? globalThis.MutationObserver;
+  if (!root || typeof ObserverCtor !== "function") return NOOP_SETTLER;
+
+  let done = false;
+  let waiting = false;
+  let quietTimer: ReturnType<typeof setTimeout> | null = null;
+  let maxTimer: ReturnType<typeof setTimeout> | null = null;
+  let resolveWait: (() => void) | null = null;
+
+  const finish = () => {
+    if (done) return;
+    done = true;
+    activeCancels.delete(finish);
+    observer.disconnect();
+    if (quietTimer !== null) {
+      clearTimeout(quietTimer);
+      quietTimer = null;
+    }
+    if (maxTimer !== null) {
+      clearTimeout(maxTimer);
+      maxTimer = null;
+    }
+    const resolve = resolveWait;
+    resolveWait = null;
+    resolve?.();
+  };
+
+  const resetQuietTimer = () => {
+    if (done || !waiting) return;
+    if (quietTimer !== null) clearTimeout(quietTimer);
+    quietTimer = setTimeout(finish, quietMs);
+  };
+
+  const observer = new ObserverCtor((records) => {
+    if (done) return;
+    if (records.some(isNonOverlayMutation)) {
+      resetQuietTimer();
+    }
+  });
+
+  observer.observe(root, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    characterData: true,
+  });
+  activeCancels.add(finish);
+
+  return {
+    wait(): Promise<void> {
+      if (done) return Promise.resolve();
+      waiting = true;
+      return new Promise((resolve) => {
+        resolveWait = resolve;
+        maxTimer = setTimeout(finish, maxMs);
+        resetQuietTimer();
+      });
+    },
+    cancel: finish,
+  };
+}
+
+export function createLiveActor(doc: Document, options: LiveActorOptions = {}): LiveActor {
+  const pollMs = options.pollMs ?? DEFAULT_POLL_MS;
+  const settleQuietMs =
+    options.settleQuietMs !== undefined
+      ? Math.max(0, options.settleQuietMs)
+      : options.animationMs === 0
+        ? 0
+        : DEFAULT_SETTLE_QUIET_MS;
+  const settleMaxMs =
+    options.settleMaxMs !== undefined
+      ? Math.max(0, options.settleMaxMs)
+      : options.animationMs === 0
+        ? 0
+        : DEFAULT_SETTLE_MAX_MS;
+
+  let locale: Locale = normalizeLocale(options.locale);
+  const registry = createRefRegistry();
+  const activeSettleCancels = new Set<() => void>();
+  let paused = false;
+  let bannerHandoffActive = false;
+
+  const cancelActiveSettles = () => {
+    for (const cancel of Array.from(activeSettleCancels)) {
+      cancel();
+    }
+    activeSettleCancels.clear();
+  };
+
+  const overlay: LiveOverlay = createLiveOverlay(doc, {
+    animationMs: options.animationMs,
+    locale,
+    onPause: () => {
+      paused = true;
+      bannerHandoffActive = false;
+      cancelActiveSettles();
+      overlay.hide();
+    },
+  });
+
+  const dismissBannerHandoff = () => {
+    if (!bannerHandoffActive) return;
+    bannerHandoffActive = false;
+    overlay.hideHandoff();
+  };
+
+  const pausedFailure = (completedSteps: number, recordedSteps: Step[]): BatchFailure => ({
+    ok: false,
+    code: "paused_by_user",
+    paused: true,
+    completedSteps,
+    message: "Paused by user — waiting for human takeover",
+    recordedSteps,
+  });
+
+  const stepFailure = (
+    index: number,
+    op: LiveActionInput["op"],
+    completedSteps: number,
+    message: string,
+    locatorsTried: Locator[] = [],
+    code: BridgeErrorCode = "step_failed",
+    recordedSteps: Step[] = [],
+  ): BatchFailure => ({
+    ok: false,
+    code,
+    completedSteps,
+    step: { index, op, locatorsTried },
+    message,
+    recordedSteps,
+  });
+
+  type ResolveResult =
+    | { ok: true; element: Element; locatorsTried: Locator[] }
+    | { ok: false; failure: BatchFailure };
+
+  const resolveActionElement = (
+    index: number,
+    op: LiveActionInput["op"],
+    completedSteps: number,
+    recordedSteps: Step[],
+    ref?: string,
+    target?: Target,
+  ): ResolveResult => {
+    if (ref !== undefined) {
+      const el = registry.get(ref);
+      if (!el) {
+        return {
+          ok: false,
+          failure: stepFailure(
+            index,
+            op,
+            completedSteps,
+            `element ref ${ref} is no longer on the page; take a fresh snapshot`,
+            [],
+            "step_failed",
+            recordedSteps,
+          ),
+        };
+      }
+      return { ok: true, element: el, locatorsTried: [] };
+    }
+    if (target !== undefined) {
+      const found = resolveTarget(doc, target);
+      if (!found || isTabPilotUi(found.element)) {
+        return {
+          ok: false,
+          failure: stepFailure(
+            index,
+            op,
+            completedSteps,
+            "no element matched target",
+            target.locators,
+            "step_failed",
+            recordedSteps,
+          ),
+        };
+      }
+      return { ok: true, element: found.element, locatorsTried: found.tried };
+    }
+    return {
+      ok: false,
+      failure: stepFailure(index, op, completedSteps, `${op} requires a ref or target`, [], "step_failed", recordedSteps),
+    };
+  };
+
+  return {
+    snapshot(opts?: SnapshotOptions): PageSnapshot {
+      dismissBannerHandoff();
+      return takeSnapshot(doc, registry, opts);
+    },
+
+    setLocale(nextLocale: Locale): void {
+      locale = normalizeLocale(nextLocale);
+      overlay.setLocale(locale);
+    },
+
+    setStandby(text?: string): void {
+      overlay.setStandby(text);
+    },
+
+    hideOverlay(): void {
+      bannerHandoffActive = false;
+      overlay.hide();
+    },
+
+    startHandoff(reason: string, onResume?: () => void): void {
+      bannerHandoffActive = true;
+      overlay.showHandoffBanner(reason, () => {
+        bannerHandoffActive = false;
+        onResume?.();
+      });
+    },
+
+    pause(): void {
+      paused = true;
+      bannerHandoffActive = false;
+      cancelActiveSettles();
+      overlay.hide();
+    },
+
+    isPaused(): boolean {
+      return paused;
+    },
+
+    resumeHuman(): void {
+      bannerHandoffActive = false;
+      overlay.resumeHandoff();
+    },
+
+    async waitForHuman(reason: string, timeoutMs?: number): Promise<HumanWaitResult> {
+      const handoffPromise = overlay.showHandoff(reason).then(
+        (): HumanWaitResult => ({
+          ok: true,
+          resumed: true,
+          url: doc.location?.href ?? "",
+          title: doc.title ?? "",
+        }),
+      );
+
+      if (timeoutMs === undefined || timeoutMs <= 0) {
+        return handoffPromise;
+      }
+
+      let timerId: ReturnType<typeof setTimeout> | undefined;
+      const timeoutPromise = new Promise<HumanWaitResult>((resolve) => {
+        timerId = setTimeout(() => {
+          overlay.hideHandoff();
+          resolve({
+            ok: false,
+            code: "timeout",
+            message: `Timed out waiting for human after ${timeoutMs} ms`,
+          });
+        }, timeoutMs);
+      });
+
+      const result = await Promise.race([handoffPromise, timeoutPromise]);
+      if (timerId !== undefined) clearTimeout(timerId);
+      return result;
+    },
+
+    async runBatch(actions: LiveActionInput[], runOptions: RunBatchOptions = {}): Promise<BatchResult> {
+      paused = false;
+      dismissBannerHandoff();
+      const visual = runOptions.visual !== false;
+      const snapshotAfter = runOptions.snapshotAfter !== false;
+      let completedSteps = 0;
+      const recordedSteps: Step[] = [];
+
+      try {
+        for (let index = 0; index < actions.length; index++) {
+          if (paused) return pausedFailure(completedSteps, recordedSteps);
+          const action = actions[index]!;
+          if (visual) {
+            const detail = action.op === "press" ? action.key : undefined;
+            overlay.showStatus(getStrings(locale).stepLabel(index + 1, actions.length, action.op, detail));
+          }
+
+          switch (action.op) {
+            case "goto": {
+              const problem = httpUrlProblem(action.url);
+              if (problem) {
+                return stepFailure(index, "goto", completedSteps, problem, [], "invalid_request", recordedSteps);
+              }
+              if (runOptions.onGoto) {
+                await runOptions.onGoto(action.url);
+                recordedSteps.push({ op: "goto", url: action.url });
+                completedSteps++;
+                break;
+              }
+              return {
+                ok: true,
+                completedSteps,
+                navigateTo: action.url,
+                nextIndex: index + 1,
+                remainingActions: actions.slice(index + 1),
+                recordedSteps,
+              };
+            }
+
+            case "fill": {
+              const resolved = resolveActionElement(
+                index,
+                "fill",
+                completedSteps,
+                recordedSteps,
+                action.ref,
+                action.target,
+              );
+              if (!resolved.ok) return resolved.failure;
+              const el = resolved.element;
+
+              // Security (S4): never fill, mutate, or record password inputs
+              if (isPasswordInput(el)) {
+                return stepFailure(
+                  index,
+                  "fill",
+                  completedSteps,
+                  "Refused to fill password field; call browser_wait_for_human so the user can enter credentials directly.",
+                  resolved.locatorsTried,
+                  "handoff_required",
+                  recordedSteps,
+                );
+              }
+
+              const view = doc.defaultView!;
+              const isTextControl =
+                (el instanceof view.HTMLInputElement &&
+                  !NON_FILLABLE_INPUT_TYPES.has((el.getAttribute("type") ?? "text").trim().toLowerCase())) ||
+                el instanceof view.HTMLTextAreaElement;
+              const editable = isEditableContent(el);
+
+              if (!isTextControl && !editable) {
+                return stepFailure(
+                  index,
+                  "fill",
+                  completedSteps,
+                  "target element cannot be filled",
+                  resolved.locatorsTried,
+                  "step_failed",
+                  recordedSteps,
+                );
+              }
+              if (isDisabled(el) || (el as HTMLInputElement).readOnly) {
+                return stepFailure(
+                  index,
+                  "fill",
+                  completedSteps,
+                  "target element is disabled or read-only",
+                  resolved.locatorsTried,
+                  "step_failed",
+                  recordedSteps,
+                );
+              }
+
+              if (visual) {
+                await overlay.moveTo(el);
+                overlay.highlight(el);
+                if (paused) return pausedFailure(completedSteps, recordedSteps);
+              }
+
+              const recordedTarget = buildTarget(el, doc);
+              (el as HTMLElement).focus?.();
+              if (isTextControl) {
+                setNativeValue(el as HTMLInputElement | HTMLTextAreaElement, action.value);
+              } else {
+                el.textContent = action.value;
+              }
+              dispatchEvent(el, "input");
+              dispatchEvent(el, "change");
+              if (!isPasswordInput(el)) {
+                recordedSteps.push({ op: "fill", target: recordedTarget, value: action.value });
+              }
+              completedSteps++;
+              break;
+            }
+
+            case "select": {
+              const resolved = resolveActionElement(
+                index,
+                "select",
+                completedSteps,
+                recordedSteps,
+                action.ref,
+                action.target,
+              );
+              if (!resolved.ok) return resolved.failure;
+              const el = resolved.element;
+              const view = doc.defaultView!;
+              if (!(el instanceof view.HTMLSelectElement)) {
+                return stepFailure(
+                  index,
+                  "select",
+                  completedSteps,
+                  "target element cannot be selected",
+                  resolved.locatorsTried,
+                  "step_failed",
+                  recordedSteps,
+                );
+              }
+              if (isDisabled(el)) {
+                return stepFailure(
+                  index,
+                  "select",
+                  completedSteps,
+                  "target element is disabled",
+                  resolved.locatorsTried,
+                  "step_failed",
+                  recordedSteps,
+                );
+              }
+              const options = Array.from(el.options);
+              const option =
+                options.find((o) => o.value === action.value) ??
+                options.find(
+                  (o) => normalize(o.textContent ?? "").toLowerCase() === normalize(action.value).toLowerCase(),
+                );
+              if (!option) {
+                return stepFailure(
+                  index,
+                  "select",
+                  completedSteps,
+                  `no option ${JSON.stringify(action.value)} in target select`,
+                  resolved.locatorsTried,
+                  "step_failed",
+                  recordedSteps,
+                );
+              }
+
+              if (visual) {
+                await overlay.moveTo(el);
+                overlay.highlight(el);
+                if (paused) return pausedFailure(completedSteps, recordedSteps);
+              }
+
+              const recordedTarget = buildTarget(el, doc);
+              el.focus?.();
+              setNativeValue(el, option.value);
+              dispatchEvent(el, "input");
+              dispatchEvent(el, "change");
+              recordedSteps.push({ op: "select", target: recordedTarget, value: action.value });
+              completedSteps++;
+              break;
+            }
+
+            case "click": {
+              const resolved = resolveActionElement(
+                index,
+                "click",
+                completedSteps,
+                recordedSteps,
+                action.ref,
+                action.target,
+              );
+              if (!resolved.ok) return resolved.failure;
+              const el = resolved.element;
+              if (isDisabled(el)) {
+                return stepFailure(
+                  index,
+                  "click",
+                  completedSteps,
+                  "target element is disabled",
+                  resolved.locatorsTried,
+                  "step_failed",
+                  recordedSteps,
+                );
+              }
+
+              if (visual) {
+                const ownRect = el.getBoundingClientRect();
+                const visualTarget =
+                  ownRect.width > 0 || ownRect.height > 0
+                    ? el
+                    : (el.closest("label") ?? el.parentElement ?? el);
+                await overlay.moveTo(visualTarget);
+                overlay.highlight(visualTarget);
+                if (paused) return pausedFailure(completedSteps, recordedSteps);
+                await overlay.pulseClick(visualTarget);
+              }
+
+              // Capture multi-locator target before click in case SPA unmounts the element immediately
+              const recordedTarget = buildTarget(el, doc);
+              const shouldSettle = index < actions.length - 1 || snapshotAfter;
+              const settler = shouldSettle
+                ? createDomSettler(doc, settleQuietMs, settleMaxMs, activeSettleCancels)
+                : NOOP_SETTLER;
+
+              const view = doc.defaultView!;
+              (el as HTMLElement).scrollIntoView?.({ block: "center" });
+              const Pointer = view.PointerEvent ?? view.MouseEvent;
+              const init = { bubbles: true, cancelable: true, composed: true, view };
+              el.dispatchEvent(new Pointer("pointerdown", init));
+              el.dispatchEvent(new view.MouseEvent("mousedown", init));
+              el.dispatchEvent(new Pointer("pointerup", init));
+              el.dispatchEvent(new view.MouseEvent("mouseup", init));
+              (el as HTMLElement).click();
+              recordedSteps.push({ op: "click", target: recordedTarget });
+              completedSteps++;
+
+              if (paused) {
+                settler.cancel();
+                return pausedFailure(completedSteps, recordedSteps);
+              }
+              await settler.wait();
+              break;
+            }
+
+            case "press": {
+              let targetEl: Element | null = null;
+              if (action.ref !== undefined || action.target !== undefined) {
+                const resolved = resolveActionElement(
+                  index,
+                  "press",
+                  completedSteps,
+                  recordedSteps,
+                  action.ref,
+                  action.target,
+                );
+                if (!resolved.ok) return resolved.failure;
+                targetEl = resolved.element;
+                if (visual) {
+                  await overlay.moveTo(targetEl);
+                  overlay.highlight(targetEl);
+                  if (paused) return pausedFailure(completedSteps, recordedSteps);
+                }
+                (targetEl as HTMLElement).focus?.();
+              } else {
+                targetEl = doc.activeElement ?? doc.body ?? doc.documentElement;
+              }
+
+              if (!targetEl) {
+                return stepFailure(
+                  index,
+                  "press",
+                  completedSteps,
+                  "no active element available for key press",
+                  [],
+                  "step_failed",
+                  recordedSteps,
+                );
+              }
+
+              const shouldSettle = action.key === "Enter" && (index < actions.length - 1 || snapshotAfter);
+              const settler = shouldSettle
+                ? createDomSettler(doc, settleQuietMs, settleMaxMs, activeSettleCancels)
+                : NOOP_SETTLER;
+
+              const view = doc.defaultView!;
+              const keyInit = { key: action.key, bubbles: true, cancelable: true, view };
+              const keyDown = new view.KeyboardEvent("keydown", keyInit);
+              targetEl.dispatchEvent(keyDown);
+              targetEl.dispatchEvent(new view.KeyboardEvent("keypress", keyInit));
+              targetEl.dispatchEvent(new view.KeyboardEvent("keyup", keyInit));
+
+              if (action.key === "Enter" && !keyDown.defaultPrevented) {
+                const form = (targetEl as HTMLInputElement).form ?? targetEl.closest?.("form");
+                if (form) {
+                  try {
+                    if (typeof form.requestSubmit === "function") {
+                      form.requestSubmit();
+                    } else {
+                      form.dispatchEvent(new view.Event("submit", { bubbles: true, cancelable: true }));
+                    }
+                  } catch {
+                    form.dispatchEvent(new view.Event("submit", { bubbles: true, cancelable: true }));
+                  }
+                }
+              }
+
+              completedSteps++;
+              if (paused) {
+                settler.cancel();
+                return pausedFailure(completedSteps, recordedSteps);
+              }
+              await settler.wait();
+              break;
+            }
+
+            case "scroll": {
+              const amount = action.amount ?? DEFAULT_SCROLL_AMOUNT;
+              if (action.ref !== undefined) {
+                const resolved = resolveActionElement(index, "scroll", completedSteps, recordedSteps, action.ref);
+                if (!resolved.ok) return resolved.failure;
+                const el = resolved.element as HTMLElement;
+                el.scrollIntoView?.({ block: "center" });
+                if (el.scrollHeight > el.clientHeight) {
+                  if (action.direction === "down") el.scrollBy?.(0, amount);
+                  else if (action.direction === "up") el.scrollBy?.(0, -amount);
+                  else if (action.direction === "top") el.scrollTo?.(0, 0);
+                  else if (action.direction === "bottom") el.scrollTo?.(0, el.scrollHeight);
+                }
+              } else {
+                const view = doc.defaultView;
+                if (view) {
+                  if (action.direction === "down") view.scrollBy?.(0, amount);
+                  else if (action.direction === "up") view.scrollBy?.(0, -amount);
+                  else if (action.direction === "top") view.scrollTo?.(0, 0);
+                  else if (action.direction === "bottom") {
+                    const maxHeight = doc.documentElement?.scrollHeight ?? doc.body?.scrollHeight ?? 100_000;
+                    view.scrollTo?.(0, maxHeight);
+                  }
+                }
+              }
+              completedSteps++;
+              break;
+            }
+
+            case "waitFor": {
+              const timeoutMs = action.timeoutMs ?? DEFAULT_WAIT_FOR_TIMEOUT_MS;
+              const deadline = Date.now() + timeoutMs;
+              const needle = action.text ? normalize(action.text).toLowerCase() : null;
+
+              const matchNow = (): { matched: true; element?: Element } | { matched: false } => {
+                if (action.ref !== undefined) {
+                  const el = registry.get(action.ref);
+                  if (!el || isTabPilotUi(el) || !isVisible(el)) return { matched: false };
+                  if (needle && !normalize(visiblePageText(el)).toLowerCase().includes(needle)) {
+                    return { matched: false };
+                  }
+                  return { matched: true, element: el };
+                }
+                if (action.target !== undefined) {
+                  const found = resolveTarget(doc, action.target);
+                  if (!found || isTabPilotUi(found.element)) return { matched: false };
+                  if (needle && !normalize(visiblePageText(found.element)).toLowerCase().includes(needle)) {
+                    return { matched: false };
+                  }
+                  return { matched: true, element: found.element };
+                }
+                if (needle) {
+                  const root = doc.body ?? doc.documentElement;
+                  const ok = root ? normalize(visiblePageText(root)).toLowerCase().includes(needle) : false;
+                  return ok ? { matched: true } : { matched: false };
+                }
+                return { matched: false };
+              };
+
+              let matched = false;
+              let matchedElement: Element | undefined;
+              for (;;) {
+                if (paused) return pausedFailure(completedSteps, recordedSteps);
+                const check = matchNow();
+                if (check.matched) {
+                  matched = true;
+                  matchedElement = check.element;
+                  break;
+                }
+                if (Date.now() >= deadline) break;
+                await sleep(Math.min(pollMs, Math.max(0, deadline - Date.now())));
+              }
+
+              if (!matched) {
+                return stepFailure(
+                  index,
+                  "waitFor",
+                  completedSteps,
+                  `waitFor condition was not satisfied within ${timeoutMs} ms`,
+                  action.target?.locators ?? [],
+                  "step_failed",
+                  recordedSteps,
+                );
+              }
+              if (matchedElement) {
+                recordedSteps.push({
+                  op: "waitFor",
+                  target: buildTarget(matchedElement, doc),
+                  ...(action.timeoutMs !== undefined ? { timeoutMs: action.timeoutMs } : {}),
+                });
+              }
+              completedSteps++;
+              break;
+            }
+          }
+        }
+
+        if (visual) {
+          if (paused) overlay.hide();
+          else overlay.setStandby();
+        }
+
+        const result: BatchSuccess = { ok: true, completedSteps, recordedSteps };
+        if (snapshotAfter) {
+          result.snapshot = takeSnapshot(doc, registry);
+        }
+        return result;
+      } finally {
+        if (visual) {
+          if (paused) overlay.hide();
+          else overlay.setStandby();
+        }
+      }
+    },
+
+    destroy(): void {
+      cancelActiveSettles();
+      overlay.destroy();
+      registry.clear();
+    },
+  };
+}

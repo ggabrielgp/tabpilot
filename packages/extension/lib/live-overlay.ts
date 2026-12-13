@@ -1,0 +1,813 @@
+import { getStrings, normalizeLocale, type Locale } from "./i18n.js";
+
+/**
+ * Glass-box visual overlay for live agent actions (S3, S4).
+ * Pure DOM TypeScript with inline styles and zero innerHTML usage.
+ * All nodes live inside [data-tabpilot-ui="true"] so snapshot/locate ignore them.
+ *
+ * Uses a SINGLE bottom-right glass pill (`data-tabpilot-role="pill"`) for all
+ * states (`standby`, `active`, `handoff`) — no separate top banner.
+ */
+
+export interface LiveOverlayOptions {
+  animationMs?: number;
+  locale?: Locale;
+  onPause?: () => void;
+}
+
+export interface LiveOverlay {
+  setLocale(locale: Locale): void;
+  setStandby(text?: string): void;
+  showStatus(text: string): void;
+  moveTo(el: Element): Promise<void>;
+  pulseClick(el: Element): Promise<void>;
+  highlight(el: Element): void;
+  showHandoff(reason: string): Promise<void>;
+  showHandoffBanner(reason: string, onResume?: () => void): void;
+  resumeHandoff(): void;
+  hideHandoff(): void;
+  clearHighlight(): void;
+  hide(): void;
+  destroy(): void;
+}
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+const DEFAULT_ANIMATION_MS = 220;
+const HIGHLIGHT_PAD = 4;
+
+const NORMAL_PILL_BORDER = "rgba(165, 180, 252, 0.40)";
+const NORMAL_PILL_SHADOW = "0 12px 28px rgba(15, 23, 42, 0.45), 0 0 22px rgba(99, 102, 241, 0.28)";
+const NORMAL_DOT_BG = "linear-gradient(135deg, #38bdf8, #a855f7)";
+const STANDBY_DOT_BG = "#94a3b8";
+const STANDBY_PILL_BORDER = "rgba(148, 163, 184, 0.35)";
+
+const HANDOFF_PILL_BORDER = "rgba(245, 158, 11, 0.9)";
+const HANDOFF_PILL_SHADOW = "0 14px 36px rgba(15, 23, 42, 0.56), 0 0 28px rgba(245, 158, 11, 0.44)";
+const HANDOFF_DOT_BG = "linear-gradient(135deg, #fbbf24, #f59e0b)";
+
+const OVERLAY_STYLES = `
+@keyframes tabpilot-aura-standby {
+  0%, 100% {
+    border-color: rgba(99, 102, 241, 0.82);
+    box-shadow:
+      inset 0 10px 30px -2px rgba(56, 189, 248, 0.56),
+      inset -10px 0 30px -2px rgba(99, 102, 241, 0.54),
+      inset 0 -10px 32px -2px rgba(236, 72, 153, 0.50),
+      inset 10px 0 32px -2px rgba(168, 85, 247, 0.52),
+      inset 0 0 38px 4px rgba(99, 102, 241, 0.22);
+    filter: hue-rotate(0deg);
+  }
+  50% {
+    border-color: rgba(168, 85, 247, 0.88);
+    box-shadow:
+      inset 0 12px 42px 0 rgba(168, 85, 247, 0.62),
+      inset -12px 0 42px 0 rgba(236, 72, 153, 0.58),
+      inset 0 -12px 44px 0 rgba(56, 189, 248, 0.58),
+      inset 12px 0 44px 0 rgba(99, 102, 241, 0.56),
+      inset 0 0 46px 6px rgba(168, 85, 247, 0.26);
+    filter: hue-rotate(12deg);
+  }
+}
+
+@keyframes tabpilot-aura-active {
+  0%, 100% {
+    border-color: rgba(56, 189, 248, 0.90);
+    box-shadow:
+      inset 0 12px 36px -2px rgba(56, 189, 248, 0.68),
+      inset -12px 0 36px -2px rgba(99, 102, 241, 0.66),
+      inset 0 -12px 38px -2px rgba(236, 72, 153, 0.64),
+      inset 12px 0 38px -2px rgba(168, 85, 247, 0.64),
+      inset 0 0 78px 10px rgba(99, 102, 241, 0.28);
+    filter: hue-rotate(0deg);
+  }
+  50% {
+    border-color: rgba(236, 72, 153, 0.92);
+    box-shadow:
+      inset 0 14px 46px 0 rgba(168, 85, 247, 0.74),
+      inset -14px 0 46px 0 rgba(236, 72, 153, 0.70),
+      inset 0 -14px 48px 0 rgba(56, 189, 248, 0.70),
+      inset 14px 0 48px 0 rgba(99, 102, 241, 0.68),
+      inset 0 0 92px 14px rgba(168, 85, 247, 0.34);
+    filter: hue-rotate(18deg);
+  }
+}
+
+@keyframes tabpilot-aura-handoff {
+  0%, 100% {
+    border-color: rgba(245, 158, 11, 0.92);
+    box-shadow:
+      inset 0 0 0 3px rgba(251, 146, 60, 0.65),
+      inset 0 0 34px 8px rgba(245, 158, 11, 0.56),
+      inset 0 0 76px 14px rgba(251, 146, 60, 0.32);
+  }
+  50% {
+    border-color: rgba(251, 146, 60, 1);
+    box-shadow:
+      inset 0 0 0 4px rgba(245, 158, 11, 0.82),
+      inset 0 0 46px 12px rgba(245, 158, 11, 0.68),
+      inset 0 0 96px 18px rgba(251, 146, 60, 0.42);
+  }
+}
+
+@keyframes tabpilot-dot-pulse {
+  0%, 100% {
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.7);
+  }
+  50% {
+    transform: scale(1.12);
+    box-shadow: 0 0 0 6px rgba(168, 85, 247, 0);
+  }
+}
+
+@keyframes tabpilot-dot-pulse-handoff {
+  0%, 100% {
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.8);
+  }
+  50% {
+    transform: scale(1.16);
+    box-shadow: 0 0 0 7px rgba(245, 158, 11, 0);
+  }
+}
+
+[data-tabpilot-role="aura"] {
+  position: fixed;
+  inset: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  pointer-events: none;
+  box-sizing: border-box;
+  border: 4px solid transparent;
+  transition: border-color 180ms ease, box-shadow 180ms ease;
+}
+
+[data-tabpilot-role="aura"][data-tabpilot-aura-mode="standby"] {
+  border-width: 2px;
+  border-color: rgba(99, 102, 241, 0.42);
+  box-shadow:
+    inset 0 0 18px 0 rgba(99, 102, 241, 0.16),
+    inset 0 0 36px 0 rgba(56, 189, 248, 0.10);
+  animation: none;
+}
+
+[data-tabpilot-role="aura"][data-tabpilot-aura-mode="active"] {
+  border-width: 4px;
+  border-color: rgba(56, 189, 248, 0.90);
+  box-shadow:
+    inset 0 12px 36px -2px rgba(56, 189, 248, 0.68),
+    inset -12px 0 36px -2px rgba(99, 102, 241, 0.66),
+    inset 0 -12px 38px -2px rgba(236, 72, 153, 0.64),
+    inset 12px 0 38px -2px rgba(168, 85, 247, 0.64),
+    inset 0 0 78px 10px rgba(99, 102, 241, 0.28);
+  animation: tabpilot-aura-active 3.6s ease-in-out infinite;
+}
+
+[data-tabpilot-role="aura"][data-tabpilot-aura-mode="handoff"] {
+  border-width: 5px;
+  border-color: rgba(245, 158, 11, 0.92);
+  box-shadow:
+    inset 0 0 0 3px rgba(251, 146, 60, 0.65),
+    inset 0 0 34px 8px rgba(245, 158, 11, 0.56),
+    inset 0 0 76px 14px rgba(251, 146, 60, 0.32);
+  animation: tabpilot-aura-handoff 2.0s ease-in-out infinite;
+}
+
+[data-tabpilot-role="pill"] {
+  transition: border-color 180ms ease, box-shadow 180ms ease, border-radius 180ms ease, background-color 180ms ease;
+}
+
+[data-tabpilot-role="pill"][data-tabpilot-pill-mode="handoff"] {
+  border-color: rgba(245, 158, 11, 0.9);
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.56), 0 0 28px rgba(245, 158, 11, 0.44);
+}
+
+[data-tabpilot-role="pill"][data-tabpilot-pill-mode="active"] [data-tabpilot-role="status-dot"] {
+  animation: tabpilot-dot-pulse 1.8s ease-in-out infinite;
+}
+
+[data-tabpilot-role="pill"][data-tabpilot-pill-mode="handoff"] [data-tabpilot-role="status-dot"] {
+  animation: tabpilot-dot-pulse-handoff 1.5s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-tabpilot-role="aura"],
+  [data-tabpilot-role="pill"],
+  [data-tabpilot-role="status-dot"] {
+    animation: none !important;
+    transition: none !important;
+    filter: none !important;
+  }
+}
+`.trim();
+
+function resolveAnimationMs(doc: Document, explicit?: number): number {
+  if (explicit !== undefined) return Math.max(0, explicit);
+  const reduced = doc.defaultView?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches === true;
+  return reduced ? 0 : DEFAULT_ANIMATION_MS;
+}
+
+function elementCenter(el: Element): { x: number; y: number; rect: DOMRect } {
+  const rect = el.getBoundingClientRect();
+  const x = Math.round((rect.left ?? rect.x ?? 0) + rect.width / 2);
+  const y = Math.round((rect.top ?? rect.y ?? 0) + rect.height / 2);
+  return { x, y, rect };
+}
+
+function stripAnyHandoffPrefix(title: string): string {
+  for (const loc of ["en", "es"] as const) {
+    const prefix = getStrings(loc).actionNeededTitlePrefix;
+    if (title.startsWith(prefix)) return title.slice(prefix.length);
+  }
+  return title;
+}
+
+function buildCursorSvg(doc: Document): SVGSVGElement {
+  const svg = doc.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("data-tabpilot-ui", "true");
+  svg.setAttribute("width", "26");
+  svg.setAttribute("height", "26");
+  svg.setAttribute("viewBox", "0 0 26 26");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("aria-hidden", "true");
+
+  const pointer = doc.createElementNS(SVG_NS, "path");
+  pointer.setAttribute("data-tabpilot-ui", "true");
+  pointer.setAttribute("d", "M4.5 3.5L20.5 12.2L13.4 14.3L10.2 21.5L4.5 3.5Z");
+  pointer.setAttribute("fill", "#1e1b4b");
+  pointer.setAttribute("stroke", "#ffffff");
+  pointer.setAttribute("stroke-width", "1.9");
+  pointer.setAttribute("stroke-linejoin", "round");
+
+  const accent = doc.createElementNS(SVG_NS, "path");
+  accent.setAttribute("data-tabpilot-ui", "true");
+  accent.setAttribute("d", "M6.8 6.4L16.5 11.7L12 13L10 17.5L6.8 6.4Z");
+  accent.setAttribute("fill", "#6366f1");
+
+  svg.appendChild(pointer);
+  svg.appendChild(accent);
+  return svg;
+}
+
+export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {}): LiveOverlay {
+  const animationMs = resolveAnimationMs(doc, options.animationMs);
+  const timers = new Set<ReturnType<typeof setTimeout>>();
+  let locale: Locale = normalizeLocale(options.locale);
+  let strings = getStrings(locale);
+  let destroyed = false;
+  let cursorPositioned = false;
+  let pillMode: "standby" | "active" = "standby";
+  let customStandbyText: string | null = null;
+  let lastActiveText = "";
+  let handoffActive = false;
+  let pillVisibleBeforeHandoff = false;
+  let pillModeBeforeHandoff: "standby" | "active" = "standby";
+  let savedTitle: string | null = null;
+  let pendingHandoffResolve: (() => void) | null = null;
+  let pendingResumeCleanup: (() => void) | null = null;
+
+  const createUiElement = <K extends keyof HTMLElementTagNameMap>(tag: K): HTMLElementTagNameMap[K] => {
+    const el = doc.createElement(tag);
+    el.setAttribute("data-tabpilot-ui", "true");
+    return el;
+  };
+
+  const root = createUiElement("div");
+  Object.assign(root.style, {
+    position: "fixed",
+    top: "0",
+    left: "0",
+    width: "0",
+    height: "0",
+    overflow: "visible",
+    zIndex: "2147483647",
+    pointerEvents: "none",
+    fontFamily: "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+  });
+
+  // Scoped overlay animation & aura styles (safe textContent only, zero innerHTML)
+  const styleEl = createUiElement("style");
+  styleEl.textContent = OVERLAY_STYLES;
+
+  // Full-viewport living colorful aura frame
+  const aura = createUiElement("div");
+  aura.setAttribute("data-tabpilot-role", "aura");
+  aura.setAttribute("aria-hidden", "true");
+  Object.assign(aura.style, {
+    position: "fixed",
+    inset: "0",
+    top: "0",
+    right: "0",
+    bottom: "0",
+    left: "0",
+    pointerEvents: "none",
+    zIndex: "2147483645",
+    boxSizing: "border-box",
+    display: "none",
+  });
+
+  // Target highlight ring
+  const ring = createUiElement("div");
+  ring.setAttribute("data-tabpilot-role", "highlight");
+  Object.assign(ring.style, {
+    position: "fixed",
+    display: "none",
+    pointerEvents: "none",
+    zIndex: "2147483646",
+    boxSizing: "border-box",
+    border: "2px solid #8b5cf6",
+    borderRadius: "8px",
+    boxShadow: "0 0 0 3px rgba(56, 189, 248, 0.3), 0 0 18px rgba(168, 85, 247, 0.44)",
+    transition: animationMs > 0 ? `all ${Math.min(animationMs, 160)}ms ease-out` : "none",
+  });
+
+  // Click ripple circle
+  const ripple = createUiElement("div");
+  ripple.setAttribute("data-tabpilot-role", "ripple");
+  Object.assign(ripple.style, {
+    position: "fixed",
+    top: "0",
+    left: "0",
+    width: "30px",
+    height: "30px",
+    marginLeft: "-15px",
+    marginTop: "-15px",
+    borderRadius: "9999px",
+    border: "2px solid #38bdf8",
+    backgroundColor: "rgba(139, 92, 246, 0.24)",
+    boxShadow: "0 0 14px rgba(56, 189, 248, 0.48)",
+    display: "none",
+    pointerEvents: "none",
+    zIndex: "2147483646",
+    opacity: "0",
+    transform: "translate3d(0px, 0px, 0) scale(0.4)",
+    transition:
+      animationMs > 0
+        ? `transform ${Math.min(animationMs, 200)}ms ease-out, opacity ${Math.min(animationMs, 200)}ms ease-out`
+        : "none",
+  });
+
+  // Smooth animated SVG agent cursor
+  const cursor = createUiElement("div");
+  cursor.setAttribute("data-tabpilot-role", "cursor");
+  Object.assign(cursor.style, {
+    position: "fixed",
+    top: "0",
+    left: "0",
+    display: "none",
+    pointerEvents: "none",
+    zIndex: "2147483646",
+    transform: "translate3d(0px, 0px, 0)",
+    transition: animationMs > 0 ? `transform ${animationMs}ms cubic-bezier(0.22, 1, 0.36, 1)` : "none",
+    filter: "drop-shadow(0 0 6px rgba(56, 189, 248, 0.72)) drop-shadow(0 3px 8px rgba(99, 102, 241, 0.55))",
+  });
+  cursor.appendChild(buildCursorSvg(doc));
+
+  // Single unified bottom-right glass pill (standby / active / handoff)
+  const pill = createUiElement("div");
+  pill.setAttribute("data-tabpilot-role", "pill");
+  Object.assign(pill.style, {
+    position: "fixed",
+    right: "18px",
+    bottom: "18px",
+    display: "none",
+    alignItems: "center",
+    gap: "10px",
+    maxWidth: "min(460px, calc(100vw - 36px))",
+    padding: "8px 12px 8px 14px",
+    borderRadius: "9999px",
+    backgroundColor: "rgba(15, 23, 42, 0.90)",
+    backdropFilter: "blur(12px)",
+    color: "#f8fafc",
+    fontSize: "13px",
+    fontWeight: "500",
+    lineHeight: "1.3",
+    boxShadow: NORMAL_PILL_SHADOW,
+    border: `1.5px solid ${NORMAL_PILL_BORDER}`,
+    zIndex: "2147483647",
+    pointerEvents: "auto",
+  });
+
+  const statusDot = createUiElement("span");
+  statusDot.setAttribute("data-tabpilot-role", "status-dot");
+  statusDot.setAttribute("aria-hidden", "true");
+  Object.assign(statusDot.style, {
+    width: "9px",
+    height: "9px",
+    borderRadius: "9999px",
+    background: NORMAL_DOT_BG,
+    flexShrink: "0",
+  });
+
+  const textStack = createUiElement("div");
+  Object.assign(textStack.style, {
+    display: "flex",
+    flexDirection: "column",
+    gap: "2px",
+    minWidth: "0",
+  });
+
+  const statusText = createUiElement("span");
+  statusText.setAttribute("data-tabpilot-role", "status");
+  Object.assign(statusText.style, {
+    maxWidth: "320px",
+    whiteSpace: "nowrap",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    color: "#f8fafc",
+    fontWeight: "600",
+  });
+
+  const handoffReason = createUiElement("span");
+  handoffReason.setAttribute("data-tabpilot-role", "handoff-reason");
+  Object.assign(handoffReason.style, {
+    display: "none",
+    maxWidth: "320px",
+    color: "#e2e8f0",
+    fontSize: "12px",
+    fontWeight: "400",
+    lineHeight: "1.35",
+    overflowWrap: "anywhere",
+  });
+
+  textStack.appendChild(statusText);
+  textStack.appendChild(handoffReason);
+
+  const pauseBtn = createUiElement("button");
+  pauseBtn.setAttribute("type", "button");
+  pauseBtn.setAttribute("data-tabpilot-action", "pause");
+  pauseBtn.textContent = strings.pause;
+  Object.assign(pauseBtn.style, {
+    cursor: "pointer",
+    border: "1px solid rgba(254, 202, 202, 0.35)",
+    borderRadius: "9999px",
+    padding: "5px 12px",
+    fontSize: "12px",
+    fontWeight: "600",
+    backgroundColor: "#dc2626",
+    color: "#ffffff",
+    whiteSpace: "nowrap",
+    flexShrink: "0",
+    pointerEvents: "auto",
+  });
+  const onPauseClick = () => {
+    options.onPause?.();
+  };
+  pauseBtn.addEventListener("click", onPauseClick);
+
+  const resumeBtn = createUiElement("button");
+  resumeBtn.setAttribute("type", "button");
+  resumeBtn.setAttribute("data-tabpilot-action", "resume");
+  resumeBtn.textContent = strings.continueBtn;
+  Object.assign(resumeBtn.style, {
+    display: "none",
+    cursor: "pointer",
+    border: "none",
+    borderRadius: "9999px",
+    padding: "6px 14px",
+    fontSize: "12px",
+    fontWeight: "700",
+    backgroundColor: "#22c55e",
+    color: "#052e16",
+    boxShadow: "0 4px 14px rgba(34, 197, 94, 0.38)",
+    whiteSpace: "nowrap",
+    flexShrink: "0",
+    pointerEvents: "auto",
+  });
+
+  pill.appendChild(statusDot);
+  pill.appendChild(textStack);
+  pill.appendChild(pauseBtn);
+  pill.appendChild(resumeBtn);
+
+  root.appendChild(styleEl);
+  root.appendChild(aura);
+  root.appendChild(ring);
+  root.appendChild(ripple);
+  root.appendChild(cursor);
+  root.appendChild(pill);
+
+  const ensureMounted = () => {
+    if (destroyed || root.isConnected) return;
+    const mountTarget = doc.documentElement ?? doc.body;
+    mountTarget?.appendChild(root);
+  };
+
+  ensureMounted();
+
+  const applyHandoffTitle = () => {
+    if (savedTitle === null) {
+      savedTitle = stripAnyHandoffPrefix(doc.title ?? "");
+    }
+    const expected = `${strings.actionNeededTitlePrefix}${savedTitle}`;
+    if (doc.title !== expected) {
+      doc.title = expected;
+    }
+  };
+
+  const restoreHandoffTitle = () => {
+    if (savedTitle === null) return;
+    const original = savedTitle;
+    savedTitle = null;
+    doc.title = original;
+  };
+
+  const setAuraMode = (mode: "standby" | "active" | "handoff" | "hidden") => {
+    if (mode === "hidden") {
+      aura.style.display = "none";
+      aura.removeAttribute("data-tabpilot-aura-mode");
+      return;
+    }
+    aura.setAttribute("data-tabpilot-aura-mode", mode);
+    aura.style.display = "block";
+  };
+
+  const showPersistentCursor = () => {
+    if (!cursorPositioned) {
+      const vw = doc.defaultView?.innerWidth || 1280;
+      const vh = doc.defaultView?.innerHeight || 720;
+      const x = Math.round(vw * 0.5);
+      const y = Math.round(vh * 0.5);
+      cursor.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+      cursorPositioned = true;
+    }
+    cursor.style.display = "block";
+  };
+
+  const applyPillNormalVisuals = (mode: "standby" | "active", label: string) => {
+    pillMode = mode;
+    pill.setAttribute("data-tabpilot-pill-mode", mode);
+    pill.style.borderColor = mode === "active" ? NORMAL_PILL_BORDER : STANDBY_PILL_BORDER;
+    pill.style.boxShadow = NORMAL_PILL_SHADOW;
+    pill.style.borderRadius = "9999px";
+    pill.style.padding = mode === "active" ? "8px 12px 8px 14px" : "8px 14px";
+    statusDot.style.background = mode === "active" ? NORMAL_DOT_BG : STANDBY_DOT_BG;
+    statusText.style.color = mode === "active" ? "#f8fafc" : "#cbd5e1";
+    statusText.style.fontWeight = "500";
+    statusText.textContent = label;
+    handoffReason.textContent = "";
+    handoffReason.style.display = "none";
+    pauseBtn.textContent = strings.pause;
+    pauseBtn.style.display = mode === "active" ? "inline-flex" : "none";
+    resumeBtn.style.display = "none";
+    pill.style.display = "flex";
+  };
+
+  const applyPillHandoffVisuals = (reason: string) => {
+    pill.setAttribute("data-tabpilot-pill-mode", "handoff");
+    pill.style.borderColor = HANDOFF_PILL_BORDER;
+    pill.style.boxShadow = HANDOFF_PILL_SHADOW;
+    pill.style.borderRadius = "16px";
+    pill.style.padding = "10px 14px";
+    statusDot.style.background = HANDOFF_DOT_BG;
+    statusText.style.color = "#fbbf24";
+    statusText.style.fontWeight = "700";
+    statusText.textContent = strings.waitingAction;
+    handoffReason.textContent = reason;
+    handoffReason.style.display = "block";
+    pauseBtn.style.display = "none";
+    resumeBtn.textContent = strings.continueBtn;
+    resumeBtn.style.display = "inline-flex";
+    pill.style.display = "flex";
+  };
+
+  const restoreAfterHandoff = () => {
+    if (pillVisibleBeforeHandoff) {
+      const label =
+        pillModeBeforeHandoff === "standby" ? (customStandbyText ?? strings.agentStandby) : lastActiveText;
+      applyPillNormalVisuals(pillModeBeforeHandoff, label);
+      setAuraMode(pillModeBeforeHandoff);
+      showPersistentCursor();
+    } else {
+      handoffReason.textContent = "";
+      handoffReason.style.display = "none";
+      resumeBtn.style.display = "none";
+      pill.style.display = "none";
+      pill.removeAttribute("data-tabpilot-pill-mode");
+      setAuraMode("hidden");
+    }
+  };
+
+  const waitAnimation = (ms: number): Promise<void> => {
+    if (destroyed || ms <= 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      const id = setTimeout(() => {
+        timers.delete(id);
+        resolve();
+      }, ms);
+      timers.add(id);
+    });
+  };
+
+  const cleanupHandoffListener = () => {
+    if (pendingResumeCleanup) {
+      pendingResumeCleanup();
+      pendingResumeCleanup = null;
+    }
+    pendingHandoffResolve = null;
+  };
+
+  const enterHandoffState = (reason: string) => {
+    if (!handoffActive) {
+      pillVisibleBeforeHandoff = pill.style.display !== "none";
+      pillModeBeforeHandoff = pillMode;
+    }
+    cleanupHandoffListener();
+    handoffActive = true;
+    applyPillHandoffVisuals(reason);
+    setAuraMode("handoff");
+    applyHandoffTitle();
+  };
+
+  return {
+    setLocale(nextLocale: Locale): void {
+      locale = normalizeLocale(nextLocale);
+      strings = getStrings(locale);
+      pauseBtn.textContent = strings.pause;
+      resumeBtn.textContent = strings.continueBtn;
+      if (handoffActive) {
+        statusText.textContent = strings.waitingAction;
+        if (savedTitle !== null) {
+          doc.title = `${strings.actionNeededTitlePrefix}${savedTitle}`;
+        }
+      } else if (pillMode === "standby" && customStandbyText === null) {
+        statusText.textContent = strings.agentStandby;
+      }
+    },
+
+    setStandby(text?: string): void {
+      if (destroyed) return;
+      ensureMounted();
+      if (handoffActive) {
+        handoffActive = false;
+        cleanupHandoffListener();
+        restoreHandoffTitle();
+      }
+      customStandbyText = text ?? null;
+      ripple.style.display = "none";
+      ring.style.display = "none";
+      showPersistentCursor();
+      applyPillNormalVisuals("standby", customStandbyText ?? strings.agentStandby);
+      setAuraMode("standby");
+    },
+
+    showStatus(text: string): void {
+      if (destroyed) return;
+      ensureMounted();
+      if (handoffActive) {
+        handoffActive = false;
+        cleanupHandoffListener();
+        restoreHandoffTitle();
+      }
+      lastActiveText = text;
+      showPersistentCursor();
+      applyPillNormalVisuals("active", text);
+      setAuraMode("active");
+    },
+
+    moveTo(el: Element): Promise<void> {
+      if (destroyed) return Promise.resolve();
+      ensureMounted();
+      const { x, y } = elementCenter(el);
+      cursorPositioned = true;
+      cursor.style.display = "block";
+      cursor.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+      setAuraMode("active");
+      return waitAnimation(animationMs);
+    },
+
+    pulseClick(el: Element): Promise<void> {
+      if (destroyed) return Promise.resolve();
+      ensureMounted();
+      const { x, y } = elementCenter(el);
+      ripple.style.display = "block";
+      ripple.style.opacity = "1";
+      ripple.style.transform = `translate3d(${x}px, ${y}px, 0) scale(0.4)`;
+      if (animationMs === 0) {
+        ripple.style.transform = `translate3d(${x}px, ${y}px, 0) scale(1.6)`;
+        ripple.style.opacity = "0";
+        ripple.style.display = "none";
+        return Promise.resolve();
+      }
+      const duration = Math.min(animationMs, 180);
+      ripple.style.transform = `translate3d(${x}px, ${y}px, 0) scale(1.6)`;
+      ripple.style.opacity = "0";
+      return waitAnimation(duration).then(() => {
+        if (!destroyed) ripple.style.display = "none";
+      });
+    },
+
+    highlight(el: Element): void {
+      if (destroyed) return;
+      ensureMounted();
+      const rect = el.getBoundingClientRect();
+      const left = Math.round((rect.left ?? rect.x ?? 0) - HIGHLIGHT_PAD);
+      const top = Math.round((rect.top ?? rect.y ?? 0) - HIGHLIGHT_PAD);
+      const width = Math.round(rect.width + HIGHLIGHT_PAD * 2);
+      const height = Math.round(rect.height + HIGHLIGHT_PAD * 2);
+      ring.style.left = `${left}px`;
+      ring.style.top = `${top}px`;
+      ring.style.width = `${width}px`;
+      ring.style.height = `${height}px`;
+      ring.style.display = "block";
+      setAuraMode("active");
+    },
+
+    showHandoff(reason: string): Promise<void> {
+      if (destroyed) return Promise.resolve();
+      ensureMounted();
+      enterHandoffState(reason);
+      return new Promise((resolve) => {
+        const onResume = () => {
+          handoffActive = false;
+          cleanupHandoffListener();
+          restoreHandoffTitle();
+          restoreAfterHandoff();
+          resolve();
+        };
+        pendingHandoffResolve = resolve;
+        resumeBtn.addEventListener("click", onResume);
+        pendingResumeCleanup = () => {
+          resumeBtn.removeEventListener("click", onResume);
+        };
+      });
+    },
+
+    showHandoffBanner(reason: string, onResume?: () => void): void {
+      if (destroyed) return;
+      ensureMounted();
+      enterHandoffState(reason);
+
+      const onClick = () => {
+        handoffActive = false;
+        cleanupHandoffListener();
+        restoreHandoffTitle();
+        restoreAfterHandoff();
+        onResume?.();
+      };
+      resumeBtn.addEventListener("click", onClick);
+      pendingResumeCleanup = () => {
+        resumeBtn.removeEventListener("click", onClick);
+      };
+    },
+
+    resumeHandoff(): void {
+      const resolvePending = pendingHandoffResolve;
+      const wasActive = handoffActive;
+      handoffActive = false;
+      cleanupHandoffListener();
+      restoreHandoffTitle();
+      if (wasActive || resolvePending) {
+        restoreAfterHandoff();
+      }
+      if (resolvePending) resolvePending();
+    },
+
+    hideHandoff(): void {
+      const wasActive = handoffActive;
+      handoffActive = false;
+      cleanupHandoffListener();
+      restoreHandoffTitle();
+      if (wasActive) {
+        restoreAfterHandoff();
+      }
+    },
+
+    clearHighlight(): void {
+      ring.style.display = "none";
+    },
+
+    hide(): void {
+      handoffActive = false;
+      pillVisibleBeforeHandoff = false;
+      cleanupHandoffListener();
+      cursor.style.display = "none";
+      ripple.style.display = "none";
+      ring.style.display = "none";
+      handoffReason.textContent = "";
+      handoffReason.style.display = "none";
+      resumeBtn.style.display = "none";
+      pill.style.display = "none";
+      pill.removeAttribute("data-tabpilot-pill-mode");
+      restoreHandoffTitle();
+      setAuraMode("hidden");
+    },
+
+    destroy(): void {
+      if (destroyed) return;
+      destroyed = true;
+      handoffActive = false;
+      pillVisibleBeforeHandoff = false;
+      for (const id of timers) clearTimeout(id);
+      timers.clear();
+      pauseBtn.removeEventListener("click", onPauseClick);
+      const resolvePending = pendingHandoffResolve;
+      cleanupHandoffListener();
+      restoreHandoffTitle();
+      if (resolvePending) resolvePending();
+      root.remove();
+    },
+  };
+}

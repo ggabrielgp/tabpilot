@@ -1,0 +1,255 @@
+# TabPilot
+
+[![Status: Pre-1.0.0](https://img.shields.io/badge/version-0.1.0--preview-blueviolet)](https://github.com/ggabrielgp/tabpilot)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Node.js >= 24](https://img.shields.io/badge/node-%3E%3D24-339933.svg)](https://nodejs.org/)
+[![MV3: Firefox & Chromium](https://img.shields.io/badge/MV3-Firefox%20%7C%20Chrome%20%7C%20Brave%20%7C%20Edge-0ea5e9.svg)](#browser-installation)
+
+**TabPilot** is a local-first, cross-browser AI copilot extension (Firefox, Chrome, Brave, Edge) and [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that lets AI agents drive your real browser inside an isolated **Agent Space**—transparently, safely, and with **JIT auto-learned workflows** that get faster every time you use them.
+
+> **Pre-1.0.0 Preview (`v0.1.0`):** TabPilot is under active development. APIs, settings, and recipe formats may evolve before `1.0.0`.
+
+---
+
+## Visual Overview
+
+### Live Glass-Box Control (Active Aura + Persistent Cursor + One-Click Pause)
+
+Every action happens visibly inside a dedicated **Agent Space** window—never touching your personal tabs—with a glowing viewport aura, highlight ring, persistent agent cursor, and a unified bottom-right status pill that clearly distinguishes **active execution** from **standby**.
+
+![TabPilot active aura, highlight ring, persistent cursor, and bottom-right status pill](docs/images/overlay-live.jpg)
+
+### Human-in-the-Loop & Browser Permission Handoff
+
+Whenever the agent encounters a password field, login, 2FA, CAPTCHA, irreversible checkout, or a **native browser permission prompt** (geolocation or notifications), TabPilot raises the window, shifts the aura and pill to **amber**, and pauses until you respond in the browser or reply in chat.
+
+![TabPilot amber handoff aura and unified bottom-right waiting-for-action badge](docs/images/overlay-handoff.jpg)
+
+### Simplified 2-Tab Sidebar (Agent Controls, Settings & Learned Flows)
+
+The sidebar stays clean and user-first: **Agent** (live status, 4 persistent settings toggles, EN/ES language switch) and **Flows** (auto-learned workflows with `Auto · Query`, `Auto · Form`, and `Manual` badges, usage counters, LRU cache info, and one-click delete).
+
+![TabPilot sidebar showing Agent tab with settings toggles and Learned Flows tab](docs/images/sidebar-ui.jpg)
+
+---
+
+## Why TabPilot?
+
+| Capability | Typical Headless / Live Tools | TabPilot (`v0.1.0`) |
+|------------|-------------------------------|---------------------|
+| **Your real browser & sessions** | Separate Chromium profile, repeated logins | Runs inside your own **Firefox, Chrome, Brave, or Edge** in an isolated **Agent Space** window |
+| **Transparency & takeover** | Black-box or no live stop | Living aura, persistent cursor, honest **Active / Standby / Waiting** pill, instant **Pause** & **Continue** |
+| **Native permission prompts** | Ignored or timed out | Read-only `world: "MAIN"` observer detects geolocation & notification prompts without spoofing or bypassing them |
+| **Repeated tasks speed** | 15–30 s & 5–10 LLM turns every time | **JIT Auto-Learned Workflows**: `Auto · Query` replays in ~2 s (~0 tokens); `Auto · Form` returns a guided Agent Space playbook |
+| **Security & privacy** | Cloud relays or raw DOM leaks | 100% local (`0600` Unix socket), password refusal, prompt-injection visibility firewall, zero hardcoded PII in auto-learned flows |
+
+---
+
+## Key Features
+
+- **Isolated Agent Space:** Agents can only read, act on, screenshot, or close tabs opened inside the Agent Space. Your personal tabs are unreachable (`tab_not_owned`).
+- **JIT Auto-Learned Workflows (`Auto · Query` & `Auto · Form`):**
+  - **Read-only queries** (`Auto · Query`): automatically compiled into deterministic MCP tools that run in ~2 s with near-zero tokens.
+  - **Form & side-effect workflows** (`Auto · Form`): never executed blindly in a background tab (`side_effects_refused`). Instead, they run as **guided live playbooks** in your visible Agent Space with pre-tested selectors and mandatory human review before final submission or payment.
+  - **Automatic LRU Cache & Self-Healing:** Keeps up to 20 auto-learned workflows (LRU), prunes never-reused auto flows after 14 days, auto-prunes broken flows after 2 consecutive failures, and guides the agent to fall back to live mode and self-repair them.
+  - **Zero-PII Guarantee:** Mechanically enforced by `RecipeSchema`—every non-empty `fill` and `select` value in an auto-learned workflow must be parameterized with `{param}`.
+- **Automatic Selection Detection:** `browser_snapshot` detects visible dropdowns, comboboxes, listboxes, and radio groups (`selectionFields`)—including custom Ant Design / MUI styled checkboxes and options—so the agent asks intuitively whether to fill repeated runs identically or customize each one.
+- **Persistent Settings (EN / ES):**
+  - **Keep agent tabs open** — releases finished tabs to you with the overlay removed instead of closing them.
+  - **Pause on browser permission prompts** — pauses and alerts you when a site requests location or notifications.
+  - **Show visual aura and cursor** — toggles the glowing frame and cursor animations on or off in real time.
+  - **Auto-learn repeatable workflows** — toggles automatic JIT workflow learning.
+  - **EN / ES Language Switch** — defaults to English (`en`) with instant neutral Spanish (`es`) switching synced between sidebar and in-page overlay.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  AI["AI Agent (Claude / Pi / Cursor)"] -->|MCP over stdio| MCP["MCP Server (tabpilot-mcp)"]
+  MCP -->|Unix socket 0600| HOST["Native Host (tabpilot-host)"]
+  MCP -->|Reads learned flows| STORE[("~/.local/share/tabpilot\nconfig.json & recipes/")]
+  HOST -->|Saves config & recipes| STORE
+  HOST <-->|Native Messaging JSON| BG["Extension Background (MV3)"]
+  SIDEBAR["Sidebar UI (Agent & Flows)"] <-->|Pause, Continue, Settings| BG
+  BG --> SPACE["Agent Space Coordinator"]
+  SPACE -->|Injects on owned tabs only| LIVE["Live Actor + Visual Overlay"]
+  SPACE -->|Injects with closure nonce| HOOK["Permission Observer (world: MAIN)"]
+  HOOK -.->|Nonce-checked postMessage| LIVE
+  LIVE <-->|Visible DOM only| SITE["Target Website"]
+```
+
+All state stays strictly on your machine:
+- Config & learned workflows: `~/.local/share/tabpilot/` (`0700` dir, `0600` files, atomic writes, symlinks refused).
+- IPC bridge: `$XDG_RUNTIME_DIR/tabpilot/host.sock` (`0600` private per-user Unix socket, no TCP port opened).
+
+---
+
+## Browser Installation
+
+### Prerequisites
+
+- **OS:** Linux (tested on Ubuntu/Debian; macOS/Windows native host paths are planned before `1.0.0`).
+- **Runtime:** Node.js `>= 24` and `pnpm` `11`.
+- **Browser:** Firefox `>= 140` (primary target), or a Chromium-based browser (Google Chrome, Brave, Microsoft Edge, Chromium).
+
+### Step 1 — Clone and build
+
+```bash
+git clone https://github.com/ggabrielgp/tabpilot.git
+cd tabpilot
+pnpm install
+pnpm build
+```
+
+If you are installing on **Chrome, Brave, Edge, or Chromium**, also build the Chromium MV3 bundle:
+
+```bash
+pnpm --filter @tabpilot/extension build:chrome
+```
+
+---
+
+### Option A — Firefox (Recommended / Primary Target)
+
+1. **Install the Native Messaging host:**
+   ```bash
+   node packages/server/dist/tabpilot-install.mjs
+   ```
+   This installs `~/.local/share/tabpilot/bin/tabpilot-host` and registers `~/.mozilla/native-messaging-hosts/tabpilot.json` for `tabpilot@tabpilot.local`.
+   *(Works with both native Firefox and Ubuntu's **Firefox Snap**, which bridges native messaging via `xdg-desktop-portal`.)*
+
+2. **Load the extension in Firefox:**
+   - Open `about:debugging#/runtime/this-firefox`.
+   - Click **Load Temporary Add-on…** and select:
+     `packages/extension/.output/firefox-mv3/manifest.json`
+   - Open `about:addons` → **TabPilot** → **Permissions** and enable **Access your data for all websites**.
+
+3. Click the **TabPilot** toolbar icon to open the sidebar and confirm the badge reads **Connected**.
+
+---
+
+### Option B — Google Chrome
+
+1. **Load the unpacked extension first** (to get its 32-character extension ID):
+   - Open `chrome://extensions`.
+   - Enable **Developer mode** (top right).
+   - Click **Load unpacked** and select `packages/extension/.output/chrome-mv3`.
+   - Copy the **ID** shown on the TabPilot card (32 lowercase letters `a–p`).
+
+2. **Install the Native Messaging host for Chrome:**
+   ```bash
+   node packages/server/dist/tabpilot-install.mjs --browser chrome --extension-id <32-char-id>
+   ```
+   This writes `~/.config/google-chrome/NativeMessagingHosts/tabpilot.json`.
+
+3. Reload the extension in `chrome://extensions` and click the **TabPilot** toolbar icon to open the side panel (**Connected**).
+
+---
+
+### Option C — Brave
+
+> **Important (Ubuntu / Linux Snap users):** Use Brave's **official native `.deb` / APT package**, not the community Snap package. Unlike Firefox Snap, Brave Snap runs under strict confinement without a WebExtensions native-messaging portal and blocks launching local Node hosts.
+
+1. Open `brave://extensions`, enable **Developer mode**, click **Load unpacked**, and select `packages/extension/.output/chrome-mv3`.
+2. Copy the 32-character extension ID.
+3. Install the Native Messaging host for Brave:
+   ```bash
+   node packages/server/dist/tabpilot-install.mjs --browser brave --extension-id <32-char-id>
+   ```
+   This writes `~/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts/tabpilot.json`.
+4. Reload the extension in `brave://extensions` and verify the side panel shows **Connected**.
+
+---
+
+### Option D — Microsoft Edge or Chromium
+
+Follow the same unpacked load steps in `edge://extensions` (or `chrome://extensions` for Chromium), copy the 32-character extension ID, and run:
+
+```bash
+# Microsoft Edge
+node packages/server/dist/tabpilot-install.mjs --browser edge --extension-id <32-char-id>
+
+# Chromium
+node packages/server/dist/tabpilot-install.mjs --browser chromium --extension-id <32-char-id>
+```
+
+> **Note:** Currently one browser owns `$XDG_RUNTIME_DIR/tabpilot/host.sock` at a time. If you install TabPilot in multiple browsers, keep only the active browser connected while running MCP sessions.
+
+---
+
+## Connect to Your MCP Client
+
+Add `tabpilot` as a `stdio` MCP server in **Claude Code**, **Cursor**, **Claude Desktop**, or **Pi** (replace `/ABSOLUTE/PATH/TO/tabpilot` with your local path):
+
+```json
+{
+  "mcpServers": {
+    "tabpilot": {
+      "command": "node",
+      "args": ["/ABSOLUTE/PATH/TO/tabpilot/packages/server/dist/tabpilot-mcp.mjs"]
+    }
+  }
+}
+```
+
+### Quick verification checklist
+
+- [ ] The **TabPilot** sidebar opens and shows **Connected**.
+- [ ] Your AI client lists the 9 built-in `browser_*` tools.
+- [ ] Asking your agent to open a site opens a dedicated **Agent Space** window with the visual overlay and persistent cursor.
+
+---
+
+## Built-in MCP Tools
+
+| Tool | Purpose | Key arguments |
+|------|---------|---------------|
+| `browser_open` | Open an `http(s)` URL in Agent Space (also returns `matchingRecipes` if learned flows exist for that domain) | `url`, `newTab?` |
+| `browser_tabs` | List tabs owned by Agent Space | — |
+| `browser_close` | Close an owned tab (or release it cleanly if **Keep agent tabs open** is enabled unless `force: true`) | `tabId`, `force?` |
+| `browser_snapshot` | Capture visible interactive refs (`e1..eN`) and detected `selectionFields` through the visibility firewall | `tabId?`, `maxElements?`, `includeText?` |
+| `browser_act` | Execute 1–20 batched actions (`goto`, `click`, `fill`, `select`, `press`, `scroll`, `waitFor`) with reactive SPA settle | `actions`, `tabId?`, `visual?`, `snapshotAfter?` |
+| `browser_screenshot` | Capture a JPEG screenshot of an owned tab | `tabId?`, `quality?` |
+| `browser_wait_for_human` | Raise the browser window and switch the aura/badge to amber for login, 2FA, CAPTCHA, or confirmation | `reason`, `mode?` (`"notify"` \| `"block"`), `tabId?`, `timeoutMs?` |
+| `browser_get_trace` | Retrieve recorded multi-locator steps and `hasSelections` from an Agent Space tab | `tabId?` |
+| `browser_save_recipe` | Validate and save a parameterized JIT workflow (`read-only` or `side-effects`), enforcing LRU & emitting `tools/list_changed` | `recipe` |
+
+---
+
+## Security & Privacy Model
+
+- **Local-only transport:** No cloud proxy, no telemetry, no remote storage (`data_collection_permissions: none`).
+- **Strict tab isolation:** Every browser command verifies `ownedTabs.has(tabId)`; personal tabs are never accessed.
+- **Password protection:** Password inputs are redacted from snapshots, refused during `fill` (`handoff_required`), and never recorded in traces or workflows.
+- **Prompt-injection firewall:** Hidden elements (`display: none`, `visibility: hidden`, `opacity: 0`, `font-size: 0`, `inert`, `aria-hidden`, zero-size, off-screen, zero-clipped mirrors) are stripped from snapshots and extraction.
+- **Read-only permission observer:** Geolocation and notification detection injects a self-contained `world: "MAIN"` observer with a per-tab closure-only nonce token (never written to `window`); it never blocks, spoofs, or alters native browser dialogs.
+- **Defense in depth for side effects:** Background recipe replay (`runRecipe`) strictly refuses `side-effects` (`side_effects_refused`). Learned form workflows run only as domain-verified guided playbooks in your visible Agent Space.
+
+---
+
+## Development
+
+```bash
+# Run full test suite (shared, server, extension + jsdom)
+pnpm test
+
+# Typecheck all packages
+pnpm typecheck
+
+# Build server + Firefox MV3 extension
+pnpm build
+
+# Build Chrome / Brave / Edge MV3 extension
+pnpm --filter @tabpilot/extension build:chrome
+
+# Lint Firefox MV3 bundle
+pnpm dlx web-ext@latest lint --source-dir packages/extension/.output/firefox-mv3
+```
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).

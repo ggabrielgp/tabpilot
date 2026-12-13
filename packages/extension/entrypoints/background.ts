@@ -1,0 +1,236 @@
+import { BrowserPromptTypeSchema, UserConfigSchema, type UserConfig } from "@tabpilot/shared";
+import { createAgentSpace } from "@/lib/agent-space";
+import { firefoxAgentAdapter } from "@/lib/firefox-agent-adapter";
+import { firefoxDriver } from "@/lib/firefox-driver";
+import { normalizeLocale } from "@/lib/i18n";
+import { NATIVE_HOST, createHostClient, handleNativeMessage, nextReconnectDelay } from "@/lib/native-bridge";
+import { createRecorderSession, type RecorderContentEvent, type SidebarCommand } from "@/lib/recorder-session";
+
+const RECONNECT_ALARM = "tabpilot-reconnect";
+const RECORDER_SCRIPT = "/content-scripts/recorder.js";
+const CONFIG_STORAGE_KEY = "tabpilot:config";
+const LOCALE_STORAGE_KEY = "tabpilot:locale";
+
+/**
+ * Keeps one native messaging port open to the TabPilot host and coordinates
+ * the live Agent Space and recorder/editor sidebar with browser tabs and
+ * the native host recipe store.
+ */
+export default defineBackground(() => {
+  let port: Browser.runtime.Port | undefined;
+  let delay = 0;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  let currentConfig: UserConfig = UserConfigSchema.parse({});
+  let configEpoch = 0;
+
+  const hostClient = createHostClient(() => port);
+
+  let session: ReturnType<typeof createRecorderSession> | undefined;
+  const agentSpace = createAgentSpace(firefoxAgentAdapter, {
+    config: currentConfig,
+    onStatusChange() {
+      session?.onAgentStatusChange();
+    },
+  });
+
+  const applyConfig = async (nextConfig: UserConfig): Promise<void> => {
+    const parsed = UserConfigSchema.parse(nextConfig);
+    currentConfig = parsed;
+    await agentSpace.setConfig(parsed);
+    session?.onConfigChange();
+  };
+
+  const syncConfigFromStorageAndHost = async (): Promise<void> => {
+    const epoch = configEpoch;
+    try {
+      const stored = await browser.storage?.local?.get([CONFIG_STORAGE_KEY, LOCALE_STORAGE_KEY]);
+      if (configEpoch !== epoch) return;
+      const rawConfig = stored?.[CONFIG_STORAGE_KEY];
+      const parsedStored = UserConfigSchema.safeParse(rawConfig);
+      if (parsedStored.success) {
+        await applyConfig(parsedStored.data);
+      } else {
+        const rawLocale = stored?.[LOCALE_STORAGE_KEY];
+        if (rawLocale === "en" || rawLocale === "es") {
+          await applyConfig(UserConfigSchema.parse({ locale: rawLocale }));
+        }
+      }
+    } catch {
+      // Storage may be unavailable in restricted contexts; keep current config.
+    }
+
+    if (!port) return;
+    try {
+      const hostConfig = await hostClient.getConfig();
+      if (configEpoch !== epoch) return;
+      await browser.storage?.local
+        ?.set({ [CONFIG_STORAGE_KEY]: hostConfig, [LOCALE_STORAGE_KEY]: hostConfig.locale })
+        .catch(() => {});
+      await applyConfig(hostConfig);
+    } catch {
+      // Best-effort sync with host config; fall back to local storage or defaults.
+    }
+  };
+
+  const updateConfig = async (patch: Partial<UserConfig>): Promise<void> => {
+    configEpoch += 1;
+    const normalizedPatch: Partial<UserConfig> = { ...patch };
+    if (patch.locale !== undefined) {
+      normalizedPatch.locale = normalizeLocale(patch.locale);
+    }
+    const next = UserConfigSchema.parse({ ...currentConfig, ...normalizedPatch });
+    currentConfig = next;
+    await agentSpace.setConfig(next);
+    await browser.storage?.local
+      ?.set({ [CONFIG_STORAGE_KEY]: next, [LOCALE_STORAGE_KEY]: next.locale })
+      .catch(() => {});
+    if (port) {
+      await hostClient.setConfig(next).catch(() => {});
+    }
+    session?.onConfigChange();
+  };
+
+  session = createRecorderSession({
+    async getActiveTab() {
+      const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+      if (!tab?.id || !tab.url) return null;
+      return { id: tab.id, url: tab.url, title: tab.title };
+    },
+    async injectRecorder(tabId) {
+      await browser.scripting.executeScript({ target: { tabId }, files: [RECORDER_SCRIPT] });
+    },
+    async sendToTab(tabId, message) {
+      return browser.tabs.sendMessage(tabId, message);
+    },
+    isHostConnected: () => port !== undefined,
+    saveRecipe: (recipe) => hostClient.saveRecipe(recipe),
+    listRecipes: () => hostClient.listRecipes(),
+    deleteRecipe: (name) => hostClient.deleteRecipe(name),
+    getAgentStatus: () => agentSpace.getStatus(),
+    pauseAgent: () => agentSpace.pause(),
+    resumeAgent: () => agentSpace.resumeHuman(),
+    closeAgentSpace: () => agentSpace.closeAll(),
+    getLocale: () => currentConfig.locale,
+    setLocale: (locale) => updateConfig({ locale: normalizeLocale(locale) }),
+    getConfig: () => ({ ...currentConfig }),
+    setConfig: (patch) => updateConfig(patch),
+    onStateChange(state) {
+      void browser.runtime.sendMessage({ type: "tabpilot:state", state }).catch(() => {});
+    },
+  });
+
+  const connect = () => {
+    clearTimeout(retry);
+    if (port) return;
+    const connectedAt = Date.now();
+    const current = browser.runtime.connectNative(NATIVE_HOST);
+    port = current;
+    console.info(`TabPilot: connected to native host "${NATIVE_HOST}"`);
+    session?.onHostConnectionChange();
+
+    current.onMessage.addListener(async (message: unknown) => {
+      if (hostClient.handleIncoming(message)) return;
+      const response = await handleNativeMessage(message, firefoxDriver, agentSpace);
+      if (response) current.postMessage(response);
+      else console.warn("TabPilot: ignoring native message without id", message);
+    });
+
+    current.onDisconnect.addListener((p) => {
+      port = undefined;
+      delay = nextReconnectDelay(delay, Date.now() - connectedAt);
+      // Firefox reports the reason on port.error, Chromium on runtime.lastError.
+      const reason = (p as { error?: { message?: string } }).error?.message ?? browser.runtime.lastError?.message;
+      hostClient.onDisconnect(reason);
+      session?.onHostConnectionChange();
+      console.warn(`TabPilot: native host disconnected (${reason ?? "no error"}); retrying in ${delay} ms`);
+      retry = setTimeout(connect, delay);
+    });
+
+    void syncConfigFromStorageAndHost();
+  };
+
+  browser.runtime.onMessage.addListener((raw: unknown, sender) => {
+    const msg = raw as
+      | ({
+          type?: string;
+          command?: SidebarCommand;
+          event?: string;
+          promptType?: unknown;
+          origin?: unknown;
+        } & Partial<Omit<RecorderContentEvent, "event">>)
+      | null;
+    if (!msg || typeof msg !== "object") return undefined;
+
+    if (msg.type === "tabpilot:sidebar" && msg.command) {
+      // Security (S4): only extension pages (sidebar), never content scripts in web tabs.
+      if (sender.tab) return undefined;
+      return session?.handleSidebarCommand(msg.command);
+    }
+
+    if (msg.type === "tabpilot:recorder-event" && typeof sender.tab?.id === "number" && msg.event) {
+      session?.onRecorderEvent(sender.tab.id, msg as RecorderContentEvent);
+      return undefined;
+    }
+
+    if (msg.type === "tabpilot:live-event" && typeof sender.tab?.id === "number") {
+      if (msg.event === "handoff_resumed") {
+        void agentSpace.onHandoffResumed(sender.tab.id);
+        return undefined;
+      }
+      if (msg.event === "prompt_requested" || msg.event === "prompt_resolved") {
+        const parsedPromptType = BrowserPromptTypeSchema.safeParse(msg.promptType);
+        if (parsedPromptType.success) {
+          void agentSpace.onBrowserPromptEvent(sender.tab.id, {
+            event: msg.event,
+            type: parsedPromptType.data,
+            origin: typeof msg.origin === "string" ? msg.origin : "",
+          });
+        }
+        return undefined;
+      }
+    }
+
+    return undefined;
+  });
+
+  browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (changeInfo.status === "complete" && tab.url) {
+      void session?.onTabUpdated(tabId, tab.url);
+      void agentSpace.onTabUpdated(tabId, tab.url);
+    }
+  });
+
+  browser.tabs.onRemoved.addListener((tabId) => {
+    session?.onTabRemoved(tabId);
+    agentSpace.onTabRemoved(tabId);
+  });
+
+  // Clicking the toolbar icon toggles the sidebar in Firefox (or opens sidePanel in Chromium).
+  browser.action?.onClicked?.addListener((tab) => {
+    const firefoxSidebar = (browser as unknown as { sidebarAction?: { toggle?: () => Promise<void> } }).sidebarAction;
+    if (firefoxSidebar?.toggle) {
+      void firefoxSidebar.toggle();
+      return;
+    }
+    const chromeSidePanel = (
+      browser as unknown as {
+        sidePanel?: { open?: (options: { windowId?: number; tabId?: number }) => Promise<void> };
+      }
+    ).sidePanel;
+    if (chromeSidePanel?.open) {
+      if (typeof tab?.windowId === "number") {
+        void chromeSidePanel.open({ windowId: tab.windowId }).catch(() => {});
+      } else if (typeof tab?.id === "number") {
+        void chromeSidePanel.open({ tabId: tab.id }).catch(() => {});
+      }
+    }
+  });
+
+  browser.alarms.create(RECONNECT_ALARM, { periodInMinutes: 1 });
+  browser.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name === RECONNECT_ALARM) connect();
+  });
+
+  void syncConfigFromStorageAndHost();
+  connect();
+});

@@ -1,0 +1,358 @@
+import { accessibleName, isVisible, labelTexts, normalize, roleOf } from "./locate.js";
+
+/**
+ * Compact, prompt-injection-hardened DOM snapshot and ephemeral ref registry (S2, S4).
+ * Pure DOM TypeScript: runs identically inside extension content scripts and Vitest/jsdom.
+ */
+
+export const DEFAULT_MAX_ELEMENTS = 150;
+export const MAX_SNAPSHOT_TEXT_CHARS = 4_000;
+export const MAX_SELECT_OPTIONS = 30;
+export const MAX_HREF_CHARS = 200;
+export const MAX_NAME_CHARS = 200;
+export const MAX_VALUE_CHARS = 500;
+
+const SKIPPED_TAGS = new Set(["script", "style", "noscript", "template", "datalist"]);
+const INTERACTIVE_ROLES = new Set([
+  "button",
+  "link",
+  "textbox",
+  "searchbox",
+  "combobox",
+  "listbox",
+  "option",
+  "checkbox",
+  "radio",
+  "switch",
+  "tab",
+  "menuitem",
+]);
+const NON_TEXT_INPUT_TYPES = new Set(["button", "submit", "reset", "image", "checkbox", "radio", "file", "hidden"]);
+const CANDIDATE_SELECTOR =
+  'a[href], button, input, textarea, select, [contenteditable="true"], [contenteditable=""], [role], [aria-selected], h1, h2, h3, h4, h5, h6';
+
+type LayoutElement = Element & {
+  checkVisibility?: (options?: Record<string, boolean>) => boolean;
+};
+
+export interface SnapshotBBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface SnapshotElement {
+  ref: string;
+  role: string;
+  tag: string;
+  name: string;
+  type?: string;
+  value?: string;
+  isPassword?: true;
+  checked?: boolean;
+  disabled?: boolean;
+  placeholder?: string;
+  href?: string;
+  options?: string[];
+  bbox?: SnapshotBBox;
+}
+
+export interface SnapshotSelectionField {
+  ref: string;
+  role: string;
+  name: string;
+  options?: string[];
+  value?: string;
+}
+
+export interface PageSnapshot {
+  untrustedPageData: true;
+  url: string;
+  title: string;
+  elementCount: number;
+  truncated: boolean;
+  elements: SnapshotElement[];
+  selectionFields?: SnapshotSelectionField[];
+  text?: string;
+}
+
+export interface SnapshotOptions {
+  maxElements?: number;
+  includeText?: boolean;
+}
+
+export interface RefRegistry {
+  get(ref: string): Element | null;
+  set(ref: string, el: Element): void;
+  clear(): void;
+  size(): number;
+}
+
+export function createRefRegistry(): RefRegistry {
+  const map = new Map<string, Element>();
+  return {
+    get(ref: string): Element | null {
+      const el = map.get(ref);
+      if (!el || !el.isConnected) return null;
+      return el;
+    },
+    set(ref: string, el: Element): void {
+      map.set(ref, el);
+    },
+    clear(): void {
+      map.clear();
+    },
+    size(): number {
+      return map.size;
+    },
+  };
+}
+
+/** True when element is inside TabPilot's own glass-box overlay UI. */
+export function isTabPilotUi(el: Element): boolean {
+  return el.closest('[data-tabpilot-ui="true"]') !== null;
+}
+
+/** Security (S2, S4): case-insensitive, whitespace-trimmed password input detection. */
+export function isPasswordInput(el: Element): boolean {
+  if (el.localName !== "input") return false;
+  const attrType = (el.getAttribute("type") ?? "").trim().toLowerCase();
+  const propType = ((el as HTMLInputElement).type ?? "").trim().toLowerCase();
+  return attrType === "password" || propType === "password";
+}
+
+function hasVisibleLayout(el: Element): boolean {
+  if (typeof (el as LayoutElement).checkVisibility !== "function") return true;
+  const rect = el.getBoundingClientRect();
+  const view = el.ownerDocument.defaultView;
+  if (rect.width === 0 && rect.height === 0) return false;
+  return rect.right + (view?.scrollX ?? 0) > 0 && rect.bottom + (view?.scrollY ?? 0) > 0;
+}
+
+/** True when an ancestor clips this element to zero width or height (e.g. rc-select ARIA mirrors). */
+function isZeroClippedByAncestor(el: Element): boolean {
+  if (typeof (el as LayoutElement).checkVisibility !== "function") return false;
+  const view = el.ownerDocument.defaultView;
+  if (!view) return false;
+  for (let cur = el.parentElement; cur; cur = cur.parentElement) {
+    const style = view.getComputedStyle(cur);
+    const clippedX = style.overflowX === "hidden" || style.overflowX === "clip" || style.overflow === "hidden";
+    const clippedY = style.overflowY === "hidden" || style.overflowY === "clip" || style.overflow === "hidden";
+    if (!clippedX && !clippedY) continue;
+    const rect = cur.getBoundingClientRect();
+    if ((clippedX && rect.width === 0) || (clippedY && rect.height === 0)) return true;
+  }
+  return false;
+}
+
+/**
+ * Detects visually styled custom checkbox/radio inputs (e.g. Ant Design, MUI, Tailwind sr-only)
+ * where the native <input type="checkbox|radio"> has opacity:0 or zero-size inside a visible
+ * label or control wrapper. Strictly limited to checkbox/radio so hidden text traps stay blocked.
+ */
+function styledControlHost(el: Element): Element | null {
+  if (el.localName !== "input") return null;
+  const type = (el.getAttribute("type") ?? "").trim().toLowerCase();
+  if (type !== "checkbox" && type !== "radio") return null;
+  if (el.hasAttribute("hidden") || el.closest("[hidden], [inert], [aria-hidden='true']")) return null;
+  const view = el.ownerDocument.defaultView;
+  if (view) {
+    const style = view.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden") return null;
+  }
+  const host = el.closest("label") ?? el.parentElement;
+  if (!host || isTabPilotUi(host)) return null;
+  if (!isVisible(host) || !hasVisibleLayout(host) || isZeroClippedByAncestor(host)) return null;
+  return host;
+}
+
+/** Visible page text with prompt-injection firewall and TabPilot UI exclusion. */
+export function visiblePageText(node: Node): string {
+  if (node.nodeType === 3) {
+    const text = node.nodeValue ?? "";
+    const parent = node.parentElement;
+    if (parent && text.trim() && !hasVisibleLayout(parent)) return "";
+    return text;
+  }
+  if (node.nodeType !== 1 && node.nodeType !== 9 && node.nodeType !== 11) return "";
+  if (node.nodeType === 1) {
+    const el = node as Element;
+    if (el.getAttribute("data-tabpilot-ui") === "true") return "";
+    if (SKIPPED_TAGS.has(el.localName) || !isVisible(el) || !hasVisibleLayout(el)) return "";
+    if (el.localName === "select") {
+      return Array.from((el as HTMLSelectElement).selectedOptions, (o) => o.textContent ?? "").join(" ");
+    }
+  }
+  let text = "";
+  for (const child of Array.from(node.childNodes)) {
+    text += visiblePageText(child);
+  }
+  return text;
+}
+
+function isEditableContent(el: Element): boolean {
+  const attr = el.getAttribute("contenteditable");
+  if (attr === null) return false;
+  const normalized = attr.trim().toLowerCase();
+  return normalized === "" || normalized === "true";
+}
+
+function isSnapshotCandidate(el: Element): boolean {
+  const tag = el.localName;
+  if (tag === "a") return el.hasAttribute("href");
+  if (tag === "button" || tag === "textarea" || tag === "select") return true;
+  if (tag === "input") {
+    const type = (el.getAttribute("type") ?? "text").trim().toLowerCase();
+    return type !== "hidden";
+  }
+  if (/^h[1-6]$/.test(tag)) return true;
+  if (isEditableContent(el)) return true;
+  const explicitRole = el.getAttribute("role")?.trim().split(/\s+/)[0]?.toLowerCase();
+  if (explicitRole !== undefined && INTERACTIVE_ROLES.has(explicitRole)) return true;
+  // Support ARIA-selected custom dropdown options (e.g. Ant Design .ant-select-item-option)
+  return el.hasAttribute("aria-selected") && tag !== "option";
+}
+
+function visibleSelectOptions(select: HTMLSelectElement): string[] {
+  const view = select.ownerDocument.defaultView;
+  const out: string[] = [];
+  for (const opt of Array.from(select.options)) {
+    if (out.length >= MAX_SELECT_OPTIONS) break;
+    if (opt.disabled || opt.hidden || opt.closest("optgroup[disabled]")) continue;
+    const style = view?.getComputedStyle(opt);
+    if (style && style.display === "none") continue;
+    const label = normalize(opt.textContent ?? opt.label ?? opt.value);
+    if (label) out.push(label);
+  }
+  return out;
+}
+
+function buildSnapshotElement(ref: string, el: Element, visualHost: Element | null = null): SnapshotElement {
+  const tag = el.localName;
+  const role =
+    roleOf(el) ?? (isEditableContent(el) ? "textbox" : el.hasAttribute("aria-selected") ? "option" : tag);
+  const hostText = visualHost ? normalize(visiblePageText(visualHost)) : "";
+  const rawName =
+    accessibleName(el) ||
+    labelTexts(el)[0] ||
+    hostText ||
+    (role === "option" ? normalize(visiblePageText(el)) : "");
+  const name = rawName.length > MAX_NAME_CHARS ? rawName.slice(0, MAX_NAME_CHARS) : rawName;
+
+  const item: SnapshotElement = { ref, role, tag, name };
+
+  if (tag === "input") {
+    const type = (el.getAttribute("type") ?? "text").trim().toLowerCase() || "text";
+    item.type = type;
+    if (isPasswordInput(el)) {
+      item.isPassword = true;
+    } else if (type === "checkbox" || type === "radio") {
+      item.checked = (el as HTMLInputElement).checked;
+    } else if (!NON_TEXT_INPUT_TYPES.has(type)) {
+      const val = (el as HTMLInputElement).value;
+      if (val !== "") item.value = val.slice(0, MAX_VALUE_CHARS);
+    }
+  } else if (tag === "textarea") {
+    const val = (el as HTMLTextAreaElement).value;
+    if (val !== "") item.value = val.slice(0, MAX_VALUE_CHARS);
+  } else if (tag === "select") {
+    const select = el as HTMLSelectElement;
+    item.options = visibleSelectOptions(select);
+    item.value = select.value;
+  } else if (role === "checkbox" || role === "radio" || role === "switch") {
+    item.checked = el.getAttribute("aria-checked") === "true";
+  } else if (role === "option") {
+    const ariaSelected = el.getAttribute("aria-selected")?.trim().toLowerCase();
+    if (ariaSelected === "true" || (ariaSelected === undefined && el.hasAttribute("selected"))) {
+      item.checked = true;
+    }
+  } else if (isEditableContent(el)) {
+    const val = normalize(visiblePageText(el));
+    if (val !== "") item.value = val.slice(0, MAX_VALUE_CHARS);
+  }
+
+  if ((el as HTMLButtonElement).disabled === true || el.getAttribute("aria-disabled") === "true") {
+    item.disabled = true;
+  }
+
+  const placeholder = normalize(el.getAttribute("placeholder") ?? "");
+  if (placeholder) item.placeholder = placeholder;
+
+  if (tag === "a" || role === "link") {
+    const rawHref = (el.getAttribute("href") ?? "").trim();
+    if (rawHref) item.href = rawHref.slice(0, MAX_HREF_CHARS);
+  }
+
+  const ownRect = el.getBoundingClientRect();
+  const rect = ownRect.width > 0 || ownRect.height > 0 ? ownRect : (visualHost?.getBoundingClientRect() ?? ownRect);
+  if (rect.width > 0 || rect.height > 0) {
+    item.bbox = {
+      x: Math.round(rect.x ?? rect.left),
+      y: Math.round(rect.y ?? rect.top),
+      w: Math.round(rect.width),
+      h: Math.round(rect.height),
+    };
+  }
+
+  return item;
+}
+
+export function takeSnapshot(doc: Document, registry: RefRegistry, options: SnapshotOptions = {}): PageSnapshot {
+  const maxElements = Math.max(0, options.maxElements ?? DEFAULT_MAX_ELEMENTS);
+  const includeText = options.includeText ?? true;
+
+  registry.clear();
+
+  const root = doc.body ?? doc.documentElement;
+  const elements: SnapshotElement[] = [];
+  let truncated = false;
+
+  if (root) {
+    const candidates = Array.from(root.querySelectorAll(CANDIDATE_SELECTOR));
+    for (const el of candidates) {
+      if (isTabPilotUi(el)) continue;
+      if (!isSnapshotCandidate(el)) continue;
+      const ownVisible = isVisible(el) && hasVisibleLayout(el) && !isZeroClippedByAncestor(el);
+      const visualHost = ownVisible ? null : styledControlHost(el);
+      if (!ownVisible && !visualHost) continue;
+      if (elements.length >= maxElements) {
+        truncated = true;
+        break;
+      }
+      const ref = `e${elements.length + 1}`;
+      registry.set(ref, el);
+      elements.push(buildSnapshotElement(ref, el, visualHost));
+    }
+  }
+
+  const selectionFields: SnapshotSelectionField[] = [];
+  for (const item of elements) {
+    if (item.tag === "select" || item.role === "combobox" || item.role === "listbox" || item.role === "radio") {
+      selectionFields.push({
+        ref: item.ref,
+        role: item.role,
+        name: item.name,
+        ...(item.options && item.options.length > 0 ? { options: item.options } : {}),
+        ...(item.value !== undefined ? { value: item.value } : {}),
+      });
+    }
+  }
+
+  const snapshot: PageSnapshot = {
+    untrustedPageData: true,
+    url: doc.location?.href ?? "",
+    title: doc.title ?? "",
+    elementCount: elements.length,
+    truncated,
+    elements,
+    ...(selectionFields.length > 0 ? { selectionFields } : {}),
+  };
+
+  if (includeText) {
+    const compact = root ? normalize(visiblePageText(root)) : "";
+    snapshot.text = compact.length > MAX_SNAPSHOT_TEXT_CHARS ? compact.slice(0, MAX_SNAPSHOT_TEXT_CHARS) : compact;
+  }
+
+  return snapshot;
+}

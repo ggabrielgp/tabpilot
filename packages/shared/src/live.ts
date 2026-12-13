@@ -1,0 +1,186 @@
+import { z } from "zod";
+import { TargetSchema } from "./recipe.js";
+
+/**
+ * Live browser agent protocol schemas (V2 Milestone 1).
+ * See docs/ARCHITECTURE-V2.md and odd/tasks/v2-live-agent.md.
+ */
+
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+function isWellFormedUnicode(value: string): boolean {
+  const fn = (value as unknown as { isWellFormed?: () => boolean }).isWellFormed;
+  return typeof fn === "function" ? fn.call(value) : !LONE_SURROGATE.test(value);
+}
+
+/**
+ * Security boundary (S4): live navigation accepts only absolute http(s) URLs.
+ * Rejects whitespace, control characters, backslashes, and non-http(s) schemes
+ * (file:, javascript:, about:, chrome:, moz-extension:, data:, etc.).
+ */
+export function httpUrlProblem(url: string): string | undefined {
+  if (url.length === 0) return "url must be an absolute http(s) URL";
+  if (/[\s\\\u0000-\u001f\u007f]/.test(url)) {
+    return "url must not contain whitespace, control characters or backslashes";
+  }
+  if (!/^https?:\/\/[^/?#]+/i.test(url)) {
+    return "url must be an absolute http(s) URL";
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return "url must be an absolute http(s) URL";
+  }
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+    return "url must be an absolute http(s) URL";
+  }
+  return undefined;
+}
+
+export const HttpUrlSchema = z.string().superRefine((url, ctx) => {
+  const problem = httpUrlProblem(url);
+  if (problem) ctx.addIssue({ code: "custom", message: problem });
+});
+
+export const LiveRefSchema = z.string().regex(/^e[1-9][0-9]{0,4}$/, "ref must match e1..e99999");
+
+const WellFormedStringSchema = z.string().refine(isWellFormedUnicode, {
+  message: "value must be well-formed Unicode",
+});
+
+export const LiveActionSchema = z
+  .discriminatedUnion("op", [
+    z.strictObject({
+      op: z.literal("goto"),
+      url: HttpUrlSchema,
+    }),
+    z.strictObject({
+      op: z.literal("click"),
+      ref: LiveRefSchema.optional(),
+      target: TargetSchema.optional(),
+    }),
+    z.strictObject({
+      op: z.literal("fill"),
+      ref: LiveRefSchema.optional(),
+      target: TargetSchema.optional(),
+      value: WellFormedStringSchema,
+    }),
+    z.strictObject({
+      op: z.literal("select"),
+      ref: LiveRefSchema.optional(),
+      target: TargetSchema.optional(),
+      value: z.string(),
+    }),
+    z.strictObject({
+      op: z.literal("press"),
+      key: z.string().min(1).max(32),
+      ref: LiveRefSchema.optional(),
+      target: TargetSchema.optional(),
+    }),
+    z.strictObject({
+      op: z.literal("scroll"),
+      direction: z.enum(["up", "down", "top", "bottom"]),
+      amount: z.int().positive().max(10_000).optional(),
+      ref: LiveRefSchema.optional(),
+    }),
+    z.strictObject({
+      op: z.literal("waitFor"),
+      ref: LiveRefSchema.optional(),
+      target: TargetSchema.optional(),
+      text: z.string().min(1).max(200).optional(),
+      timeoutMs: z.int().positive().max(30_000).optional(),
+    }),
+  ])
+  .superRefine((action, ctx) => {
+    if ((action.op === "click" || action.op === "fill" || action.op === "select") && !action.ref && !action.target) {
+      ctx.addIssue({
+        code: "custom",
+        message: `${action.op} action requires at least one of ref or target`,
+      });
+    }
+    if (action.op === "waitFor" && !action.ref && !action.target && !action.text) {
+      ctx.addIssue({
+        code: "custom",
+        message: "waitFor action requires at least one of ref, target, or text",
+      });
+    }
+  });
+
+export const BrowserCommandSchema = z.discriminatedUnion("action", [
+  z.strictObject({
+    action: z.literal("open"),
+    url: HttpUrlSchema,
+    newTab: z.boolean().optional(),
+  }),
+  z.strictObject({
+    action: z.literal("tabs"),
+  }),
+  z.strictObject({
+    action: z.literal("close"),
+    tabId: z.int().positive(),
+    force: z.boolean().optional(),
+  }),
+  z.strictObject({
+    action: z.literal("snapshot"),
+    tabId: z.int().positive().optional(),
+    maxElements: z.int().min(1).max(300).optional(),
+    includeText: z.boolean().optional(),
+  }),
+  z.strictObject({
+    action: z.literal("act"),
+    tabId: z.int().positive().optional(),
+    actions: z.array(LiveActionSchema).min(1).max(20),
+    visual: z.boolean().optional(),
+    snapshotAfter: z.boolean().optional(),
+  }),
+  z.strictObject({
+    action: z.literal("screenshot"),
+    tabId: z.int().positive().optional(),
+    quality: z.int().min(20).max(95).optional(),
+  }),
+  z.strictObject({
+    action: z.literal("wait_for_human"),
+    tabId: z.int().positive().optional(),
+    reason: z.string().min(1).max(300),
+    mode: z.enum(["notify", "block"]).optional(),
+    timeoutMs: z.int().positive().max(300_000).optional(),
+  }),
+  z.strictObject({
+    action: z.literal("get_trace"),
+    tabId: z.int().positive().optional(),
+  }),
+]);
+
+export const LIVE_TOOL_NAMES = [
+  "browser_open",
+  "browser_tabs",
+  "browser_close",
+  "browser_snapshot",
+  "browser_act",
+  "browser_screenshot",
+  "browser_wait_for_human",
+  "browser_get_trace",
+  "browser_save_recipe",
+] as const;
+
+export const LocaleSchema = z.enum(["en", "es"]);
+
+export const BrowserPromptTypeSchema = z.enum(["geolocation", "notifications"]);
+
+export const UserConfigSchema = z.strictObject({
+  locale: LocaleSchema.default("en"),
+  keepTabsOpen: z.boolean().default(false),
+  pauseOnBrowserPrompts: z.boolean().default(true),
+  showVisualOverlay: z.boolean().default(true),
+  autoLearnRecipes: z.boolean().default(true),
+});
+
+export type LiveRef = z.infer<typeof LiveRefSchema>;
+export type LiveAction = z.infer<typeof LiveActionSchema>;
+export type BrowserCommand = z.infer<typeof BrowserCommandSchema>;
+export type LiveToolName = (typeof LIVE_TOOL_NAMES)[number];
+export type Locale = z.infer<typeof LocaleSchema>;
+export type BrowserPromptType = z.infer<typeof BrowserPromptTypeSchema>;
+export type UserConfig = z.output<typeof UserConfigSchema>;
+export type UserConfigInput = z.input<typeof UserConfigSchema>;

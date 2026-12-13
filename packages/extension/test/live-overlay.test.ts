@@ -1,0 +1,384 @@
+import { describe, expect, it, vi } from "vitest";
+import { JSDOM } from "jsdom";
+import { createLiveOverlay } from "../lib/live-overlay.js";
+import { isVisible } from "../lib/locate.js";
+
+const makeDoc = () => {
+  const dom = new JSDOM(
+    `<!doctype html><body>
+      <button id="target">Click me</button>
+    </body>`,
+    { url: "https://example.com/" },
+  );
+  const doc = dom.window.document;
+  const btn = doc.getElementById("target")!;
+  btn.getBoundingClientRect = () =>
+    ({ x: 100, y: 200, left: 100, top: 200, right: 220, bottom: 240, width: 120, height: 40, toJSON: () => ({}) }) as DOMRect;
+  return { doc, btn };
+};
+
+describe("createLiveOverlay", () => {
+  it("mounts all visual components inside a single [data-tabpilot-ui='true'] container with max z-index", () => {
+    const { doc } = makeDoc();
+    const overlay = createLiveOverlay(doc, { animationMs: 0 });
+
+    const root = doc.querySelector('[data-tabpilot-ui="true"]') as HTMLElement | null;
+    expect(root).not.toBeNull();
+    expect(root!.style.zIndex).toBe("2147483647");
+    expect(root!.style.position).toBe("fixed");
+
+    expect(root!.querySelector('[data-tabpilot-role="aura"]')).not.toBeNull();
+    expect(root!.querySelector('style[data-tabpilot-ui="true"]')).not.toBeNull();
+    expect(root!.querySelector('[data-tabpilot-role="cursor"]')).not.toBeNull();
+    expect(root!.querySelector('[data-tabpilot-role="cursor"] svg')).not.toBeNull();
+    expect(root!.querySelector('[data-tabpilot-role="highlight"]')).not.toBeNull();
+    expect(root!.querySelector('[data-tabpilot-role="pill"]')).not.toBeNull();
+    expect(root!.querySelector('[data-tabpilot-role="status-dot"]')).not.toBeNull();
+    expect(root!.querySelector('[data-tabpilot-action="pause"]')).not.toBeNull();
+    expect(root!.querySelector('[data-tabpilot-action="resume"]')).not.toBeNull();
+    expect(root!.querySelector('[data-tabpilot-role="handoff-reason"]')).not.toBeNull();
+    // S3: NO separate top banner — unified bottom-right pill only
+    expect(root!.querySelector('[data-tabpilot-role="handoff"]')).toBeNull();
+
+    overlay.destroy();
+    expect(doc.querySelector('[data-tabpilot-ui="true"]')).toBeNull();
+  });
+
+  it("renders a full-viewport state-aware colorful aura marked data-tabpilot-ui='true' and cleans up on hide/destroy", async () => {
+    const { doc, btn } = makeDoc();
+    const overlay = createLiveOverlay(doc, { animationMs: 0 });
+
+    const aura = doc.querySelector('[data-tabpilot-role="aura"]') as HTMLElement | null;
+    const styleEl = doc.querySelector('style[data-tabpilot-ui="true"]') as HTMLStyleElement | null;
+    expect(aura).not.toBeNull();
+    expect(styleEl).not.toBeNull();
+
+    expect(aura!.getAttribute("data-tabpilot-ui")).toBe("true");
+    expect(aura!.style.position).toBe("fixed");
+    expect(aura!.style.pointerEvents).toBe("none");
+    expect(aura!.style.zIndex).toBe("2147483645");
+    expect(aura!.style.display).toBe("none");
+
+    // Style defines colorful active & warm handoff keyframes and honors prefers-reduced-motion
+    expect(styleEl!.textContent).toContain("@keyframes");
+    expect(styleEl!.textContent).toContain("prefers-reduced-motion: reduce");
+    expect(styleEl!.textContent).toContain('data-tabpilot-aura-mode="active"');
+    expect(styleEl!.textContent).toContain('data-tabpilot-aura-mode="handoff"');
+
+    // locate.ts must ignore the aura and style nodes
+    expect(isVisible(aura!)).toBe(false);
+    expect(isVisible(styleEl!)).toBe(false);
+
+    // Active via showStatus
+    overlay.showStatus("TabPilot · Step 1/2: Clicking");
+    expect(aura!.style.display).not.toBe("none");
+    expect(aura!.getAttribute("data-tabpilot-aura-mode")).toBe("active");
+
+    // Hide resets aura along with pill, cursor, highlight
+    overlay.hide();
+    expect(aura!.style.display).toBe("none");
+
+    // Active via moveTo
+    await overlay.moveTo(btn);
+    expect(aura!.style.display).not.toBe("none");
+    expect(aura!.getAttribute("data-tabpilot-aura-mode")).toBe("active");
+
+    overlay.hide();
+    expect(aura!.style.display).toBe("none");
+
+    // Active via highlight
+    overlay.highlight(btn);
+    expect(aura!.style.display).not.toBe("none");
+    expect(aura!.getAttribute("data-tabpilot-aura-mode")).toBe("active");
+
+    // Shift to warm amber handoff mode during showHandoff
+    const handoffPromise = overlay.showHandoff("Enter 2FA code");
+    expect(aura!.style.display).not.toBe("none");
+    expect(aura!.getAttribute("data-tabpilot-aura-mode")).toBe("handoff");
+
+    // Resuming via resumeHandoff() resolves handoff cleanly
+    overlay.resumeHandoff();
+    await handoffPromise;
+    expect(aura!.style.display).toBe("none");
+
+    // Destroy removes root including style & aura
+    overlay.destroy();
+    expect(doc.querySelector('[data-tabpilot-role="aura"]')).toBeNull();
+    expect(doc.querySelector('style[data-tabpilot-ui="true"]')).toBeNull();
+  });
+
+  it("updates status pill via textContent and invokes onPause immediately when Pause is clicked", () => {
+    const { doc } = makeDoc();
+    const onPause = vi.fn();
+    const overlay = createLiveOverlay(doc, { animationMs: 0, onPause });
+
+    overlay.showStatus("TabPilot · Step 2/4: Filling <script>alert(1)</script>");
+    const pill = doc.querySelector('[data-tabpilot-role="pill"]') as HTMLElement;
+    const status = doc.querySelector('[data-tabpilot-role="status"]') as HTMLElement;
+    expect(pill.style.display).not.toBe("none");
+    expect(status.textContent).toBe("TabPilot · Step 2/4: Filling <script>alert(1)</script>");
+    expect(status.querySelector("script")).toBeNull();
+
+    const pauseBtn = doc.querySelector('[data-tabpilot-action="pause"]') as HTMLButtonElement;
+    pauseBtn.click();
+    expect(onPause).toHaveBeenCalledTimes(1);
+
+    overlay.destroy();
+  });
+
+  it("moves cursor, highlights element bounding box, pulses click immediately when animationMs === 0, and hides cleanly", async () => {
+    const { doc, btn } = makeDoc();
+    const overlay = createLiveOverlay(doc, { animationMs: 0 });
+
+    await overlay.moveTo(btn);
+    const cursor = doc.querySelector('[data-tabpilot-role="cursor"]') as HTMLElement;
+    expect(cursor.style.display).not.toBe("none");
+    expect(cursor.style.transform).toContain("160px");
+    expect(cursor.style.transform).toContain("220px");
+
+    overlay.highlight(btn);
+    const ring = doc.querySelector('[data-tabpilot-role="highlight"]') as HTMLElement;
+    expect(ring.style.display).not.toBe("none");
+    expect(ring.style.width).not.toBe("0px");
+
+    await overlay.pulseClick(btn);
+
+    overlay.clearHighlight();
+    expect(ring.style.display).toBe("none");
+
+    overlay.hide();
+    expect(cursor.style.display).toBe("none");
+
+    overlay.destroy();
+  });
+
+  it("transforms the unified bottom-right pill into amber handoff mode safely with textContent and resolves on Continue (S3)", async () => {
+    const { doc } = makeDoc();
+    const overlay = createLiveOverlay(doc, { animationMs: 0 });
+
+    const maliciousReason = 'Complete 2FA <img src=x onerror="window.__xss=1"> now';
+    let resolved = false;
+    const handoffPromise = overlay.showHandoff(maliciousReason).then(() => {
+      resolved = true;
+    });
+
+    // No separate top banner exists
+    expect(doc.querySelector('[data-tabpilot-role="handoff"]')).toBeNull();
+
+    const pill = doc.querySelector('[data-tabpilot-role="pill"]') as HTMLElement;
+    const status = pill.querySelector('[data-tabpilot-role="status"]') as HTMLElement;
+    const reasonEl = pill.querySelector('[data-tabpilot-role="handoff-reason"]') as HTMLElement;
+    const pauseBtn = pill.querySelector('[data-tabpilot-action="pause"]') as HTMLButtonElement;
+    const resumeBtn = pill.querySelector('[data-tabpilot-action="resume"]') as HTMLButtonElement;
+
+    expect(pill.getAttribute("data-tabpilot-ui")).toBe("true");
+    expect(pill.getAttribute("data-tabpilot-pill-mode")).toBe("handoff");
+    expect(pill.style.display).not.toBe("none");
+    expect(pill.style.borderColor).toContain("245, 158, 11");
+    expect(status.textContent).toBe("Waiting for your action");
+    expect(reasonEl.style.display).not.toBe("none");
+    expect(reasonEl.textContent).toBe(maliciousReason);
+    expect(pill.querySelector("img")).toBeNull();
+    expect(pauseBtn.style.display).toBe("none");
+    expect(resumeBtn.style.display).not.toBe("none");
+    expect(resumeBtn.textContent).toBe("Continue");
+    expect(resolved).toBe(false);
+
+    resumeBtn.click();
+
+    await handoffPromise;
+    expect(resolved).toBe(true);
+    expect(pill.style.display).toBe("none");
+
+    overlay.destroy();
+  });
+
+  it("supports hideHandoff() and idempotent destroy()", () => {
+    const { doc } = makeDoc();
+    const overlay = createLiveOverlay(doc, { animationMs: 0 });
+
+    void overlay.showHandoff("Solve captcha");
+    const pill = doc.querySelector('[data-tabpilot-role="pill"]') as HTMLElement;
+    expect(pill.style.display).not.toBe("none");
+    expect(pill.getAttribute("data-tabpilot-pill-mode")).toBe("handoff");
+
+    overlay.hideHandoff();
+    expect(pill.style.display).toBe("none");
+
+    overlay.destroy();
+    overlay.destroy();
+    expect(doc.querySelector('[data-tabpilot-ui="true"]')).toBeNull();
+  });
+
+  it("supports persistent standby aura mode with compact pill and marks every created node data-tabpilot-ui='true'", async () => {
+    const { doc, btn } = makeDoc();
+    const overlay = createLiveOverlay(doc, { animationMs: 0 });
+
+    const root = doc.querySelector('[data-tabpilot-ui="true"]') as HTMLElement;
+    const styleEl = doc.querySelector('style[data-tabpilot-ui="true"]') as HTMLStyleElement;
+    const aura = doc.querySelector('[data-tabpilot-role="aura"]') as HTMLElement;
+    const pill = doc.querySelector('[data-tabpilot-role="pill"]') as HTMLElement;
+    const status = doc.querySelector('[data-tabpilot-role="status"]') as HTMLElement;
+    const pauseBtn = doc.querySelector('[data-tabpilot-action="pause"]') as HTMLButtonElement;
+    const resumeBtn = doc.querySelector('[data-tabpilot-action="resume"]') as HTMLButtonElement;
+    const cursor = doc.querySelector('[data-tabpilot-role="cursor"]') as HTMLElement;
+    const ring = doc.querySelector('[data-tabpilot-role="highlight"]') as HTMLElement;
+
+    expect(styleEl.textContent).toContain('data-tabpilot-aura-mode="standby"');
+    expect(styleEl.textContent).toContain('data-tabpilot-pill-mode="handoff"');
+    for (const node of root.querySelectorAll("*")) {
+      expect(node.getAttribute("data-tabpilot-ui")).toBe("true");
+    }
+
+    await overlay.moveTo(btn);
+    overlay.highlight(btn);
+    expect(cursor.style.display).not.toBe("none");
+    expect(ring.style.display).not.toBe("none");
+
+    overlay.setStandby();
+    expect(aura.style.display).not.toBe("none");
+    expect(aura.getAttribute("data-tabpilot-aura-mode")).toBe("standby");
+    expect(pill.style.display).not.toBe("none");
+    expect(pill.getAttribute("data-tabpilot-pill-mode")).toBe("standby");
+    expect(status.textContent).toBe("Agent standby");
+    // Standby hides Pause (nothing is actively executing) and keeps the agent cursor visible
+    expect(pauseBtn.style.display).toBe("none");
+    expect(resumeBtn.style.display).toBe("none");
+    expect(cursor.style.display).not.toBe("none");
+    expect(ring.style.display).toBe("none");
+
+    // Active status shows Pause button and keeps cursor visible
+    overlay.showStatus("Step 1/2: Clicking…");
+    expect(pill.getAttribute("data-tabpilot-pill-mode")).toBe("active");
+    expect(pauseBtn.style.display).not.toBe("none");
+    expect(pauseBtn.textContent).toBe("Pause");
+    expect(cursor.style.display).not.toBe("none");
+
+    overlay.setStandby("TabPilot · Ready on Starken");
+    expect(status.textContent).toBe("TabPilot · Ready on Starken");
+    expect(pauseBtn.style.display).toBe("none");
+    expect(cursor.style.display).not.toBe("none");
+
+    // hide() removes cursor, aura, and pill when visual overlay is turned off or paused
+    overlay.hide();
+    expect(cursor.style.display).toBe("none");
+
+    overlay.destroy();
+  });
+
+  it("supports non-blocking showHandoffBanner in unified pill with onResume callback and prefixes/restores doc.title", async () => {
+    const { doc } = makeDoc();
+    doc.title = "My Bank Portal";
+    const overlay = createLiveOverlay(doc, { animationMs: 0 });
+
+    overlay.setStandby();
+    const onResume = vi.fn();
+    const reason = 'Sign in & enter <script>bad()</script> code';
+    overlay.showHandoffBanner(reason, onResume);
+
+    const aura = doc.querySelector('[data-tabpilot-role="aura"]') as HTMLElement;
+    const pill = doc.querySelector('[data-tabpilot-role="pill"]') as HTMLElement;
+    const status = pill.querySelector('[data-tabpilot-role="status"]') as HTMLElement;
+    const reasonEl = pill.querySelector('[data-tabpilot-role="handoff-reason"]') as HTMLElement;
+    const pauseBtn = pill.querySelector('[data-tabpilot-action="pause"]') as HTMLButtonElement;
+    const resumeBtn = pill.querySelector('[data-tabpilot-action="resume"]') as HTMLButtonElement;
+
+    expect(doc.querySelector('[data-tabpilot-role="handoff"]')).toBeNull();
+    expect(aura.getAttribute("data-tabpilot-aura-mode")).toBe("handoff");
+    expect(pill.style.display).not.toBe("none");
+    expect(pill.getAttribute("data-tabpilot-pill-mode")).toBe("handoff");
+    expect(status.textContent).toBe("Waiting for your action");
+    expect(reasonEl.textContent).toBe(reason);
+    expect(pill.querySelector("script")).toBeNull();
+    expect(pauseBtn.style.display).toBe("none");
+    expect(resumeBtn.style.display).not.toBe("none");
+    expect(resumeBtn.textContent).toBe("Continue");
+    expect(doc.title).toBe("🔔 [Action needed] My Bank Portal");
+
+    // Repeated call must not double-prefix doc.title
+    overlay.showHandoffBanner(reason, onResume);
+    expect(doc.title).toBe("🔔 [Action needed] My Bank Portal");
+
+    // Clicking Continue restores doc.title, returns pill & aura to standby, and calls onResume once
+    resumeBtn.click();
+    expect(onResume).toHaveBeenCalledTimes(1);
+    expect(pill.style.display).not.toBe("none");
+    expect(pill.getAttribute("data-tabpilot-pill-mode")).toBe("standby");
+    expect(status.textContent).toBe("Agent standby");
+    expect(pauseBtn.style.display).toBe("none");
+    expect(resumeBtn.style.display).toBe("none");
+    expect(reasonEl.style.display).toBe("none");
+    expect(doc.title).toBe("My Bank Portal");
+    expect(aura.getAttribute("data-tabpilot-aura-mode")).toBe("standby");
+
+    // hideHandoff restores title and standby pill without invoking onResume
+    const onResume2 = vi.fn();
+    overlay.showHandoffBanner("Confirm order", onResume2);
+    expect(doc.title).toBe("🔔 [Action needed] My Bank Portal");
+    overlay.hideHandoff();
+    expect(onResume2).not.toHaveBeenCalled();
+    expect(pill.getAttribute("data-tabpilot-pill-mode")).toBe("standby");
+    expect(doc.title).toBe("My Bank Portal");
+    expect(aura.getAttribute("data-tabpilot-aura-mode")).toBe("standby");
+
+    // resumeHandoff restores title and standby pill
+    overlay.showHandoffBanner("Approve transfer");
+    expect(doc.title).toBe("🔔 [Action needed] My Bank Portal");
+    overlay.resumeHandoff();
+    expect(doc.title).toBe("My Bank Portal");
+    expect(pill.getAttribute("data-tabpilot-pill-mode")).toBe("standby");
+
+    // hide() restores title and hides pill
+    overlay.showHandoffBanner("Verify identity");
+    expect(doc.title).toBe("🔔 [Action needed] My Bank Portal");
+    overlay.hide();
+    expect(doc.title).toBe("My Bank Portal");
+    expect(pill.style.display).toBe("none");
+
+    // destroy() restores title even during blocking handoff
+    const pending = overlay.showHandoff("Solve CAPTCHA");
+    expect(doc.title).toBe("🔔 [Action needed] My Bank Portal");
+    overlay.destroy();
+    await pending;
+    expect(doc.title).toBe("My Bank Portal");
+  });
+
+  it("supports EN and ES localization via options.locale and setLocale() across standby, active, and handoff (S3, S4)", () => {
+    const { doc } = makeDoc();
+    doc.title = "Starken";
+    const overlay = createLiveOverlay(doc, { animationMs: 0, locale: "es" });
+
+    const pill = doc.querySelector('[data-tabpilot-role="pill"]') as HTMLElement;
+    const status = pill.querySelector('[data-tabpilot-role="status"]') as HTMLElement;
+    const pauseBtn = pill.querySelector('[data-tabpilot-action="pause"]') as HTMLButtonElement;
+    const resumeBtn = pill.querySelector('[data-tabpilot-action="resume"]') as HTMLButtonElement;
+
+    overlay.setStandby();
+    expect(status.textContent).toBe("En espera");
+    expect(pauseBtn.textContent).toBe("Pausar");
+
+    overlay.showHandoffBanner("Ingresa tu clave");
+    expect(pill.getAttribute("data-tabpilot-pill-mode")).toBe("handoff");
+    expect(status.textContent).toBe("Esperando tu acción");
+    expect(resumeBtn.textContent).toBe("Continuar");
+    expect(doc.title).toBe("🔔 [Acción requerida] Starken");
+
+    // Switching locale dynamically while in handoff updates pill text and doc.title immediately
+    overlay.setLocale("en");
+    expect(status.textContent).toBe("Waiting for your action");
+    expect(resumeBtn.textContent).toBe("Continue");
+    expect(pauseBtn.textContent).toBe("Pause");
+    expect(doc.title).toBe("🔔 [Action needed] Starken");
+
+    overlay.resumeHandoff();
+    expect(status.textContent).toBe("Agent standby");
+    expect(doc.title).toBe("Starken");
+
+    // Switching back to Spanish while in standby updates standby label immediately
+    overlay.setLocale("es");
+    expect(status.textContent).toBe("En espera");
+    expect(pauseBtn.textContent).toBe("Pausar");
+
+    overlay.destroy();
+  });
+});

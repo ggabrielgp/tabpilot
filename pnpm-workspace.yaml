@@ -1,0 +1,6 @@
+packages:
+  - packages/*
+
+# esbuild verifies its platform binary in a postinstall script.
+allowBuilds:
+  esbuild: true

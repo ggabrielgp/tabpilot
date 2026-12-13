@@ -1,0 +1,959 @@
+import {
+  UserConfigSchema,
+  httpUrlProblem,
+  type BridgeError,
+  type BrowserCommand,
+  type LiveAction,
+  type Step,
+  type UserConfig,
+  type UserConfigInput,
+} from "@tabpilot/shared";
+import { DEFAULT_LOCALE, getStrings, normalizeLocale, type Locale } from "./i18n.js";
+import type { BatchResult, HumanWaitResult } from "./live-actor.js";
+import type { PendingBrowserPrompt, PermissionBridgeEvent } from "./permission-watcher.js";
+import type { RunOutcome } from "./run.js";
+
+/**
+ * Pure Agent Space tab/window coordinator (S1, S3, S4).
+ * Uses zero direct browser.* APIs so every security boundary and batch flow
+ * is deterministic and testable with a fake AgentBrowserAdapter.
+ */
+
+export interface AgentSpaceStatus {
+  status: "idle" | "running" | "paused" | "waiting_for_human";
+  tabCount: number;
+  activeTabId: number | null;
+  detail?: string;
+}
+
+export interface AgentTabInfo {
+  tabId: number;
+  url: string;
+  title: string;
+  windowId?: number;
+}
+
+export type LiveContentMessage =
+  | { type: "tabpilot:live"; action: "snapshot"; maxElements?: number; includeText?: boolean }
+  | {
+      type: "tabpilot:live";
+      action: "act";
+      actions: LiveAction[];
+      visual?: boolean;
+      snapshotAfter?: boolean;
+      locale?: Locale;
+    }
+  | { type: "tabpilot:live"; action: "pause" }
+  | { type: "tabpilot:live"; action: "set_standby"; text?: string; locale?: Locale }
+  | { type: "tabpilot:live"; action: "hide_overlay" }
+  | { type: "tabpilot:live"; action: "start_handoff"; reason: string; locale?: Locale }
+  | { type: "tabpilot:live"; action: "wait_for_human"; reason: string; timeoutMs?: number; locale?: Locale }
+  | { type: "tabpilot:live"; action: "resume_human" }
+  | { type: "tabpilot:live"; action: "set_locale"; locale: Locale }
+  | { type: "tabpilot:live"; action: "init_permission_bridge"; channelToken: string }
+  | { type: "tabpilot:live"; action: "check_pending_prompt" };
+
+export interface AgentBrowserAdapter {
+  hasHostAccess(url: string): Promise<boolean>;
+  openTab(url: string): Promise<AgentTabInfo>;
+  navigate(tabId: number, url: string): Promise<AgentTabInfo>;
+  getTab(tabId: number): Promise<AgentTabInfo | null>;
+  closeTab(tabId: number): Promise<void>;
+  injectLiveScript(tabId: number): Promise<void>;
+  injectPermissionHook?(tabId: number, channelToken: string): Promise<void>;
+  sendLiveMessage(tabId: number, message: LiveContentMessage): Promise<unknown>;
+  captureTab(tabId: number, quality?: number): Promise<{ data: string; mimeType?: string }>;
+  focusTab(tabId: number): Promise<void>;
+}
+
+export interface AgentSpaceOptions {
+  onStatusChange?: (status: AgentSpaceStatus) => void;
+  locale?: Locale;
+  config?: UserConfigInput;
+}
+
+export interface AgentSpace {
+  execute(command: BrowserCommand): Promise<RunOutcome>;
+  pause(): Promise<void>;
+  resumeHuman(): Promise<void>;
+  closeAll(): Promise<void>;
+  onTabUpdated(tabId: number, url: string): Promise<void>;
+  onHandoffResumed(tabId: number): Promise<void>;
+  onBrowserPromptEvent(tabId: number, event: PermissionBridgeEvent): Promise<void>;
+  onTabRemoved(tabId: number): void;
+  getStatus(): AgentSpaceStatus;
+  getLocale(): Locale;
+  setLocale(locale: Locale): Promise<void>;
+  getConfig(): UserConfig;
+  setConfig(next: Partial<UserConfig>): Promise<void>;
+}
+
+const DATA_URI_RE = /^data:([^;]+);base64,(.*)$/s;
+const MAX_TRACE_STEPS = 200;
+
+function deriveHttpDomain(url: string): string {
+  if (httpUrlProblem(url)) return "";
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+function failure(code: BridgeError["code"], message: string, step?: BridgeError["step"]): RunOutcome {
+  return {
+    ok: false,
+    error: step ? { code, message, step } : { code, message },
+  };
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function generateChannelToken(): string {
+  const cryptoObj = globalThis.crypto;
+  if (cryptoObj && typeof cryptoObj.randomUUID === "function") {
+    return cryptoObj.randomUUID();
+  }
+  if (cryptoObj && typeof cryptoObj.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    cryptoObj.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
+}
+
+export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpaceOptions = {}): AgentSpace {
+  const ownedTabs = new Set<number>();
+  const runningTabIds = new Set<number>();
+  const traces = new Map<number, Step[]>();
+  const pendingPrompts = new Map<number, PendingBrowserPrompt>();
+  let config: UserConfig = UserConfigSchema.parse({
+    ...(options.locale ? { locale: normalizeLocale(options.locale) } : { locale: DEFAULT_LOCALE }),
+    ...(options.config ?? {}),
+  });
+  let activeTabId: number | null = null;
+  let windowId: number | null = null;
+  let status: AgentSpaceStatus["status"] = "idle";
+  let detail: string | undefined;
+  let waitingTabId: number | null = null;
+  let waitingMode: "notify" | "block" | null = null;
+  let waitingSource: "manual" | "browser_prompt" | null = null;
+  let pauseRequested = false;
+
+  const appendTraceSteps = (tabId: number, steps: readonly Step[] | undefined) => {
+    if (!steps || steps.length === 0) return;
+    let trace = traces.get(tabId);
+    if (!trace) {
+      trace = [];
+      traces.set(tabId, trace);
+    }
+    for (const step of steps) {
+      const prev = trace[trace.length - 1];
+      if (step.op === "goto" && prev?.op === "goto" && prev.url === step.url) {
+        continue;
+      }
+      if (trace.length >= MAX_TRACE_STEPS) break;
+      trace.push(step);
+    }
+  };
+
+  const getStatus = (): AgentSpaceStatus => ({
+    status,
+    tabCount: ownedTabs.size,
+    activeTabId,
+    ...(detail !== undefined ? { detail } : {}),
+  });
+
+  const emitStatus = () => {
+    options.onStatusChange?.(getStatus());
+  };
+
+  const setStatus = (nextStatus: AgentSpaceStatus["status"], nextDetail?: string) => {
+    status = nextStatus;
+    detail = nextDetail;
+    emitStatus();
+  };
+
+  const lastOwnedTabId = (): number | null => {
+    let last: number | null = null;
+    for (const id of ownedTabs) last = id;
+    return last;
+  };
+
+  const removeOwnedTab = (tabId: number) => {
+    if (!ownedTabs.delete(tabId)) return;
+    runningTabIds.delete(tabId);
+    traces.delete(tabId);
+    pendingPrompts.delete(tabId);
+    if (activeTabId === tabId) {
+      activeTabId = lastOwnedTabId();
+    }
+    if (waitingTabId === tabId) {
+      waitingTabId = null;
+      waitingMode = null;
+      waitingSource = null;
+      if (status === "waiting_for_human") {
+        status = "idle";
+        detail = undefined;
+      }
+    }
+    if (ownedTabs.size === 0) {
+      windowId = null;
+      if (status === "paused") {
+        status = "idle";
+        detail = undefined;
+      }
+    }
+    emitStatus();
+  };
+
+  const ensureHostAccess = async (url: string): Promise<RunOutcome | null> => {
+    const problem = httpUrlProblem(url);
+    if (problem) {
+      return failure("invalid_request", problem);
+    }
+    const hostname = new URL(url).hostname;
+    try {
+      const allowed = await adapter.hasHostAccess(url);
+      if (!allowed) {
+        return failure(
+          "permission_required",
+          `TabPilot has no access to ${hostname}: allow it in about:addons -> TabPilot -> Permissions`,
+        );
+      }
+      return null;
+    } catch (err) {
+      return failure("internal", errorMessage(err));
+    }
+  };
+
+  /**
+   * Security (S4): strictly isolates Agent Space operations to owned tabs.
+   * Any explicit tabId outside ownedTabs fails immediately with tab_not_owned.
+   */
+  const resolveOwnedTabId = (requestedTabId?: number): { ok: true; tabId: number } | { ok: false; outcome: RunOutcome } => {
+    if (requestedTabId !== undefined) {
+      if (!ownedTabs.has(requestedTabId)) {
+        return {
+          ok: false,
+          outcome: failure("tab_not_owned", `tab ${requestedTabId} is not owned by the Agent Space`),
+        };
+      }
+      return { ok: true, tabId: requestedTabId };
+    }
+    if (activeTabId === null || !ownedTabs.has(activeTabId)) {
+      return {
+        ok: false,
+        outcome: failure("invalid_request", "No Agent Space tab is open; call browser_open first."),
+      };
+    }
+    return { ok: true, tabId: activeTabId };
+  };
+
+  const getLiveOwnedTab = async (
+    tabId: number,
+  ): Promise<{ ok: true; tab: AgentTabInfo } | { ok: false; outcome: RunOutcome }> => {
+    const tab = await adapter.getTab(tabId);
+    if (!tab) {
+      removeOwnedTab(tabId);
+      return {
+        ok: false,
+        outcome: failure("tab_not_owned", `Agent Space tab ${tabId} is no longer open`),
+      };
+    }
+    if (tab.windowId !== undefined) windowId = tab.windowId;
+    return { ok: true, tab };
+  };
+
+  const installPermissionObserver = async (tabId: number): Promise<void> => {
+    const token = generateChannelToken();
+    const reply = (await adapter.sendLiveMessage(tabId, {
+      type: "tabpilot:live",
+      action: "init_permission_bridge",
+      channelToken: token,
+    })) as { reused?: boolean } | undefined;
+    if (!reply?.reused) {
+      await adapter.injectPermissionHook?.(tabId, token);
+    }
+  };
+
+  const activateStandbyAura = async (tabId: number, text?: string): Promise<void> => {
+    try {
+      await adapter.injectLiveScript(tabId);
+      await installPermissionObserver(tabId);
+      if (config.showVisualOverlay) {
+        await adapter.sendLiveMessage(tabId, {
+          type: "tabpilot:live",
+          action: "set_standby",
+          locale: config.locale,
+          ...(text !== undefined ? { text } : {}),
+        });
+      }
+    } catch {
+      // Best-effort live script, observer, and visual indicator setup.
+    }
+  };
+
+  const checkPendingBrowserPrompt = async (tabId: number): Promise<RunOutcome | null> => {
+    if (!config.pauseOnBrowserPrompts) return null;
+    const tracked = pendingPrompts.get(tabId);
+    if (!tracked) return null;
+
+    try {
+      const reply = (await adapter.sendLiveMessage(tabId, {
+        type: "tabpilot:live",
+        action: "check_pending_prompt",
+      })) as { pending?: PendingBrowserPrompt | null } | undefined;
+      if (reply && "pending" in reply && reply.pending === null) {
+        pendingPrompts.delete(tabId);
+        if (status === "waiting_for_human" && waitingTabId === tabId && waitingSource === "browser_prompt") {
+          waitingTabId = null;
+          waitingMode = null;
+          waitingSource = null;
+          setStatus("idle");
+        }
+        return null;
+      }
+    } catch {
+      // Keep pending prompt state if the tab could not be queried.
+    }
+
+    const reason = getStrings(config.locale).browserPromptReason(tracked.type);
+    return failure(
+      "handoff_required",
+      `Browser ${tracked.type} permission prompt is still pending on this tab. ${reason}`,
+    );
+  };
+
+  const clearWaitingForChatResume = async (activeTargetTabId: number): Promise<void> => {
+    if (status !== "waiting_for_human") return;
+    const prevWaitingTabId = waitingTabId;
+    waitingTabId = null;
+    waitingMode = null;
+    waitingSource = null;
+    if (prevWaitingTabId !== null && prevWaitingTabId !== activeTargetTabId && ownedTabs.has(prevWaitingTabId)) {
+      await adapter.sendLiveMessage(prevWaitingTabId, { type: "tabpilot:live", action: "resume_human" }).catch(() => {});
+    }
+  };
+
+  const execute = async (command: BrowserCommand): Promise<RunOutcome> => {
+    switch (command.action) {
+      case "open": {
+        const denied = await ensureHostAccess(command.url);
+        if (denied) return denied;
+
+        try {
+          let tab: AgentTabInfo;
+          if (command.newTab === false && activeTabId !== null && ownedTabs.has(activeTabId)) {
+            const existing = await adapter.getTab(activeTabId);
+            if (existing) {
+              tab = await adapter.navigate(activeTabId, command.url);
+            } else {
+              removeOwnedTab(activeTabId);
+              tab = await adapter.openTab(command.url);
+            }
+          } else {
+            tab = await adapter.openTab(command.url);
+          }
+
+          ownedTabs.add(tab.tabId);
+          activeTabId = tab.tabId;
+          if (tab.windowId !== undefined) windowId = tab.windowId;
+          const traceUrl = !httpUrlProblem(tab.url) ? tab.url : command.url;
+          appendTraceSteps(tab.tabId, [{ op: "goto", url: traceUrl }]);
+          if (status === "paused") {
+            status = "idle";
+            detail = undefined;
+          }
+          emitStatus();
+          await activateStandbyAura(tab.tabId);
+
+          return {
+            ok: true,
+            result: { tabId: tab.tabId, url: tab.url, title: tab.title },
+          };
+        } catch (err) {
+          return failure("step_failed", `Failed to open ${command.url}: ${errorMessage(err)}`);
+        }
+      }
+
+      case "tabs": {
+        const snapshotIds = [...ownedTabs];
+        const liveTabs: AgentTabInfo[] = [];
+        let changed = false;
+
+        for (const id of snapshotIds) {
+          const info = await adapter.getTab(id).catch(() => null);
+          if (!info) {
+            ownedTabs.delete(id);
+            traces.delete(id);
+            if (activeTabId === id) activeTabId = null;
+            changed = true;
+          } else {
+            liveTabs.push(info);
+          }
+        }
+
+        if (activeTabId === null && liveTabs.length > 0) {
+          activeTabId = liveTabs[liveTabs.length - 1]!.tabId;
+          changed = true;
+        }
+        if (ownedTabs.size === 0) {
+          windowId = null;
+        }
+        if (changed) emitStatus();
+
+        return {
+          ok: true,
+          result: {
+            tabs: liveTabs.map((t) => ({
+              tabId: t.tabId,
+              url: t.url,
+              title: t.title,
+              active: t.tabId === activeTabId,
+            })),
+          },
+        };
+      }
+
+      case "close": {
+        if (!ownedTabs.has(command.tabId)) {
+          return failure("tab_not_owned", `tab ${command.tabId} is not owned by the Agent Space`);
+        }
+        if (config.keepTabsOpen && !command.force) {
+          await adapter
+            .sendLiveMessage(command.tabId, { type: "tabpilot:live", action: "hide_overlay" })
+            .catch(() => {});
+          removeOwnedTab(command.tabId);
+          return {
+            ok: true,
+            result: { closed: false, keptOpen: true, released: true, tabId: command.tabId },
+          };
+        }
+        try {
+          await adapter.closeTab(command.tabId);
+        } catch {
+          // Tab may have already closed externally; still remove from owned set.
+        }
+        removeOwnedTab(command.tabId);
+        return { ok: true, result: { closed: true, tabId: command.tabId } };
+      }
+
+      case "snapshot": {
+        const resolved = resolveOwnedTabId(command.tabId);
+        if (!resolved.ok) return resolved.outcome;
+        const live = await getLiveOwnedTab(resolved.tabId);
+        if (!live.ok) return live.outcome;
+        const denied = await ensureHostAccess(live.tab.url);
+        if (denied) return denied;
+
+        const promptBlocked = await checkPendingBrowserPrompt(resolved.tabId);
+        if (promptBlocked) return promptBlocked;
+
+        if (status === "waiting_for_human") {
+          await clearWaitingForChatResume(resolved.tabId);
+          setStatus("idle");
+        }
+
+        try {
+          await adapter.injectLiveScript(resolved.tabId);
+          const msg: LiveContentMessage = {
+            type: "tabpilot:live",
+            action: "snapshot",
+            ...(command.maxElements !== undefined ? { maxElements: command.maxElements } : {}),
+            ...(command.includeText !== undefined ? { includeText: command.includeText } : {}),
+          };
+          const snapshot = await adapter.sendLiveMessage(resolved.tabId, msg);
+          if (snapshot === undefined) {
+            return failure("step_failed", "The page did not respond to snapshot request.");
+          }
+          return { ok: true, result: snapshot };
+        } catch (err) {
+          return failure("step_failed", `Failed to capture snapshot: ${errorMessage(err)}`);
+        }
+      }
+
+      case "act": {
+        const resolved = resolveOwnedTabId(command.tabId);
+        if (!resolved.ok) return resolved.outcome;
+        const initialLive = await getLiveOwnedTab(resolved.tabId);
+        if (!initialLive.ok) return initialLive.outcome;
+        const initialDenied = await ensureHostAccess(initialLive.tab.url);
+        if (initialDenied) return initialDenied;
+
+        const promptBlocked = await checkPendingBrowserPrompt(resolved.tabId);
+        if (promptBlocked) return promptBlocked;
+
+        await clearWaitingForChatResume(resolved.tabId);
+        pauseRequested = false;
+        let endedPaused = false;
+        runningTabIds.add(resolved.tabId);
+        setStatus("running", `Running ${command.actions.length} action${command.actions.length === 1 ? "" : "s"}`);
+
+        try {
+          let remaining = command.actions;
+          let completedOffset = 0;
+          let lastSnapshot: unknown;
+          let currentTab = initialLive.tab;
+          const maxRounds = command.actions.length + 1;
+          const effectiveVisual = config.showVisualOverlay ? command.visual : false;
+
+          for (let round = 0; round < maxRounds; round++) {
+            const midPromptBlocked = await checkPendingBrowserPrompt(resolved.tabId);
+            if (midPromptBlocked) {
+              endedPaused = true;
+              return midPromptBlocked;
+            }
+            if (pauseRequested) {
+              endedPaused = true;
+              setStatus("paused", "Paused by user");
+              return failure("paused_by_user", "Paused by user — waiting for human takeover");
+            }
+
+            if (round > 0) {
+              const refreshed = await getLiveOwnedTab(resolved.tabId);
+              if (!refreshed.ok) return refreshed.outcome;
+              currentTab = refreshed.tab;
+              const denied = await ensureHostAccess(currentTab.url);
+              if (denied) return denied;
+            }
+
+            if (remaining.length === 0) {
+              if (command.snapshotAfter !== false) {
+                await adapter.injectLiveScript(resolved.tabId);
+                lastSnapshot = await adapter.sendLiveMessage(resolved.tabId, {
+                  type: "tabpilot:live",
+                  action: "snapshot",
+                });
+              }
+              break;
+            }
+
+            await adapter.injectLiveScript(resolved.tabId);
+            const reply = (await adapter.sendLiveMessage(resolved.tabId, {
+              type: "tabpilot:live",
+              action: "act",
+              actions: remaining,
+              locale: config.locale,
+              ...(effectiveVisual !== undefined ? { visual: effectiveVisual } : {}),
+              ...(command.snapshotAfter !== undefined ? { snapshotAfter: command.snapshotAfter } : {}),
+            })) as BatchResult | undefined;
+
+            if (!reply || typeof reply !== "object") {
+              return failure("step_failed", "The page did not respond during action execution.");
+            }
+
+            appendTraceSteps(resolved.tabId, reply.recordedSteps);
+
+            if (!reply.ok) {
+              if (reply.code === "paused_by_user" || reply.paused) {
+                endedPaused = true;
+                if (config.pauseOnBrowserPrompts && pendingPrompts.has(resolved.tabId)) {
+                  const tracked = pendingPrompts.get(resolved.tabId)!;
+                  const reason = getStrings(config.locale).browserPromptReason(tracked.type);
+                  return failure(
+                    "handoff_required",
+                    `Browser ${tracked.type} permission prompt is still pending on this tab. ${reason}`,
+                  );
+                }
+                setStatus("paused", "Paused by user");
+                return failure("paused_by_user", reply.message);
+              }
+              const step = reply.step
+                ? { ...reply.step, index: reply.step.index + completedOffset }
+                : undefined;
+              return failure(reply.code, reply.message, step);
+            }
+
+            completedOffset += reply.completedSteps;
+
+            if (reply.navigateTo !== undefined) {
+              const navPromptBlocked = await checkPendingBrowserPrompt(resolved.tabId);
+              if (navPromptBlocked) {
+                endedPaused = true;
+                return navPromptBlocked;
+              }
+              if (pauseRequested) {
+                endedPaused = true;
+                setStatus("paused", "Paused by user");
+                return failure("paused_by_user", "Paused by user — waiting for human takeover");
+              }
+              const gotoDenied = await ensureHostAccess(reply.navigateTo);
+              if (gotoDenied) return gotoDenied;
+
+              currentTab = await adapter.navigate(resolved.tabId, reply.navigateTo);
+              appendTraceSteps(resolved.tabId, [{ op: "goto", url: reply.navigateTo }]);
+              completedOffset += 1;
+              remaining = reply.remainingActions ?? [];
+              continue;
+            }
+
+            lastSnapshot = reply.snapshot;
+            break;
+          }
+
+          const finalTab = (await adapter.getTab(resolved.tabId).catch(() => null)) ?? currentTab;
+          const result: Record<string, unknown> = {
+            tabId: resolved.tabId,
+            url: finalTab.url,
+            title: finalTab.title,
+            completedSteps: completedOffset,
+          };
+          if (lastSnapshot !== undefined) {
+            result.snapshot = lastSnapshot;
+          }
+          return { ok: true, result };
+        } catch (err) {
+          return failure("step_failed", `Action batch failed: ${errorMessage(err)}`);
+        } finally {
+          runningTabIds.delete(resolved.tabId);
+          if (!endedPaused && status !== "waiting_for_human") {
+            setStatus("idle");
+          }
+        }
+      }
+
+      case "screenshot": {
+        const resolved = resolveOwnedTabId(command.tabId);
+        if (!resolved.ok) return resolved.outcome;
+        const live = await getLiveOwnedTab(resolved.tabId);
+        if (!live.ok) return live.outcome;
+        const denied = await ensureHostAccess(live.tab.url);
+        if (denied) return denied;
+
+        try {
+          const captured = await adapter.captureTab(resolved.tabId, command.quality);
+          const match = DATA_URI_RE.exec(captured.data);
+          const data = match ? match[2]! : captured.data;
+          const mimeType = captured.mimeType || match?.[1] || "image/jpeg";
+          return {
+            ok: true,
+            result: {
+              tabId: resolved.tabId,
+              url: live.tab.url,
+              title: live.tab.title,
+              mimeType,
+              data,
+            },
+          };
+        } catch (err) {
+          return failure("step_failed", `Failed to capture screenshot: ${errorMessage(err)}`);
+        }
+      }
+
+      case "wait_for_human": {
+        const resolved = resolveOwnedTabId(command.tabId);
+        if (!resolved.ok) return resolved.outcome;
+        const live = await getLiveOwnedTab(resolved.tabId);
+        if (!live.ok) return live.outcome;
+        const denied = await ensureHostAccess(live.tab.url);
+        if (denied) return denied;
+
+        const mode = command.mode ?? "notify";
+        waitingTabId = resolved.tabId;
+        waitingMode = mode;
+        waitingSource = "manual";
+        setStatus("waiting_for_human", command.reason);
+
+        if (mode === "notify") {
+          try {
+            await adapter.focusTab(resolved.tabId);
+            await adapter.injectLiveScript(resolved.tabId);
+            await adapter.sendLiveMessage(resolved.tabId, {
+              type: "tabpilot:live",
+              action: "start_handoff",
+              reason: command.reason,
+              locale: config.locale,
+            });
+            return {
+              ok: true,
+              result: {
+                waiting: true,
+                tabId: resolved.tabId,
+                url: live.tab.url,
+                title: live.tab.title,
+                reason: command.reason,
+                mode: "notify",
+                nextStep:
+                  "Inform the user in chat what decision or input is needed. They can either click 'Continue agent' in Firefox or reply in chat; your next browser_snapshot or browser_act will resume automatically.",
+              },
+            };
+          } catch (err) {
+            waitingTabId = null;
+            waitingMode = null;
+            waitingSource = null;
+            setStatus("idle");
+            return failure("step_failed", `wait_for_human failed: ${errorMessage(err)}`);
+          }
+        }
+
+        try {
+          await adapter.focusTab(resolved.tabId);
+          await adapter.injectLiveScript(resolved.tabId);
+          const reply = (await adapter.sendLiveMessage(resolved.tabId, {
+            type: "tabpilot:live",
+            action: "wait_for_human",
+            reason: command.reason,
+            locale: config.locale,
+            ...(command.timeoutMs !== undefined ? { timeoutMs: command.timeoutMs } : {}),
+          })) as HumanWaitResult | undefined;
+
+          if (!reply || typeof reply !== "object") {
+            return failure("step_failed", "The page did not respond during wait_for_human.");
+          }
+          if (!reply.ok) {
+            return failure(reply.code, reply.message);
+          }
+          return {
+            ok: true,
+            result: {
+              tabId: resolved.tabId,
+              resumed: true,
+              url: reply.url,
+              title: reply.title,
+            },
+          };
+        } catch (err) {
+          return failure("step_failed", `wait_for_human failed: ${errorMessage(err)}`);
+        } finally {
+          waitingTabId = null;
+          waitingMode = null;
+          waitingSource = null;
+          setStatus("idle");
+        }
+      }
+
+      case "get_trace": {
+        const resolved = resolveOwnedTabId(command.tabId);
+        if (!resolved.ok) return resolved.outcome;
+        const live = await getLiveOwnedTab(resolved.tabId);
+        if (!live.ok) return live.outcome;
+        const trace = traces.get(resolved.tabId) ?? [];
+        const hasSelections = trace.some((s) => s.op === "select");
+        return {
+          ok: true,
+          result: {
+            tabId: resolved.tabId,
+            url: live.tab.url,
+            title: live.tab.title,
+            domain: deriveHttpDomain(live.tab.url),
+            steps: [...trace],
+            ...(hasSelections ? { hasSelections: true } : {}),
+          },
+        };
+      }
+    }
+  };
+
+  const pause = async (): Promise<void> => {
+    pauseRequested = true;
+    if (status === "running") {
+      setStatus("paused", "Paused by user");
+    }
+    const targets =
+      runningTabIds.size > 0
+        ? [...runningTabIds]
+        : activeTabId !== null
+          ? [activeTabId]
+          : [];
+    await Promise.all(
+      targets
+        .filter((target) => ownedTabs.has(target))
+        .map((target) =>
+          adapter.sendLiveMessage(target, { type: "tabpilot:live", action: "pause" }).catch(() => {}),
+        ),
+    );
+  };
+
+  const onHandoffResumed = async (tabId: number): Promise<void> => {
+    if (!ownedTabs.has(tabId)) return;
+    pendingPrompts.delete(tabId);
+    if (status !== "waiting_for_human") return;
+    if (waitingTabId !== null && waitingTabId !== tabId) return;
+    waitingTabId = null;
+    waitingMode = null;
+    waitingSource = null;
+    setStatus("idle", "Resumed by user in browser");
+    if (config.showVisualOverlay) {
+      await activateStandbyAura(tabId, getStrings(config.locale).resumedInBrowser);
+    } else {
+      await adapter.sendLiveMessage(tabId, { type: "tabpilot:live", action: "hide_overlay" }).catch(() => {});
+    }
+  };
+
+  const onBrowserPromptEvent = async (tabId: number, event: PermissionBridgeEvent): Promise<void> => {
+    if (!ownedTabs.has(tabId)) return;
+
+    if (event.event === "prompt_requested") {
+      pendingPrompts.set(tabId, {
+        type: event.type,
+        origin: event.origin,
+        requestedAt: Date.now(),
+      });
+      if (!config.pauseOnBrowserPrompts) return;
+
+      const reason = getStrings(config.locale).browserPromptReason(event.type);
+      waitingTabId = tabId;
+      waitingMode = "notify";
+      waitingSource = "browser_prompt";
+      setStatus("waiting_for_human", reason);
+
+      if (runningTabIds.has(tabId)) {
+        pauseRequested = true;
+        await adapter.sendLiveMessage(tabId, { type: "tabpilot:live", action: "pause" }).catch(() => {});
+      }
+
+      await adapter.focusTab(tabId).catch(() => {});
+      await adapter.injectLiveScript(tabId).catch(() => {});
+      await adapter
+        .sendLiveMessage(tabId, {
+          type: "tabpilot:live",
+          action: "start_handoff",
+          reason,
+          locale: config.locale,
+        })
+        .catch(() => {});
+      return;
+    }
+
+    if (event.event === "prompt_resolved") {
+      const current = pendingPrompts.get(tabId);
+      if (current && current.type === event.type) {
+        pendingPrompts.delete(tabId);
+      }
+      if (status === "waiting_for_human" && waitingTabId === tabId && waitingSource === "browser_prompt") {
+        waitingTabId = null;
+        waitingMode = null;
+        waitingSource = null;
+        setStatus("idle");
+        if (config.showVisualOverlay) {
+          await adapter
+            .sendLiveMessage(tabId, { type: "tabpilot:live", action: "set_standby", locale: config.locale })
+            .catch(() => {});
+        } else {
+          await adapter.sendLiveMessage(tabId, { type: "tabpilot:live", action: "hide_overlay" }).catch(() => {});
+        }
+      }
+    }
+  };
+
+  const onTabUpdated = async (tabId: number, url: string): Promise<void> => {
+    if (!ownedTabs.has(tabId)) return;
+    if (status === "paused") return;
+    if (httpUrlProblem(url)) return;
+    const allowed = await adapter.hasHostAccess(url).catch(() => false);
+    if (!allowed) return;
+
+    if (status === "waiting_for_human" && waitingTabId === tabId && waitingMode === "notify" && detail) {
+      try {
+        await adapter.injectLiveScript(tabId);
+        await installPermissionObserver(tabId);
+        await adapter.sendLiveMessage(tabId, {
+          type: "tabpilot:live",
+          action: "start_handoff",
+          reason: detail,
+          locale: config.locale,
+        });
+      } catch {
+        // Best-effort handoff banner restoration across redirects.
+      }
+      return;
+    }
+
+    await activateStandbyAura(tabId);
+  };
+
+  const resumeHuman = async (): Promise<void> => {
+    const target = waitingTabId ?? activeTabId;
+    const wasNotify = status === "waiting_for_human" && waitingMode === "notify";
+    if (target !== null && ownedTabs.has(target)) {
+      pendingPrompts.delete(target);
+      await adapter.sendLiveMessage(target, { type: "tabpilot:live", action: "resume_human" }).catch(() => {});
+      if (wasNotify) {
+        await onHandoffResumed(target);
+      }
+    }
+  };
+
+  const getLocale = (): Locale => config.locale;
+
+  const getConfig = (): UserConfig => ({ ...config });
+
+  const setConfig = async (patch: Partial<UserConfig>): Promise<void> => {
+    const prev = config;
+    const normalizedPatch: Partial<UserConfig> = { ...patch };
+    if (patch.locale !== undefined) {
+      normalizedPatch.locale = normalizeLocale(patch.locale);
+    }
+    config = UserConfigSchema.parse({ ...config, ...normalizedPatch });
+
+    const ops: Promise<unknown>[] = [];
+    if (config.locale !== prev.locale) {
+      for (const tabId of ownedTabs) {
+        ops.push(
+          adapter
+            .sendLiveMessage(tabId, { type: "tabpilot:live", action: "set_locale", locale: config.locale })
+            .catch(() => {}),
+        );
+      }
+    }
+    if (config.showVisualOverlay !== prev.showVisualOverlay) {
+      for (const tabId of ownedTabs) {
+        if (status === "waiting_for_human" && waitingTabId === tabId) continue;
+        if (config.showVisualOverlay) {
+          if (status !== "paused") {
+            ops.push(
+              adapter
+                .sendLiveMessage(tabId, { type: "tabpilot:live", action: "set_standby", locale: config.locale })
+                .catch(() => {}),
+            );
+          }
+        } else {
+          ops.push(adapter.sendLiveMessage(tabId, { type: "tabpilot:live", action: "hide_overlay" }).catch(() => {}));
+        }
+      }
+    }
+    await Promise.all(ops);
+  };
+
+  const setLocale = async (nextLocale: Locale): Promise<void> => {
+    await setConfig({ locale: normalizeLocale(nextLocale) });
+  };
+
+  const closeAll = async (): Promise<void> => {
+    const ids = [...ownedTabs];
+    ownedTabs.clear();
+    runningTabIds.clear();
+    traces.clear();
+    pendingPrompts.clear();
+    activeTabId = null;
+    windowId = null;
+    waitingTabId = null;
+    waitingMode = null;
+    waitingSource = null;
+    pauseRequested = false;
+
+    for (const id of ids) {
+      await adapter.closeTab(id).catch(() => {});
+    }
+    setStatus("idle");
+  };
+
+  return {
+    execute,
+    pause,
+    resumeHuman,
+    closeAll,
+    onTabUpdated,
+    onHandoffResumed,
+    onBrowserPromptEvent,
+    onTabRemoved: removeOwnedTab,
+    getStatus,
+    getLocale,
+    setLocale,
+    getConfig,
+    setConfig,
+  };
+}

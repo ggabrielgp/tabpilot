@@ -1,0 +1,61 @@
+{
+  "version": 0,
+  "name": "wikipedia_search",
+  "description": "Search English Wikipedia and return matching article titles and snippets",
+  "domain": "en.wikipedia.org",
+  "effects": "read-only",
+  "params": {
+    "query": {
+      "type": "string",
+      "description": "Search query"
+    }
+  },
+  "steps": [
+    {
+      "op": "goto",
+      "url": "https://en.wikipedia.org/wiki/Special:Search"
+    },
+    {
+      "op": "fill",
+      "target": {
+        "locators": [
+          { "css": "form#search input[name=\"search\"]" }
+        ],
+        "context": "Main search box on Wikipedia Special:Search"
+      },
+      "value": "{query}"
+    },
+    {
+      "op": "click",
+      "target": {
+        "locators": [
+          { "css": "form#search button[type=\"submit\"]" },
+          { "role": "button", "name": "Search" }
+        ],
+        "context": "Main submit button on Wikipedia Special:Search"
+      }
+    },
+    {
+      "op": "waitFor",
+      "target": {
+        "locators": [
+          { "css": ".mw-search-results" }
+        ],
+        "context": "Search results list on Wikipedia"
+      }
+    }
+  ],
+  "extract": {
+    "target": {
+      "locators": [
+        { "css": ".mw-search-results .mw-search-result" }
+      ],
+      "context": "Each search result row on Wikipedia"
+    },
+    "many": true,
+    "fields": {
+      "title": ".mw-search-result-heading a",
+      "snippet": ".searchresult"
+    }
+  }
+}
