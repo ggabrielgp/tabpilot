@@ -10,6 +10,7 @@ import {
 } from "@tabpilot/shared";
 import { DEFAULT_LOCALE, getStrings, normalizeLocale, type Locale } from "./i18n.js";
 import type { BatchResult, HumanWaitResult } from "./live-actor.js";
+import { DEFAULT_PILL_CORNER, normalizePillCorner, type PillCorner } from "./live-overlay.js";
 import type { PendingBrowserPrompt, PermissionBridgeEvent } from "./permission-watcher.js";
 import type { RunOutcome } from "./run.js";
 
@@ -50,6 +51,7 @@ export type LiveContentMessage =
   | { type: "tabpilot:live"; action: "wait_for_human"; reason: string; timeoutMs?: number; locale?: Locale }
   | { type: "tabpilot:live"; action: "resume_human" }
   | { type: "tabpilot:live"; action: "set_locale"; locale: Locale }
+  | { type: "tabpilot:live"; action: "set_corner"; corner: PillCorner }
   | { type: "tabpilot:live"; action: "init_permission_bridge"; channelToken: string }
   | { type: "tabpilot:live"; action: "check_pending_prompt" };
 
@@ -87,6 +89,8 @@ export interface AgentSpace {
   getStatus(): AgentSpaceStatus;
   getLocale(): Locale;
   setLocale(locale: Locale): Promise<void>;
+  getPillCorner(): PillCorner;
+  setPillCorner(corner: PillCorner): Promise<void>;
   getConfig(): UserConfig;
   setConfig(next: Partial<UserConfig>): Promise<void>;
 }
@@ -144,6 +148,7 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
   let waitingMode: "notify" | "block" | null = null;
   let waitingSource: "manual" | "browser_prompt" | null = null;
   let pauseRequested = false;
+  let pillCorner: PillCorner = DEFAULT_PILL_CORNER;
 
   const appendTraceSteps = (tabId: number, steps: readonly Step[] | undefined) => {
     if (!steps || steps.length === 0) return;
@@ -286,6 +291,13 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
     try {
       await adapter.injectLiveScript(tabId);
       await installPermissionObserver(tabId);
+      if (pillCorner !== DEFAULT_PILL_CORNER) {
+        await adapter.sendLiveMessage(tabId, {
+          type: "tabpilot:live",
+          action: "set_corner",
+          corner: pillCorner,
+        });
+      }
       if (config.showVisualOverlay) {
         await adapter.sendLiveMessage(tabId, {
           type: "tabpilot:live",
@@ -941,6 +953,20 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
 
   const getLocale = (): Locale => config.locale;
 
+  const getPillCorner = (): PillCorner => pillCorner;
+
+  const setPillCorner = async (nextCorner: PillCorner): Promise<void> => {
+    const normalized = normalizePillCorner(nextCorner);
+    pillCorner = normalized;
+    await Promise.all(
+      [...ownedTabs].map((tabId) =>
+        adapter
+          .sendLiveMessage(tabId, { type: "tabpilot:live", action: "set_corner", corner: normalized })
+          .catch(() => {}),
+      ),
+    );
+  };
+
   const getConfig = (): UserConfig => ({ ...config });
 
   const setConfig = async (patch: Partial<UserConfig>): Promise<void> => {
@@ -1018,6 +1044,8 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
     getStatus,
     getLocale,
     setLocale,
+    getPillCorner,
+    setPillCorner,
     getConfig,
     setConfig,
   };

@@ -1300,4 +1300,28 @@ describe("createAgentSpace", () => {
     expect(tabs.has(11)).toBe(true);
     expect(space.getStatus()).toMatchObject({ status: "idle", tabCount: 0, activeTabId: null });
   });
+
+  it("persists and broadcasts pill corner across owned tabs and newly opened tabs", async () => {
+    const { adapter, calls } = createFakeAdapter();
+    const space = createAgentSpace(adapter);
+
+    expect(space.getPillCorner()).toBe("bottom-right");
+    await space.execute({ action: "open", url: "https://sodimac.cl/" });
+    calls.length = 0;
+
+    await space.setPillCorner("top-left");
+    expect(space.getPillCorner()).toBe("top-left");
+    expect(calls).toContainEqual({
+      method: "sendLiveMessage",
+      args: [10, { type: "tabpilot:live", action: "set_corner", corner: "top-left" }],
+    });
+
+    // Newly opened tab automatically receives the saved corner
+    calls.length = 0;
+    await space.execute({ action: "open", url: "https://sodimac.cl/basket", newTab: true });
+    expect(calls).toContainEqual({
+      method: "sendLiveMessage",
+      args: [11, { type: "tabpilot:live", action: "set_corner", corner: "top-left" }],
+    });
+  });
 });

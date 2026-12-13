@@ -9,7 +9,12 @@ import {
 import { getStrings, normalizeLocale, type Locale } from "./i18n.js";
 import { isVisible, normalize, resolveTarget } from "./locate.js";
 import { buildTarget } from "./locator-builder.js";
-import { createLiveOverlay, type LiveOverlay } from "./live-overlay.js";
+import {
+  createLiveOverlay,
+  normalizePillCorner,
+  type LiveOverlay,
+  type PillCorner,
+} from "./live-overlay.js";
 import {
   createRefRegistry,
   isPasswordInput,
@@ -65,10 +70,12 @@ export interface LiveActorOptions {
   animationMs?: number;
   pollMs?: number;
   locale?: Locale;
+  corner?: PillCorner;
   settleQuietMs?: number;
   settleMaxMs?: number;
   onPause?: () => void;
   onRelease?: () => void;
+  onCornerChange?: (corner: PillCorner) => void;
 }
 
 export interface RunBatchOptions {
@@ -80,6 +87,7 @@ export interface RunBatchOptions {
 export interface LiveActor {
   snapshot(opts?: SnapshotOptions): PageSnapshot;
   setLocale(locale: Locale): void;
+  setCorner(corner: PillCorner): void;
   setStandby(text?: string): void;
   hideOverlay(): void;
   startHandoff(reason: string, onResume?: () => void): void;
@@ -267,6 +275,7 @@ export function createLiveActor(doc: Document, options: LiveActorOptions = {}): 
   const overlay: LiveOverlay = createLiveOverlay(doc, {
     animationMs: options.animationMs,
     locale,
+    corner: options.corner,
     onPause: () => {
       paused = true;
       bannerHandoffActive = false;
@@ -280,6 +289,9 @@ export function createLiveActor(doc: Document, options: LiveActorOptions = {}): 
       cancelActiveSettles();
       overlay.hide();
       options.onRelease?.();
+    },
+    onCornerChange: (corner) => {
+      options.onCornerChange?.(corner);
     },
   });
 
@@ -378,6 +390,10 @@ export function createLiveActor(doc: Document, options: LiveActorOptions = {}): 
     setLocale(nextLocale: Locale): void {
       locale = normalizeLocale(nextLocale);
       overlay.setLocale(locale);
+    },
+
+    setCorner(nextCorner: PillCorner): void {
+      overlay.setCorner(normalizePillCorner(nextCorner));
     },
 
     setStandby(text?: string): void {

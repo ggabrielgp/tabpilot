@@ -1,6 +1,7 @@
 import type { LiveContentMessage } from "@/lib/agent-space";
 import { normalizeLocale } from "@/lib/i18n";
 import { createLiveActor } from "@/lib/live-actor";
+import { normalizePillCorner } from "@/lib/live-overlay";
 import { createPermissionBridge, type PermissionBridge } from "@/lib/permission-watcher";
 
 /**
@@ -27,6 +28,11 @@ export default defineContentScript({
         permissionBridge?.clear();
         void browser.runtime
           .sendMessage({ type: "tabpilot:live-event", event: "release_tab" })
+          .catch(() => {});
+      },
+      onCornerChange: (corner) => {
+        void browser.runtime
+          .sendMessage({ type: "tabpilot:live-event", event: "pill_corner_changed", corner })
           .catch(() => {});
       },
     });
@@ -86,6 +92,10 @@ export default defineContentScript({
 
         case "set_locale":
           actor.setLocale(normalizeLocale(msg.locale));
+          return Promise.resolve({ ok: true });
+
+        case "set_corner":
+          actor.setCorner(normalizePillCorner(msg.corner));
           return Promise.resolve({ ok: true });
 
         case "init_permission_bridge":

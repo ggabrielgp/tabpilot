@@ -3,6 +3,7 @@ import { createAgentSpace } from "@/lib/agent-space";
 import { firefoxAgentAdapter } from "@/lib/firefox-agent-adapter";
 import { firefoxDriver } from "@/lib/firefox-driver";
 import { normalizeLocale } from "@/lib/i18n";
+import { normalizePillCorner } from "@/lib/live-overlay";
 import { NATIVE_HOST, createHostClient, handleNativeMessage, nextReconnectDelay } from "@/lib/native-bridge";
 import { createRecorderSession, type RecorderContentEvent, type SidebarCommand } from "@/lib/recorder-session";
 
@@ -10,6 +11,7 @@ const RECONNECT_ALARM = "tabpilot-reconnect";
 const RECORDER_SCRIPT = "/content-scripts/recorder.js";
 const CONFIG_STORAGE_KEY = "tabpilot:config";
 const LOCALE_STORAGE_KEY = "tabpilot:locale";
+const PILL_CORNER_STORAGE_KEY = "tabpilot:pillCorner";
 
 /**
  * Keeps one native messaging port open to the TabPilot host and coordinates
@@ -43,8 +45,16 @@ export default defineBackground(() => {
   const syncConfigFromStorageAndHost = async (): Promise<void> => {
     const epoch = configEpoch;
     try {
-      const stored = await browser.storage?.local?.get([CONFIG_STORAGE_KEY, LOCALE_STORAGE_KEY]);
+      const stored = await browser.storage?.local?.get([
+        CONFIG_STORAGE_KEY,
+        LOCALE_STORAGE_KEY,
+        PILL_CORNER_STORAGE_KEY,
+      ]);
       if (configEpoch !== epoch) return;
+      const rawCorner = stored?.[PILL_CORNER_STORAGE_KEY];
+      if (typeof rawCorner === "string") {
+        await agentSpace.setPillCorner(normalizePillCorner(rawCorner));
+      }
       const rawConfig = stored?.[CONFIG_STORAGE_KEY];
       const parsedStored = UserConfigSchema.safeParse(rawConfig);
       if (parsedStored.success) {
@@ -156,6 +166,7 @@ export default defineBackground(() => {
           type?: string;
           command?: SidebarCommand;
           event?: string;
+          corner?: unknown;
           promptType?: unknown;
           origin?: unknown;
         } & Partial<Omit<RecorderContentEvent, "event">>)
@@ -180,6 +191,12 @@ export default defineBackground(() => {
       }
       if (msg.event === "release_tab") {
         void agentSpace.releaseTab(sender.tab.id);
+        return undefined;
+      }
+      if (msg.event === "pill_corner_changed") {
+        const nextCorner = normalizePillCorner(msg.corner);
+        void browser.storage?.local?.set({ [PILL_CORNER_STORAGE_KEY]: nextCorner }).catch(() => {});
+        void agentSpace.setPillCorner(nextCorner);
         return undefined;
       }
       if (msg.event === "handoff_resumed") {

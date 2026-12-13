@@ -9,15 +9,28 @@ import { getStrings, normalizeLocale, type Locale } from "./i18n.js";
  * states (`standby`, `active`, `handoff`) — no separate top banner.
  */
 
+export type PillCorner = "bottom-right" | "bottom-left" | "top-right" | "top-left";
+
+export const DEFAULT_PILL_CORNER: PillCorner = "bottom-right";
+
+export function normalizePillCorner(raw: unknown): PillCorner {
+  return raw === "bottom-left" || raw === "top-right" || raw === "top-left" || raw === "bottom-right"
+    ? raw
+    : DEFAULT_PILL_CORNER;
+}
+
 export interface LiveOverlayOptions {
   animationMs?: number;
   locale?: Locale;
+  corner?: PillCorner;
   onPause?: () => void;
   onRelease?: () => void;
+  onCornerChange?: (corner: PillCorner) => void;
 }
 
 export interface LiveOverlay {
   setLocale(locale: Locale): void;
+  setCorner(corner: PillCorner): void;
   setStandby(text?: string): void;
   showStatus(text: string): void;
   moveTo(el: Element): Promise<void>;
@@ -252,11 +265,44 @@ function buildCursorSvg(doc: Document): SVGSVGElement {
   return svg;
 }
 
+function buildGripSvg(doc: Document): SVGSVGElement {
+  const svg = doc.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("data-tabpilot-ui", "true");
+  svg.setAttribute("data-tabpilot-role", "drag-handle");
+  svg.setAttribute("width", "10");
+  svg.setAttribute("height", "16");
+  svg.setAttribute("viewBox", "0 0 10 16");
+  svg.setAttribute("fill", "currentColor");
+  svg.setAttribute("aria-hidden", "true");
+  Object.assign(svg.style, {
+    color: "rgba(148, 163, 184, 0.72)",
+    flexShrink: "0",
+    pointerEvents: "none",
+  });
+  for (const [cx, cy] of [
+    ["3", "3"],
+    ["7", "3"],
+    ["3", "8"],
+    ["7", "8"],
+    ["3", "13"],
+    ["7", "13"],
+  ] as const) {
+    const c = doc.createElementNS(SVG_NS, "circle");
+    c.setAttribute("data-tabpilot-ui", "true");
+    c.setAttribute("cx", cx);
+    c.setAttribute("cy", cy);
+    c.setAttribute("r", "1.2");
+    svg.appendChild(c);
+  }
+  return svg;
+}
+
 export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {}): LiveOverlay {
   const animationMs = resolveAnimationMs(doc, options.animationMs);
   const timers = new Set<ReturnType<typeof setTimeout>>();
   let locale: Locale = normalizeLocale(options.locale);
   let strings = getStrings(locale);
+  let corner: PillCorner = normalizePillCorner(options.corner);
   let destroyed = false;
   let cursorPositioned = false;
   let pillMode: "standby" | "active" = "standby";
@@ -366,13 +412,13 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
   });
   cursor.appendChild(buildCursorSvg(doc));
 
-  // Single unified bottom-right glass pill (standby / active / handoff)
+  // Single unified glass pill (standby / active / handoff), draggable to any viewport corner
+  const PILL_MARGIN = 18;
   const pill = createUiElement("div");
   pill.setAttribute("data-tabpilot-role", "pill");
+  pill.setAttribute("title", strings.dragPillHint);
   Object.assign(pill.style, {
     position: "fixed",
-    right: "18px",
-    bottom: "18px",
     display: "none",
     alignItems: "center",
     gap: "10px",
@@ -389,7 +435,90 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
     border: `1.5px solid ${NORMAL_PILL_BORDER}`,
     zIndex: "2147483647",
     pointerEvents: "auto",
+    cursor: "grab",
+    userSelect: "none",
+    touchAction: "none",
   });
+
+  const applyCorner = (nextCorner: PillCorner) => {
+    corner = normalizePillCorner(nextCorner);
+    pill.setAttribute("data-tabpilot-pill-corner", corner);
+    const isTop = corner.startsWith("top-");
+    const isLeft = corner.endsWith("-left");
+    pill.style.top = isTop ? `${PILL_MARGIN}px` : "auto";
+    pill.style.bottom = isTop ? "auto" : `${PILL_MARGIN}px`;
+    pill.style.left = isLeft ? `${PILL_MARGIN}px` : "auto";
+    pill.style.right = isLeft ? "auto" : `${PILL_MARGIN}px`;
+  };
+  applyCorner(corner);
+
+  let activeDragCleanup: (() => void) | null = null;
+  const onPillMouseDown = (ev: MouseEvent) => {
+    if (destroyed || ev.button !== 0) return;
+    const target = ev.target as Element | null;
+    if (target?.closest?.("button")) return;
+    const view = doc.defaultView;
+    if (!view) return;
+
+    activeDragCleanup?.();
+    const startX = ev.clientX;
+    const startY = ev.clientY;
+    const initialRect = pill.getBoundingClientRect();
+    let dragging = false;
+
+    const onMove = (moveEv: MouseEvent) => {
+      const dx = moveEv.clientX - startX;
+      const dy = moveEv.clientY - startY;
+      if (!dragging && Math.hypot(dx, dy) < 4) return;
+      if (!dragging) {
+        dragging = true;
+        pill.style.cursor = "grabbing";
+        pill.style.transition = "none";
+      }
+      const vw = view.innerWidth || 1280;
+      const vh = view.innerHeight || 720;
+      const width = initialRect.width || 220;
+      const height = initialRect.height || 48;
+      const maxLeft = Math.max(PILL_MARGIN, vw - width - PILL_MARGIN);
+      const maxTop = Math.max(PILL_MARGIN, vh - height - PILL_MARGIN);
+      const nextLeft = Math.min(maxLeft, Math.max(PILL_MARGIN, initialRect.left + dx));
+      const nextTop = Math.min(maxTop, Math.max(PILL_MARGIN, initialRect.top + dy));
+      pill.style.left = `${Math.round(nextLeft)}px`;
+      pill.style.top = `${Math.round(nextTop)}px`;
+      pill.style.right = "auto";
+      pill.style.bottom = "auto";
+    };
+
+    const cleanupDrag = () => {
+      view.removeEventListener("mousemove", onMove);
+      view.removeEventListener("mouseup", onUp);
+      activeDragCleanup = null;
+      pill.style.cursor = "grab";
+      pill.style.transition = "";
+    };
+
+    const onUp = () => {
+      cleanupDrag();
+      if (!dragging || destroyed) return;
+      const rect = pill.getBoundingClientRect();
+      const vw = view.innerWidth || 1280;
+      const vh = view.innerHeight || 720;
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const vertical = cy < vh / 2 ? "top" : "bottom";
+      const horizontal = cx < vw / 2 ? "left" : "right";
+      const snapped: PillCorner = `${vertical}-${horizontal}`;
+      applyCorner(snapped);
+      options.onCornerChange?.(snapped);
+    };
+
+    view.addEventListener("mousemove", onMove);
+    view.addEventListener("mouseup", onUp);
+    activeDragCleanup = cleanupDrag;
+  };
+  pill.addEventListener("mousedown", onPillMouseDown);
+
+  const gripIcon = buildGripSvg(doc);
 
   const statusDot = createUiElement("span");
   statusDot.setAttribute("data-tabpilot-role", "status-dot");
@@ -520,6 +649,7 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
     pointerEvents: "auto",
   });
 
+  pill.appendChild(gripIcon);
   pill.appendChild(statusDot);
   pill.appendChild(textStack);
   pill.appendChild(pauseBtn);
@@ -683,6 +813,7 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
     setLocale(nextLocale: Locale): void {
       locale = normalizeLocale(nextLocale);
       strings = getStrings(locale);
+      pill.setAttribute("title", strings.dragPillHint);
       pauseBtn.textContent = strings.pause;
       releaseBtn.textContent = strings.releaseBtn;
       resumeBtn.textContent = strings.continueBtn;
@@ -694,6 +825,11 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
       } else if (pillMode === "standby" && customStandbyText === null) {
         statusText.textContent = strings.agentStandby;
       }
+    },
+
+    setCorner(nextCorner: PillCorner): void {
+      if (destroyed) return;
+      applyCorner(nextCorner);
     },
 
     setStandby(text?: string): void {
@@ -851,6 +987,8 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
       timers.clear();
       pauseBtn.removeEventListener("click", onPauseClick);
       releaseBtn.removeEventListener("click", onReleaseClick);
+      pill.removeEventListener("mousedown", onPillMouseDown);
+      activeDragCleanup?.();
       const resolvePending = pendingHandoffResolve;
       cleanupHandoffListener();
       restoreHandoffTitle();

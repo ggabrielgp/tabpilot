@@ -426,4 +426,70 @@ describe("createLiveOverlay", () => {
 
     overlay.destroy();
   });
+
+  it("supports dragging the pill and snapping to any of the 4 viewport corners without interfering with buttons", () => {
+    const { doc } = makeDoc();
+    const view = doc.defaultView!;
+    Object.defineProperty(view, "innerWidth", { value: 1200, configurable: true });
+    Object.defineProperty(view, "innerHeight", { value: 800, configurable: true });
+
+    const onCornerChange = vi.fn();
+    const onRelease = vi.fn();
+    const overlay = createLiveOverlay(doc, { animationMs: 0, onCornerChange, onRelease });
+    overlay.setStandby();
+
+    const pill = doc.querySelector('[data-tabpilot-role="pill"]') as HTMLElement;
+    expect(pill.getAttribute("data-tabpilot-pill-corner")).toBe("bottom-right");
+    expect(pill.style.right).toBe("18px");
+    expect(pill.style.bottom).toBe("18px");
+
+    // Mock initial rect at bottom-right
+    pill.getBoundingClientRect = () =>
+      ({ left: 980, top: 730, right: 1182, bottom: 782, width: 202, height: 52, x: 980, y: 730, toJSON: () => ({}) }) as DOMRect;
+
+    // Drag toward top-left (clientX=120, clientY=90) -> snaps to "top-left"
+    pill.dispatchEvent(new view.MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 1050, clientY: 750 }));
+    view.dispatchEvent(new view.MouseEvent("mousemove", { bubbles: true, clientX: 120, clientY: 90 }));
+    expect(pill.style.left).not.toBe("auto");
+    expect(pill.style.top).not.toBe("auto");
+
+    // Update bounding rect to where it moved before mouseup
+    pill.getBoundingClientRect = () =>
+      ({ left: 50, top: 70, right: 252, bottom: 122, width: 202, height: 52, x: 50, y: 70, toJSON: () => ({}) }) as DOMRect;
+    view.dispatchEvent(new view.MouseEvent("mouseup", { bubbles: true, clientX: 120, clientY: 90 }));
+
+    expect(pill.getAttribute("data-tabpilot-pill-corner")).toBe("top-left");
+    expect(pill.style.left).toBe("18px");
+    expect(pill.style.top).toBe("18px");
+    expect(pill.style.right).toBe("auto");
+    expect(pill.style.bottom).toBe("auto");
+    expect(onCornerChange).toHaveBeenCalledWith("top-left");
+
+    // Dragging from top-left toward bottom-left -> snaps to "bottom-left"
+    pill.dispatchEvent(new view.MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 80, clientY: 90 }));
+    view.dispatchEvent(new view.MouseEvent("mousemove", { bubbles: true, clientX: 100, clientY: 700 }));
+    pill.getBoundingClientRect = () =>
+      ({ left: 38, top: 680, right: 240, bottom: 732, width: 202, height: 52, x: 38, y: 680, toJSON: () => ({}) }) as DOMRect;
+    view.dispatchEvent(new view.MouseEvent("mouseup", { bubbles: true, clientX: 100, clientY: 700 }));
+    expect(pill.getAttribute("data-tabpilot-pill-corner")).toBe("bottom-left");
+    expect(pill.style.left).toBe("18px");
+    expect(pill.style.bottom).toBe("18px");
+    expect(onCornerChange).toHaveBeenLastCalledWith("bottom-left");
+
+    // Programmatic setCorner("top-right")
+    overlay.setCorner("top-right");
+    expect(pill.getAttribute("data-tabpilot-pill-corner")).toBe("top-right");
+    expect(pill.style.right).toBe("18px");
+    expect(pill.style.top).toBe("18px");
+
+    // Mousedown on Release button must NOT start a drag
+    onCornerChange.mockClear();
+    const releaseBtn = pill.querySelector('[data-tabpilot-action="release"]') as HTMLButtonElement;
+    releaseBtn.dispatchEvent(new view.MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 1000, clientY: 40 }));
+    view.dispatchEvent(new view.MouseEvent("mousemove", { bubbles: true, clientX: 100, clientY: 700 }));
+    view.dispatchEvent(new view.MouseEvent("mouseup", { bubbles: true, clientX: 100, clientY: 700 }));
+    expect(onCornerChange).not.toHaveBeenCalled();
+
+    overlay.destroy();
+  });
 });

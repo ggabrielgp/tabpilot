@@ -110,6 +110,7 @@ export interface UiStrings {
   pause: string;
   releaseBtn: string;
   continueBtn: string;
+  dragPillHint: string;
   actionNeededTitlePrefix: string;
   stepLabel(step: number, total: number, op: StepOp, detail?: string): string;
   browserPromptReason(kind: "geolocation" | "notifications"): string;
@@ -148,6 +149,7 @@ const EN_STRINGS: UiStrings = {
   pause: "Pause",
   releaseBtn: "Release",
   continueBtn: "Continue",
+  dragPillHint: "Drag to move to any corner",
   actionNeededTitlePrefix: "🔔 [Action needed] ",
   stepLabel(step, total, op, detail) {
     const verb = EN_STEP_VERBS[op];
@@ -273,6 +275,7 @@ const ES_STRINGS: UiStrings = {
   pause: "Pausar",
   releaseBtn: "Soltar",
   continueBtn: "Continuar",
+  dragPillHint: "Arrastra para mover a cualquier esquina",
   actionNeededTitlePrefix: "🔔 [Acción requerida] ",
   stepLabel(step, total, op, detail) {
     const verb = ES_STEP_VERBS[op];
