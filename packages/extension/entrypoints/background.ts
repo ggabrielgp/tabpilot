@@ -109,6 +109,7 @@ export default defineBackground(() => {
     getAgentStatus: () => agentSpace.getStatus(),
     pauseAgent: () => agentSpace.pause(),
     resumeAgent: () => agentSpace.resumeHuman(),
+    releaseAgentSpace: () => agentSpace.releaseAll(),
     closeAgentSpace: () => agentSpace.closeAll(),
     getLocale: () => currentConfig.locale,
     setLocale: (locale) => updateConfig({ locale: normalizeLocale(locale) }),
@@ -173,6 +174,14 @@ export default defineBackground(() => {
     }
 
     if (msg.type === "tabpilot:live-event" && typeof sender.tab?.id === "number") {
+      if (msg.event === "paused_by_user") {
+        void agentSpace.onTabPaused(sender.tab.id);
+        return undefined;
+      }
+      if (msg.event === "release_tab") {
+        void agentSpace.releaseTab(sender.tab.id);
+        return undefined;
+      }
       if (msg.event === "handoff_resumed") {
         void agentSpace.onHandoffResumed(sender.tab.id);
         return undefined;

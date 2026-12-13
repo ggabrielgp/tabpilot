@@ -122,6 +122,10 @@ export const BrowserCommandSchema = z.discriminatedUnion("action", [
     force: z.boolean().optional(),
   }),
   z.strictObject({
+    action: z.literal("release"),
+    tabId: z.int().positive().optional(),
+  }),
+  z.strictObject({
     action: z.literal("snapshot"),
     tabId: z.int().positive().optional(),
     maxElements: z.int().min(1).max(300).optional(),
@@ -156,6 +160,7 @@ export const LIVE_TOOL_NAMES = [
   "browser_open",
   "browser_tabs",
   "browser_close",
+  "browser_release",
   "browser_snapshot",
   "browser_act",
   "browser_screenshot",

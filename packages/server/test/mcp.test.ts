@@ -305,6 +305,36 @@ describe("live browser_* MCP tools", () => {
     expect(text(invalidMode)).toContain("invalid arguments");
   });
 
+  it("exposes browser_release to hand an open tab back to the user without closing it, and instructs agents to release when done", async () => {
+    const { tools } = await liveClient.listTools();
+    const releaseTool = tools.find((t) => t.name === "browser_release");
+    expect(releaseTool).toBeDefined();
+    expect(releaseTool!.description?.toLowerCase()).toContain("release");
+    expect(releaseTool!.description?.toLowerCase()).toContain("without closing");
+
+    const instructions = liveClient.getInstructions() ?? "";
+    expect(instructions).toContain("browser_release");
+
+    browser.mockResolvedValueOnce({
+      id: "b-rel-1",
+      ok: true,
+      result: { released: true, keptOpen: true, tabId: 5 },
+    });
+    const relDefault = await liveClient.callTool({ name: "browser_release", arguments: {} });
+    expect(browser).toHaveBeenLastCalledWith({ action: "release" });
+    expect(relDefault.isError).toBeFalsy();
+    expect(JSON.parse(text(relDefault))).toEqual({ released: true, keptOpen: true, tabId: 5 });
+
+    browser.mockResolvedValueOnce({
+      id: "b-rel-2",
+      ok: true,
+      result: { released: true, keptOpen: true, tabId: 9 },
+    });
+    const relExplicit = await liveClient.callTool({ name: "browser_release", arguments: { tabId: 9 } });
+    expect(browser).toHaveBeenLastCalledWith({ action: "release", tabId: 9 });
+    expect(relExplicit.isError).toBeFalsy();
+  });
+
   it("exposes optional force on browser_close, forwards it cleanly, and rejects non-boolean force", async () => {
     const { tools } = await liveClient.listTools();
     const closeTool = tools.find((t) => t.name === "browser_close");

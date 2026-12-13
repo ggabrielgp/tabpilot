@@ -42,6 +42,7 @@ const LIVE_TOOL_ACTION = new Map<string, BrowserCommand["action"]>([
   ["browser_open", "open"],
   ["browser_tabs", "tabs"],
   ["browser_close", "close"],
+  ["browser_release", "release"],
   ["browser_snapshot", "snapshot"],
   ["browser_act", "act"],
   ["browser_screenshot", "screenshot"],
@@ -101,6 +102,7 @@ const LIVE_SERVER_INSTRUCTIONS = [
   "4. Self-heal on failure: if a learned workflow fails because the site changed, fall back to live browser_* tools to finish the task, then overwrite the same auto workflow name via browser_save_recipe to self-heal it.",
   "5. Whenever you need a user decision, login, 2FA, CAPTCHA, form details, or final checkout/payment confirmation on a page, ALWAYS call browser_wait_for_human first so the browser badge visibly alerts the user in sync with your chat message.",
   "6. If browser_snapshot or browser_act returns handoff_required (for example, a password field or a native browser permission prompt such as geolocation or notifications), immediately inform the user in chat so they can respond in the browser before you retry.",
+  "7. Always release control when done: as soon as you finish the user's task (e.g., results are displayed or a form/cart is ready for human review or payment), ALWAYS call browser_release so the tab stays open for the user without overlay or agent control (or browser_close if the tab is no longer needed). Never leave an owned tab with an active or standby overlay after completing a task.",
 ].join(" ");
 
 const LIVE_BROWSER_TOOLS: readonly Tool[] = [
@@ -146,6 +148,23 @@ const LIVE_BROWSER_TOOLS: readonly Tool[] = [
       additionalProperties: false,
     },
     annotations: { title: "browser_close", readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+  },
+  {
+    name: "browser_release" satisfies LiveToolName,
+    description:
+      "Release an Agent Space tab back to the user WITHOUT closing it: removes the visual overlay and drops agent ownership so the user has full control. Always call this as soon as you finish a task where the user will continue using the tab (e.g., reviewing a cart, reading results, or paying).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tabId: {
+          type: "integer",
+          minimum: 1,
+          description: "Owned Agent Space tab ID to release (defaults to the active Agent Space tab).",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: { title: "browser_release", readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   },
   {
     name: "browser_snapshot" satisfies LiveToolName,

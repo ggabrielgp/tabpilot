@@ -76,8 +76,11 @@ export interface AgentSpace {
   execute(command: BrowserCommand): Promise<RunOutcome>;
   pause(): Promise<void>;
   resumeHuman(): Promise<void>;
+  releaseTab(tabId: number): Promise<void>;
+  releaseAll(): Promise<void>;
   closeAll(): Promise<void>;
   onTabUpdated(tabId: number, url: string): Promise<void>;
+  onTabPaused(tabId: number): Promise<void>;
   onHandoffResumed(tabId: number): Promise<void>;
   onBrowserPromptEvent(tabId: number, event: PermissionBridgeEvent): Promise<void>;
   onTabRemoved(tabId: number): void;
@@ -441,6 +444,19 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
         return { ok: true, result: { closed: true, tabId: command.tabId } };
       }
 
+      case "release": {
+        const resolved = resolveOwnedTabId(command.tabId);
+        if (!resolved.ok) return resolved.outcome;
+        await adapter
+          .sendLiveMessage(resolved.tabId, { type: "tabpilot:live", action: "hide_overlay" })
+          .catch(() => {});
+        removeOwnedTab(resolved.tabId);
+        return {
+          ok: true,
+          result: { released: true, keptOpen: true, tabId: resolved.tabId },
+        };
+      }
+
       case "snapshot": {
         const resolved = resolveOwnedTabId(command.tabId);
         if (!resolved.ok) return resolved.outcome;
@@ -749,15 +765,22 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
 
   const pause = async (): Promise<void> => {
     pauseRequested = true;
-    if (status === "running") {
-      setStatus("paused", "Paused by user");
-    }
     const targets =
       runningTabIds.size > 0
         ? [...runningTabIds]
-        : activeTabId !== null
-          ? [activeTabId]
-          : [];
+        : waitingTabId !== null && ownedTabs.has(waitingTabId)
+          ? [waitingTabId]
+          : activeTabId !== null && ownedTabs.has(activeTabId)
+            ? [activeTabId]
+            : [...ownedTabs];
+    if (status === "waiting_for_human") {
+      waitingTabId = null;
+      waitingMode = null;
+      waitingSource = null;
+    }
+    if (status === "running" || status === "waiting_for_human" || ownedTabs.size > 0) {
+      setStatus("paused", "Paused by user");
+    }
     await Promise.all(
       targets
         .filter((target) => ownedTabs.has(target))
@@ -765,6 +788,45 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
           adapter.sendLiveMessage(target, { type: "tabpilot:live", action: "pause" }).catch(() => {}),
         ),
     );
+  };
+
+  const onTabPaused = async (tabId: number): Promise<void> => {
+    if (!ownedTabs.has(tabId)) return;
+    pauseRequested = true;
+    if (waitingTabId === tabId) {
+      waitingTabId = null;
+      waitingMode = null;
+      waitingSource = null;
+    }
+    setStatus("paused", "Paused by user");
+    await adapter.sendLiveMessage(tabId, { type: "tabpilot:live", action: "pause" }).catch(() => {});
+  };
+
+  const releaseTab = async (tabId: number): Promise<void> => {
+    if (!ownedTabs.has(tabId)) return;
+    await adapter.sendLiveMessage(tabId, { type: "tabpilot:live", action: "hide_overlay" }).catch(() => {});
+    removeOwnedTab(tabId);
+  };
+
+  const releaseAll = async (): Promise<void> => {
+    const ids = [...ownedTabs];
+    ownedTabs.clear();
+    runningTabIds.clear();
+    traces.clear();
+    pendingPrompts.clear();
+    activeTabId = null;
+    windowId = null;
+    waitingTabId = null;
+    waitingMode = null;
+    waitingSource = null;
+    pauseRequested = false;
+
+    await Promise.all(
+      ids.map((id) =>
+        adapter.sendLiveMessage(id, { type: "tabpilot:live", action: "hide_overlay" }).catch(() => {}),
+      ),
+    );
+    setStatus("idle");
   };
 
   const onHandoffResumed = async (tabId: number): Promise<void> => {
@@ -945,8 +1007,11 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
     execute,
     pause,
     resumeHuman,
+    releaseTab,
+    releaseAll,
     closeAll,
     onTabUpdated,
+    onTabPaused,
     onHandoffResumed,
     onBrowserPromptEvent,
     onTabRemoved: removeOwnedTab,

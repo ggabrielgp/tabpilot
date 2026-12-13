@@ -169,6 +169,10 @@ describe("BrowserCommandSchema", () => {
       tabId: 42,
       force: false,
     });
+    expect(BrowserCommandSchema.parse({ action: "release" })).toEqual({ action: "release" });
+    expect(BrowserCommandSchema.parse({ action: "release", tabId: 42 })).toEqual({ action: "release", tabId: 42 });
+    expect(BrowserCommandSchema.safeParse({ action: "release", tabId: 0 }).success).toBe(false);
+    expect(LIVE_TOOL_NAMES).toContain("browser_release");
     expect(
       BrowserCommandSchema.parse({ action: "snapshot", tabId: 42, maxElements: 100, includeText: true }),
     ).toEqual({
@@ -273,11 +277,12 @@ describe("BrowserCommandSchema", () => {
     expect(BrowserCommandSchema.safeParse({ action: "get_trace", extra: true }).success).toBe(false);
   });
 
-  it("exports LIVE_TOOL_NAMES with all 9 built-in tools", () => {
+  it("exports LIVE_TOOL_NAMES with all 10 built-in tools", () => {
     expect(LIVE_TOOL_NAMES).toEqual([
       "browser_open",
       "browser_tabs",
       "browser_close",
+      "browser_release",
       "browser_snapshot",
       "browser_act",
       "browser_screenshot",

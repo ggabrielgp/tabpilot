@@ -13,6 +13,7 @@ export interface LiveOverlayOptions {
   animationMs?: number;
   locale?: Locale;
   onPause?: () => void;
+  onRelease?: () => void;
 }
 
 export interface LiveOverlay {
@@ -452,10 +453,52 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
     flexShrink: "0",
     pointerEvents: "auto",
   });
+  const hideOverlayVisuals = () => {
+    handoffActive = false;
+    pillVisibleBeforeHandoff = false;
+    cleanupHandoffListener();
+    cursor.style.display = "none";
+    ripple.style.display = "none";
+    ring.style.display = "none";
+    handoffReason.textContent = "";
+    handoffReason.style.display = "none";
+    resumeBtn.style.display = "none";
+    releaseBtn.style.display = "none";
+    pill.style.display = "none";
+    pill.removeAttribute("data-tabpilot-pill-mode");
+    restoreHandoffTitle();
+    setAuraMode("hidden");
+  };
+
   const onPauseClick = () => {
+    hideOverlayVisuals();
     options.onPause?.();
   };
   pauseBtn.addEventListener("click", onPauseClick);
+
+  const releaseBtn = createUiElement("button");
+  releaseBtn.setAttribute("type", "button");
+  releaseBtn.setAttribute("data-tabpilot-action", "release");
+  releaseBtn.textContent = strings.releaseBtn;
+  Object.assign(releaseBtn.style, {
+    display: "none",
+    cursor: "pointer",
+    border: "1px solid rgba(148, 163, 184, 0.35)",
+    borderRadius: "9999px",
+    padding: "4px 11px",
+    fontSize: "12px",
+    fontWeight: "600",
+    backgroundColor: "rgba(30, 41, 59, 0.9)",
+    color: "#e2e8f0",
+    whiteSpace: "nowrap",
+    flexShrink: "0",
+    pointerEvents: "auto",
+  });
+  const onReleaseClick = () => {
+    hideOverlayVisuals();
+    options.onRelease?.();
+  };
+  releaseBtn.addEventListener("click", onReleaseClick);
 
   const resumeBtn = createUiElement("button");
   resumeBtn.setAttribute("type", "button");
@@ -480,6 +523,7 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
   pill.appendChild(statusDot);
   pill.appendChild(textStack);
   pill.appendChild(pauseBtn);
+  pill.appendChild(releaseBtn);
   pill.appendChild(resumeBtn);
 
   root.appendChild(styleEl);
@@ -489,12 +533,23 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
   root.appendChild(cursor);
   root.appendChild(pill);
 
+  const cleanupStaleRoots = () => {
+    const mountTarget = doc.documentElement ?? doc.body;
+    if (!mountTarget) return;
+    for (const child of Array.from(mountTarget.children)) {
+      if (child !== root && child.getAttribute("data-tabpilot-ui") === "true") {
+        child.remove();
+      }
+    }
+  };
+
   const ensureMounted = () => {
     if (destroyed || root.isConnected) return;
     const mountTarget = doc.documentElement ?? doc.body;
     mountTarget?.appendChild(root);
   };
 
+  cleanupStaleRoots();
   ensureMounted();
 
   const applyHandoffTitle = () => {
@@ -542,7 +597,7 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
     pill.style.borderColor = mode === "active" ? NORMAL_PILL_BORDER : STANDBY_PILL_BORDER;
     pill.style.boxShadow = NORMAL_PILL_SHADOW;
     pill.style.borderRadius = "9999px";
-    pill.style.padding = mode === "active" ? "8px 12px 8px 14px" : "8px 14px";
+    pill.style.padding = "8px 12px 8px 14px";
     statusDot.style.background = mode === "active" ? NORMAL_DOT_BG : STANDBY_DOT_BG;
     statusText.style.color = mode === "active" ? "#f8fafc" : "#cbd5e1";
     statusText.style.fontWeight = "500";
@@ -551,6 +606,8 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
     handoffReason.style.display = "none";
     pauseBtn.textContent = strings.pause;
     pauseBtn.style.display = mode === "active" ? "inline-flex" : "none";
+    releaseBtn.textContent = strings.releaseBtn;
+    releaseBtn.style.display = mode === "standby" ? "inline-flex" : "none";
     resumeBtn.style.display = "none";
     pill.style.display = "flex";
   };
@@ -568,6 +625,7 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
     handoffReason.textContent = reason;
     handoffReason.style.display = "block";
     pauseBtn.style.display = "none";
+    releaseBtn.style.display = "none";
     resumeBtn.textContent = strings.continueBtn;
     resumeBtn.style.display = "inline-flex";
     pill.style.display = "flex";
@@ -626,6 +684,7 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
       locale = normalizeLocale(nextLocale);
       strings = getStrings(locale);
       pauseBtn.textContent = strings.pause;
+      releaseBtn.textContent = strings.releaseBtn;
       resumeBtn.textContent = strings.continueBtn;
       if (handoffActive) {
         statusText.textContent = strings.waitingAction;
@@ -780,19 +839,7 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
     },
 
     hide(): void {
-      handoffActive = false;
-      pillVisibleBeforeHandoff = false;
-      cleanupHandoffListener();
-      cursor.style.display = "none";
-      ripple.style.display = "none";
-      ring.style.display = "none";
-      handoffReason.textContent = "";
-      handoffReason.style.display = "none";
-      resumeBtn.style.display = "none";
-      pill.style.display = "none";
-      pill.removeAttribute("data-tabpilot-pill-mode");
-      restoreHandoffTitle();
-      setAuraMode("hidden");
+      hideOverlayVisuals();
     },
 
     destroy(): void {
@@ -803,6 +850,7 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
       for (const id of timers) clearTimeout(id);
       timers.clear();
       pauseBtn.removeEventListener("click", onPauseClick);
+      releaseBtn.removeEventListener("click", onReleaseClick);
       const resolvePending = pendingHandoffResolve;
       cleanupHandoffListener();
       restoreHandoffTitle();

@@ -417,6 +417,20 @@ export function mountSidebar(root: HTMLElement, transport: SidebarTransport): { 
     }
 
     if (showClose) {
+      const releaseBtn = el(
+        "button",
+        {
+          type: "button",
+          class: `btn ${compact ? "btn--xs" : "btn--sm"} btn--secondary`,
+          "data-action": "agent-release-space",
+        },
+        copy.releaseControl,
+      );
+      releaseBtn.addEventListener("click", () => {
+        void dispatchCommand({ kind: "agent_release_space" });
+      });
+      actions.append(releaseBtn);
+
       const closeBtn = el(
         "button",
         {

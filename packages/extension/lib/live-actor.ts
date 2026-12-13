@@ -67,6 +67,8 @@ export interface LiveActorOptions {
   locale?: Locale;
   settleQuietMs?: number;
   settleMaxMs?: number;
+  onPause?: () => void;
+  onRelease?: () => void;
 }
 
 export interface RunBatchOptions {
@@ -270,6 +272,14 @@ export function createLiveActor(doc: Document, options: LiveActorOptions = {}): 
       bannerHandoffActive = false;
       cancelActiveSettles();
       overlay.hide();
+      options.onPause?.();
+    },
+    onRelease: () => {
+      paused = true;
+      bannerHandoffActive = false;
+      cancelActiveSettles();
+      overlay.hide();
+      options.onRelease?.();
     },
   });
 

@@ -696,6 +696,26 @@ describe("createLiveActor", () => {
     actor.destroy();
   });
 
+  it("propagates in-page Pause and Release button clicks via LiveActorOptions callbacks", () => {
+    const doc = loadFixture("search");
+    const onPause = vi.fn();
+    const onRelease = vi.fn();
+    const actor = createLiveActor(doc, { animationMs: 0, onPause, onRelease });
+
+    actor.setStandby();
+    const releaseBtn = doc.querySelector('[data-tabpilot-action="release"]') as HTMLButtonElement;
+    expect(releaseBtn).not.toBeNull();
+    releaseBtn.click();
+    expect(onRelease).toHaveBeenCalledTimes(1);
+    expect(actor.isPaused()).toBe(true);
+
+    const pauseBtn = doc.querySelector('[data-tabpilot-action="pause"]') as HTMLButtonElement;
+    pauseBtn.click();
+    expect(onPause).toHaveBeenCalledTimes(1);
+
+    actor.destroy();
+  });
+
   it("waits reactively after press('Enter') for async SPA transitions and preserves recordedSteps before goto navigateTo (S1, S2)", async () => {
     const dom = new JSDOM(
       `<!doctype html><body>

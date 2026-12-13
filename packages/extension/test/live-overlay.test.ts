@@ -381,4 +381,49 @@ describe("createLiveOverlay", () => {
 
     overlay.destroy();
   });
+
+  it("shows localized Release button in standby, hides overlay locally on Pause/Release, and cleans up stale roots on mount", () => {
+    const { doc } = makeDoc();
+    // Simulate a stale orphaned overlay left over from an earlier extension reload
+    const stale = doc.createElement("div");
+    stale.setAttribute("data-tabpilot-ui", "true");
+    stale.setAttribute("data-stale", "yes");
+    doc.documentElement.appendChild(stale);
+
+    const onPause = vi.fn();
+    const onRelease = vi.fn();
+    const overlay = createLiveOverlay(doc, { animationMs: 0, locale: "es", onPause, onRelease });
+
+    expect(doc.querySelector('[data-stale="yes"]')).toBeNull();
+
+    const pill = doc.querySelector('[data-tabpilot-role="pill"]') as HTMLElement;
+    const pauseBtn = pill.querySelector('[data-tabpilot-action="pause"]') as HTMLButtonElement;
+    const releaseBtn = pill.querySelector('[data-tabpilot-action="release"]') as HTMLButtonElement | null;
+    expect(releaseBtn).not.toBeNull();
+
+    // Standby: Release visible ("Soltar"), Pause hidden
+    overlay.setStandby();
+    expect(releaseBtn!.style.display).not.toBe("none");
+    expect(releaseBtn!.textContent).toBe("Soltar");
+    expect(pauseBtn.style.display).toBe("none");
+
+    // Locale switch updates Release button label
+    overlay.setLocale("en");
+    expect(releaseBtn!.textContent).toBe("Release");
+
+    // Clicking Release hides overlay immediately and fires onRelease
+    releaseBtn!.click();
+    expect(onRelease).toHaveBeenCalledTimes(1);
+    expect(pill.style.display).toBe("none");
+
+    // Active: Pause visible, Release hidden; clicking Pause hides overlay immediately even without external handler
+    overlay.showStatus("Step 1/1: Clicking…");
+    expect(pauseBtn.style.display).not.toBe("none");
+    expect(releaseBtn!.style.display).toBe("none");
+    pauseBtn.click();
+    expect(onPause).toHaveBeenCalledTimes(1);
+    expect(pill.style.display).toBe("none");
+
+    overlay.destroy();
+  });
 });

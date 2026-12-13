@@ -197,7 +197,7 @@ Add `tabpilot` as a `stdio` MCP server in **Claude Code**, **Cursor**, **Claude 
 ### Quick verification checklist
 
 - [ ] The **TabPilot** sidebar opens and shows **Connected**.
-- [ ] Your AI client lists the 9 built-in `browser_*` tools.
+- [ ] Your AI client lists the 10 built-in `browser_*` tools.
 - [ ] Asking your agent to open a site opens a dedicated **Agent Space** window with the visual overlay and persistent cursor.
 
 ---
@@ -209,6 +209,7 @@ Add `tabpilot` as a `stdio` MCP server in **Claude Code**, **Cursor**, **Claude 
 | `browser_open` | Open an `http(s)` URL in Agent Space (also returns `matchingRecipes` if learned flows exist for that domain) | `url`, `newTab?` |
 | `browser_tabs` | List tabs owned by Agent Space | — |
 | `browser_close` | Close an owned tab (or release it cleanly if **Keep agent tabs open** is enabled unless `force: true`) | `tabId`, `force?` |
+| `browser_release` | Release an owned tab back to the user WITHOUT closing it (removes overlay and drops agent ownership when a task is done) | `tabId?` |
 | `browser_snapshot` | Capture visible interactive refs (`e1..eN`) and detected `selectionFields` through the visibility firewall | `tabId?`, `maxElements?`, `includeText?` |
 | `browser_act` | Execute 1–20 batched actions (`goto`, `click`, `fill`, `select`, `press`, `scroll`, `waitFor`) with reactive SPA settle | `actions`, `tabId?`, `visual?`, `snapshotAfter?` |
 | `browser_screenshot` | Capture a JPEG screenshot of an owned tab | `tabId?`, `quality?` |

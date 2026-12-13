@@ -1230,4 +1230,74 @@ describe("createAgentSpace", () => {
     await space.onHandoffResumed(10);
     expect(space.getStatus().status).toBe("idle");
   });
+
+  it("releases a tab via action 'release' without closing it, drops ownership, hides overlay, and never re-attaches on navigation", async () => {
+    const { adapter, tabs, calls } = createFakeAdapter();
+    const closeSpy = vi.spyOn(adapter, "closeTab");
+    const space = createAgentSpace(adapter, { config: { keepTabsOpen: false } });
+
+    await space.execute({ action: "open", url: "https://starken.cl/cart" });
+    expect(space.getStatus().tabCount).toBe(1);
+    calls.length = 0;
+
+    // Release active tab (default tabId) without closing
+    const res = await space.execute({ action: "release" });
+    expect(res).toEqual({
+      ok: true,
+      result: { released: true, keptOpen: true, tabId: 10 },
+    });
+    expect(closeSpy).not.toHaveBeenCalled();
+    expect(tabs.has(10)).toBe(true);
+    expect(space.getStatus()).toMatchObject({ status: "idle", tabCount: 0, activeTabId: null });
+    expect(calls).toContainEqual({
+      method: "sendLiveMessage",
+      args: [10, { type: "tabpilot:live", action: "hide_overlay" }],
+    });
+
+    // Security S4: agent can no longer access the released tab
+    const afterSnap = await space.execute({ action: "snapshot", tabId: 10 });
+    expect(afterSnap).toMatchObject({ ok: false, error: { code: "tab_not_owned" } });
+
+    // Navigating the released tab does NOT re-inject the overlay
+    calls.length = 0;
+    await space.onTabUpdated(10, "https://starken.cl/checkout");
+    expect(calls).toHaveLength(0);
+
+    // Refuses releasing an unowned tab
+    const badRelease = await space.execute({ action: "release", tabId: 999 });
+    expect(badRelease).toMatchObject({ ok: false, error: { code: "tab_not_owned" } });
+  });
+
+  it("handles in-page releaseTab, releaseAll, and onTabPaused / pause even while idle or waiting_for_human", async () => {
+    const { adapter, tabs, calls } = createFakeAdapter();
+    const space = createAgentSpace(adapter);
+
+    await space.execute({ action: "open", url: "https://starken.cl/a" });
+    await space.execute({ action: "open", url: "https://starken.cl/b" });
+    calls.length = 0;
+
+    // Pause while idle with owned tabs transitions status to paused and sends pause to tab
+    await space.pause();
+    expect(space.getStatus().status).toBe("paused");
+    expect(calls).toContainEqual({
+      method: "sendLiveMessage",
+      args: [11, { type: "tabpilot:live", action: "pause" }],
+    });
+
+    // Waiting for human -> in-page onTabPaused transitions cleanly to paused and clears waiting state
+    await space.execute({ action: "wait_for_human", tabId: 10, reason: "Log in", mode: "notify" });
+    expect(space.getStatus().status).toBe("waiting_for_human");
+    await space.onTabPaused(10);
+    expect(space.getStatus().status).toBe("paused");
+
+    // In-page releaseTab drops ownership of tab 10 without closing it
+    await space.releaseTab(10);
+    expect(tabs.has(10)).toBe(true);
+    expect(space.getStatus().tabCount).toBe(1);
+
+    // Sidebar releaseAll releases remaining owned tabs without closing them
+    await space.releaseAll();
+    expect(tabs.has(11)).toBe(true);
+    expect(space.getStatus()).toMatchObject({ status: "idle", tabCount: 0, activeTabId: null });
+  });
 });

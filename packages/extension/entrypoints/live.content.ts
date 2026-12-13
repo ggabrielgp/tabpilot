@@ -16,7 +16,20 @@ export default defineContentScript({
     if (scope[flag]) return;
     scope[flag] = true;
 
-    const actor = createLiveActor(document, { animationMs: 220 });
+    const actor = createLiveActor(document, {
+      animationMs: 220,
+      onPause: () => {
+        void browser.runtime
+          .sendMessage({ type: "tabpilot:live-event", event: "paused_by_user" })
+          .catch(() => {});
+      },
+      onRelease: () => {
+        permissionBridge?.clear();
+        void browser.runtime
+          .sendMessage({ type: "tabpilot:live-event", event: "release_tab" })
+          .catch(() => {});
+      },
+    });
     let permissionBridge: PermissionBridge | null = null;
 
     browser.runtime.onMessage.addListener((raw: unknown) => {

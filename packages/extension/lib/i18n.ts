@@ -32,6 +32,7 @@ export interface SidebarStrings {
   agentTabCount(count: number): string;
   pause: string;
   continueBtn: string;
+  releaseControl: string;
   closeSpace: string;
   safetyTitle: string;
   safetyRows: readonly SafetyRowCopy[];
@@ -107,6 +108,7 @@ export interface UiStrings {
   resumedInBrowser: string;
   waitingAction: string;
   pause: string;
+  releaseBtn: string;
   continueBtn: string;
   actionNeededTitlePrefix: string;
   stepLabel(step: number, total: number, op: StepOp, detail?: string): string;
@@ -144,6 +146,7 @@ const EN_STRINGS: UiStrings = {
   resumedInBrowser: "Ready — reply in chat to continue",
   waitingAction: "Waiting for your action",
   pause: "Pause",
+  releaseBtn: "Release",
   continueBtn: "Continue",
   actionNeededTitlePrefix: "🔔 [Action needed] ",
   stepLabel(step, total, op, detail) {
@@ -173,6 +176,7 @@ const EN_STRINGS: UiStrings = {
       count <= 0 ? "No active Agent Space tabs" : `${count} active ${count === 1 ? "tab" : "tabs"} in Agent Space`,
     pause: "Pause",
     continueBtn: "Continue",
+    releaseControl: "Release control",
     closeSpace: "Close space",
     safetyTitle: "Safety & Transparency",
     safetyRows: [
@@ -267,6 +271,7 @@ const ES_STRINGS: UiStrings = {
   resumedInBrowser: "Listo — vuelve al chat para continuar",
   waitingAction: "Esperando tu acción",
   pause: "Pausar",
+  releaseBtn: "Soltar",
   continueBtn: "Continuar",
   actionNeededTitlePrefix: "🔔 [Acción requerida] ",
   stepLabel(step, total, op, detail) {
@@ -298,6 +303,7 @@ const ES_STRINGS: UiStrings = {
         : `${count} ${count === 1 ? "pestaña activa" : "pestañas activas"} en Agent Space`,
     pause: "Pausar",
     continueBtn: "Continuar",
+    releaseControl: "Soltar control",
     closeSpace: "Cerrar espacio",
     safetyTitle: "Seguridad y transparencia",
     safetyRows: [

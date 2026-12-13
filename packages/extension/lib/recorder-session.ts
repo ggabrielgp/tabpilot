@@ -38,6 +38,7 @@ export type SidebarCommand =
   | { kind: "delete_recipe"; name: string }
   | { kind: "agent_pause" }
   | { kind: "agent_resume" }
+  | { kind: "agent_release_space" }
   | { kind: "agent_close_space" }
   | { kind: "set_locale"; locale: Locale }
   | { kind: "set_config"; patch: Partial<UserConfig> };
@@ -63,6 +64,7 @@ export interface RecorderBrowserAdapter {
   getAgentStatus?(): AgentSpaceStatus;
   pauseAgent?(): Promise<void>;
   resumeAgent?(): Promise<void>;
+  releaseAgentSpace?(): Promise<void>;
   closeAgentSpace?(): Promise<void>;
   getLocale?(): Locale;
   setLocale?(locale: Locale): Promise<void>;
@@ -360,6 +362,17 @@ export function createRecorderSession(browser: RecorderBrowserAdapter): Recorder
       case "agent_resume": {
         try {
           await browser.resumeAgent?.();
+          emit();
+          return { ok: true, state: getState() };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return { ok: false, error: msg, state: getState() };
+        }
+      }
+
+      case "agent_release_space": {
+        try {
+          await browser.releaseAgentSpace?.();
           emit();
           return { ok: true, state: getState() };
         } catch (err) {
