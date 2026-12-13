@@ -426,6 +426,38 @@ describe("takeSnapshot", () => {
     expect(textMatches[0]?.id).toBe("checkout");
     expect(textStyleCalls).toBeLessThan(60);
   });
+
+  it("prioritizes in-viewport elements ahead of below-the-fold links when browser layout is available", () => {
+    const dom = new JSDOM(
+      `<!doctype html><body>
+        <a id="footer1" href="/f1">Footer 1</a>
+        <a id="footer2" href="/f2">Footer 2</a>
+        <button id="drawer-cta">Ir al carro</button>
+      </body>`,
+      { url: "https://www.sodimac.cl/" },
+    );
+    const view = dom.window;
+    Object.defineProperty(view, "innerWidth", { value: 1280, configurable: true });
+    Object.defineProperty(view, "innerHeight", { value: 720, configurable: true });
+    const doc = view.document;
+
+    const stubBox = (id: string, top: number, height: number) => {
+      const el = doc.getElementById(id)! as HTMLElement & { checkVisibility?: () => boolean };
+      el.checkVisibility = () => true;
+      el.getBoundingClientRect = () =>
+        ({ left: 100, top, right: 260, bottom: top + height, width: 160, height, x: 100, y: top, toJSON: () => ({}) }) as DOMRect;
+    };
+    // Footer links appear earlier in DOM order, but sit far below the viewport fold
+    stubBox("footer1", 2200, 24);
+    stubBox("footer2", 2240, 24);
+    // Open side drawer button sits inside the active viewport
+    stubBox("drawer-cta", 640, 40);
+
+    const snap = takeSnapshot(doc, createRefRegistry(), { maxElements: 1, includeText: false });
+    expect(snap.elements).toHaveLength(1);
+    expect(snap.elements[0]?.name).toBe("Ir al carro");
+    expect(snap.truncated).toBe(true);
+  });
 });
 
 function eName(e: { name: string }) {

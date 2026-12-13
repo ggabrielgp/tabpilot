@@ -18,7 +18,7 @@ export default defineContentScript({
     scope[flag] = true;
 
     const actor = createLiveActor(document, {
-      animationMs: 220,
+      animationMs: 100,
       onPause: () => {
         void browser.runtime
           .sendMessage({ type: "tabpilot:live-event", event: "paused_by_user" })
@@ -43,6 +43,9 @@ export default defineContentScript({
       if (!msg || typeof msg !== "object" || msg.type !== "tabpilot:live") return undefined;
 
       switch (msg.action) {
+        case "ping":
+          return Promise.resolve({ ok: true });
+
         case "snapshot":
           return Promise.resolve(
             actor.snapshot({

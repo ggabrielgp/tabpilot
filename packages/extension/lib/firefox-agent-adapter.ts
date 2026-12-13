@@ -2,50 +2,45 @@ import type { AgentBrowserAdapter, AgentTabInfo, LiveContentMessage } from "./ag
 import { installPermissionHook } from "./permission-watcher.js";
 
 const LOAD_TIMEOUT_MS = 30_000;
-const SETTLE_MS = 450;
+const SETTLE_MS = 150;
+const INTERACTIVE_PROBE_INTERVAL_MS = 150;
 const LIVE_SCRIPT = "/content-scripts/live.js";
 const DATA_URI_RE = /^data:([^;]+);base64,(.*)$/s;
 const DISCONNECT_RE = /Receiving end does not exist|Could not establish connection|Message manager disconnected|channel closed/i;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+function isRealHttpUrl(url: string | undefined): boolean {
+  return typeof url === "string" && (url.startsWith("http://") || url.startsWith("https://"));
+}
+
 /**
- * Resolves once a newly created tab has loaded a real non-blank page.
- * Avoids the initial about:blank "complete" race right after tabs.create / windows.create.
+ * Resolves as soon as the tab's DOM is interactive (DOMContentLoaded) or complete,
+ * avoiding 10-17s stalls waiting for third-party ad trackers and lazy assets.
  */
-async function loadedPage(tabId: number, timeoutMs = LOAD_TIMEOUT_MS): Promise<void> {
+async function waitForReady(
+  tabId: number,
+  { requireRealUrl = false, timeoutMs = LOAD_TIMEOUT_MS }: { requireRealUrl?: boolean; timeoutMs?: number } = {},
+): Promise<void> {
   const deadline = Date.now() + timeoutMs;
+  let lastProbeAt = 0;
   while (Date.now() < deadline) {
     const tab = await browser.tabs.get(tabId);
-    if (tab.status === "complete" && tab.url && tab.url !== "about:blank") return;
-    await sleep(50);
-  }
-  throw new Error(`page did not finish loading within ${timeoutMs} ms`);
-}
-
-/** Resolves on the next "complete" status of the tab (call before triggering navigation). */
-function nextComplete(tabId: number, timeoutMs = LOAD_TIMEOUT_MS): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      browser.tabs.onUpdated.removeListener(listener);
-      reject(new Error(`page did not finish loading within ${timeoutMs} ms`));
-    }, timeoutMs);
-    const listener = (id: number, info: { status?: string }) => {
-      if (id !== tabId || info.status !== "complete") return;
-      clearTimeout(timer);
-      browser.tabs.onUpdated.removeListener(listener);
-      resolve();
-    };
-    browser.tabs.onUpdated.addListener(listener);
-  });
-}
-
-/** Waits until the tab finishes any in-progress load (no-op when already complete). */
-async function loaded(tabId: number, timeoutMs = LOAD_TIMEOUT_MS): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const tab = await browser.tabs.get(tabId);
-    if (tab.status === "complete") return;
+    const hasRealUrl = !requireRealUrl || (Boolean(tab.url) && tab.url !== "about:blank");
+    if (tab.status === "complete" && hasRealUrl) return;
+    if (hasRealUrl && isRealHttpUrl(tab.url) && Date.now() - lastProbeAt >= INTERACTIVE_PROBE_INTERVAL_MS) {
+      lastProbeAt = Date.now();
+      try {
+        const res = await browser.scripting.executeScript({
+          target: { tabId },
+          func: () => document.readyState,
+        });
+        const state = res?.[0]?.result;
+        if (state === "interactive" || state === "complete") return;
+      } catch {
+        // Still navigating / not injectable yet; retry on next poll.
+      }
+    }
     await sleep(50);
   }
   throw new Error(`page did not finish loading within ${timeoutMs} ms`);
@@ -53,12 +48,12 @@ async function loaded(tabId: number, timeoutMs = LOAD_TIMEOUT_MS): Promise<void>
 
 /**
  * Briefly watches for a navigation triggered by a click/Enter action.
- * Returns true if the tab entered "loading" and then finished loading.
+ * Returns true if the tab entered "loading" and then became interactive/complete.
  */
 async function settleNavigation(tabId: number): Promise<boolean> {
   const current = await browser.tabs.get(tabId);
   if (current.status === "loading") {
-    await loaded(tabId);
+    await waitForReady(tabId);
     return true;
   }
   const started = await new Promise<boolean>((resolve) => {
@@ -75,7 +70,7 @@ async function settleNavigation(tabId: number): Promise<boolean> {
     browser.tabs.onUpdated.addListener(listener);
   });
   if (started) {
-    await loaded(tabId);
+    await waitForReady(tabId);
     return true;
   }
   return false;
@@ -134,7 +129,7 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
         const tab = await browser.tabs.create({ windowId: agentWindowId!, url, active: true });
         if (tab.id === undefined) throw new Error("browser did not return a tab id");
         try {
-          await loadedPage(tab.id);
+          await waitForReady(tab.id, { requireRealUrl: true });
         } catch (err) {
           await browser.tabs.remove(tab.id).catch(() => {});
           throw err;
@@ -165,7 +160,7 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
       }
 
       try {
-        await loadedPage(tabId);
+        await waitForReady(tabId, { requireRealUrl: true });
       } catch (err) {
         await browser.tabs.remove(tabId).catch(() => {});
         throw err;
@@ -175,10 +170,22 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
     },
 
     async navigate(tabId: number, url: string): Promise<AgentTabInfo> {
-      const done = nextComplete(tabId);
-      done.catch(() => {});
+      const started = new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          browser.tabs.onUpdated.removeListener(listener);
+          resolve();
+        }, 500);
+        const listener = (id: number, info: { status?: string; url?: string }) => {
+          if (id !== tabId || (info.status !== "loading" && !info.url)) return;
+          clearTimeout(timer);
+          browser.tabs.onUpdated.removeListener(listener);
+          resolve();
+        };
+        browser.tabs.onUpdated.addListener(listener);
+      });
       await browser.tabs.update(tabId, { url });
-      await done;
+      await started;
+      await waitForReady(tabId, { requireRealUrl: true });
       const info = await browser.tabs.get(tabId);
       return toTabInfo(info, url);
     },
@@ -198,13 +205,21 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
     },
 
     async injectLiveScript(tabId: number): Promise<void> {
-      await loaded(tabId);
+      try {
+        const pong = (await browser.tabs.sendMessage(tabId, { type: "tabpilot:live", action: "ping" })) as
+          | { ok?: boolean }
+          | undefined;
+        if (pong?.ok) return;
+      } catch {
+        // Script not loaded on this page yet; wait for interactive readiness and inject.
+      }
+      await waitForReady(tabId);
       await browser.scripting.executeScript({ target: { tabId }, files: [LIVE_SCRIPT] });
     },
 
     async injectPermissionHook(tabId: number, channelToken: string): Promise<void> {
       try {
-        await loaded(tabId);
+        await waitForReady(tabId);
         await browser.scripting.executeScript({
           target: { tabId },
           world: "MAIN",
@@ -219,9 +234,12 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
     async sendLiveMessage(tabId: number, message: LiveContentMessage): Promise<unknown> {
       // Control signals must not block waiting for page loads.
       if (
+        message.action === "ping" ||
         message.action === "pause" ||
         message.action === "resume_human" ||
         message.action === "hide_overlay" ||
+        message.action === "set_corner" ||
+        message.action === "set_locale" ||
         message.action === "init_permission_bridge" ||
         message.action === "check_pending_prompt"
       ) {
@@ -230,13 +248,11 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
 
       if (message.action === "snapshot") {
         for (let attempt = 0; attempt < 2; attempt++) {
-          await loaded(tabId);
           try {
             return await browser.tabs.sendMessage(tabId, message);
           } catch (err) {
             if (attempt === 0 && DISCONNECT_RE.test(String(err))) {
-              await sleep(150);
-              await loaded(tabId);
+              await waitForReady(tabId);
               await browser.scripting.executeScript({ target: { tabId }, files: [LIVE_SCRIPT] });
               continue;
             }
@@ -246,12 +262,45 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
       }
 
       if (message.action === "act") {
-        await loaded(tabId);
         const mayNavigate = message.actions.some((a) => a.op === "click" || a.op === "press");
         const onlyReadOrWait = message.actions.every((a) => a.op === "waitFor" || a.op === "scroll");
 
+        const settleAfterNav = async () => {
+          await waitForReady(tabId);
+          if (message.snapshotAfter !== false) {
+            await browser.scripting.executeScript({ target: { tabId }, files: [LIVE_SCRIPT] });
+            const freshSnap = await browser.tabs.sendMessage(tabId, { type: "tabpilot:live", action: "snapshot" });
+            return { ok: true, completedSteps: message.actions.length, snapshot: freshSnap };
+          }
+          return { ok: true, completedSteps: message.actions.length };
+        };
+
+        // Race sendMessage against full-page navigation start so Firefox never hangs
+        // when a click/Enter unloads the content script before replying.
+        let removeNavListener: (() => void) | undefined;
+        const navStarted = mayNavigate
+          ? new Promise<{ __navStarted: true }>((resolve) => {
+              const listener = (id: number, info: { status?: string }) => {
+                if (id !== tabId || info.status !== "loading") return;
+                browser.tabs.onUpdated.removeListener(listener);
+                resolve({ __navStarted: true });
+              };
+              browser.tabs.onUpdated.addListener(listener);
+              removeNavListener = () => browser.tabs.onUpdated.removeListener(listener);
+            })
+          : null;
+
         try {
-          const reply = (await browser.tabs.sendMessage(tabId, message)) as
+          const msgPromise = browser.tabs.sendMessage(tabId, message);
+          if (navStarted) msgPromise.catch(() => {});
+          const raced = navStarted ? await Promise.race([msgPromise, navStarted]) : await msgPromise;
+          removeNavListener?.();
+
+          if (raced && typeof raced === "object" && "__navStarted" in raced) {
+            return settleAfterNav();
+          }
+
+          const reply = raced as
             | { ok?: boolean; completedSteps?: number; navigateTo?: string; snapshot?: unknown }
             | undefined;
 
@@ -265,18 +314,11 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
           }
           return reply;
         } catch (err) {
+          removeNavListener?.();
           if (DISCONNECT_RE.test(String(err))) {
-            // If a click/press caused the page to unload before replying, settle the new page.
             if (mayNavigate) {
-              await settleNavigation(tabId);
-              if (message.snapshotAfter !== false) {
-                await browser.scripting.executeScript({ target: { tabId }, files: [LIVE_SCRIPT] });
-                const freshSnap = await browser.tabs.sendMessage(tabId, { type: "tabpilot:live", action: "snapshot" });
-                return { ok: true, completedSteps: message.actions.length, snapshot: freshSnap };
-              }
-              return { ok: true, completedSteps: message.actions.length };
+              return settleAfterNav();
             }
-            // Safe to retry waitFor/scroll once after a late navigation finishes.
             if (onlyReadOrWait) {
               await settleNavigation(tabId);
               await browser.scripting.executeScript({ target: { tabId }, files: [LIVE_SCRIPT] });
@@ -287,8 +329,16 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
         }
       }
 
-      await loaded(tabId);
-      return browser.tabs.sendMessage(tabId, message);
+      try {
+        return await browser.tabs.sendMessage(tabId, message);
+      } catch (err) {
+        if (DISCONNECT_RE.test(String(err))) {
+          await waitForReady(tabId);
+          await browser.scripting.executeScript({ target: { tabId }, files: [LIVE_SCRIPT] });
+          return browser.tabs.sendMessage(tabId, message);
+        }
+        throw err;
+      }
     },
 
     async captureTab(tabId: number, quality = 80): Promise<{ data: string; mimeType?: string }> {

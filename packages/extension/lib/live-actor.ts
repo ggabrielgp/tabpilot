@@ -102,8 +102,8 @@ export interface LiveActor {
 const DEFAULT_SCROLL_AMOUNT = 500;
 const DEFAULT_WAIT_FOR_TIMEOUT_MS = 5_000;
 const DEFAULT_POLL_MS = 50;
-const DEFAULT_SETTLE_QUIET_MS = 150;
-const DEFAULT_SETTLE_MAX_MS = 1_200;
+const DEFAULT_SETTLE_QUIET_MS = 100;
+const DEFAULT_SETTLE_MAX_MS = 500;
 const NON_FILLABLE_INPUT_TYPES = new Set([
   "button",
   "submit",
@@ -225,8 +225,6 @@ function createDomSettler(
   observer.observe(root, {
     childList: true,
     subtree: true,
-    attributes: true,
-    characterData: true,
   });
   activeCancels.add(finish);
 
@@ -676,7 +674,7 @@ export function createLiveActor(doc: Document, options: LiveActorOptions = {}): 
                 await overlay.moveTo(visualTarget);
                 overlay.highlight(visualTarget);
                 if (paused) return pausedFailure(completedSteps, recordedSteps);
-                await overlay.pulseClick(visualTarget);
+                void overlay.pulseClick(visualTarget);
               }
 
               // Capture multi-locator target before click in case SPA unmounts the element immediately

@@ -35,6 +35,7 @@ export interface AgentTabInfo {
 }
 
 export type LiveContentMessage =
+  | { type: "tabpilot:live"; action: "ping" }
   | { type: "tabpilot:live"; action: "snapshot"; maxElements?: number; includeText?: boolean }
   | {
       type: "tabpilot:live";

@@ -354,7 +354,14 @@ export function takeSnapshot(doc: Document, registry: RefRegistry, options: Snap
   if (root) {
     const ancestorCache = new WeakMap<Element, boolean>();
     const clipCache = new WeakMap<Element, boolean>();
+    const view = doc.defaultView;
+    const vw = view?.innerWidth || 1280;
+    const vh = view?.innerHeight || 720;
     const candidates = Array.from(root.querySelectorAll(CANDIDATE_SELECTOR));
+
+    const inViewport: Array<{ el: Element; visualHost: Element | null }> = [];
+    const offViewport: Array<{ el: Element; visualHost: Element | null }> = [];
+
     for (const el of candidates) {
       if (isTabPilotUi(el)) continue;
       if (!isSnapshotCandidate(el)) continue;
@@ -362,13 +369,42 @@ export function takeSnapshot(doc: Document, registry: RefRegistry, options: Snap
         isVisible(el, ancestorCache) && hasVisibleLayout(el) && !isZeroClippedByAncestor(el, clipCache);
       const visualHost = ownVisible ? null : styledControlHost(el, ancestorCache, clipCache);
       if (!ownVisible && !visualHost) continue;
-      if (elements.length >= maxElements) {
-        truncated = true;
-        break;
+
+      const hasBrowserLayout = typeof (el as LayoutElement).checkVisibility === "function";
+      if (!hasBrowserLayout) {
+        if (inViewport.length >= maxElements) {
+          truncated = true;
+          break;
+        }
+        inViewport.push({ el, visualHost });
+        continue;
       }
+
+      const rectTarget = visualHost ?? el;
+      const rect = rectTarget.getBoundingClientRect();
+      const visibleInViewport = rect.bottom > 0 && rect.top < vh && rect.right > 0 && rect.left < vw;
+      if (visibleInViewport) {
+        inViewport.push({ el, visualHost });
+        if (inViewport.length > maxElements) {
+          truncated = true;
+          inViewport.pop();
+          break;
+        }
+      } else if (offViewport.length < maxElements) {
+        offViewport.push({ el, visualHost });
+      } else {
+        truncated = true;
+      }
+    }
+
+    const combined = inViewport.length >= maxElements ? inViewport : [...inViewport, ...offViewport];
+    if (combined.length > maxElements) {
+      truncated = true;
+    }
+    for (const entry of combined.slice(0, maxElements)) {
       const ref = `e${elements.length + 1}`;
-      registry.set(ref, el);
-      elements.push(buildSnapshotElement(ref, el, visualHost, ancestorCache));
+      registry.set(ref, entry.el);
+      elements.push(buildSnapshotElement(ref, entry.el, entry.visualHost, ancestorCache));
     }
   }
 
