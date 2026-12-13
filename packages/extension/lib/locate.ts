@@ -19,28 +19,87 @@ type LayoutElement = Element & {
   checkVisibility?: (options?: Record<string, boolean>) => boolean;
 };
 
+const ROLE_SELECTORS: Record<string, string> = {
+  link: 'a[href], area[href], [role]',
+  button: 'button, input[type="button"], input[type="submit"], input[type="reset"], input[type="image"], [role]',
+  checkbox: 'input[type="checkbox"], [role]',
+  radio: 'input[type="radio"], [role]',
+  slider: 'input[type="range"], [role]',
+  spinbutton: 'input[type="number"], [role]',
+  combobox: 'select, input[list], [role]',
+  listbox: 'select, [role]',
+  searchbox: 'input[type="search"], [role]',
+  textbox: 'input, textarea, [role]',
+  option: 'option, [role]',
+  img: 'img, [role]',
+  list: 'ul, ol, [role]',
+  listitem: 'li, [role]',
+  navigation: 'nav, [role]',
+  main: 'main, [role]',
+  table: 'table, [role]',
+  heading: 'h1, h2, h3, h4, h5, h6, [role]',
+};
+
+function hasHiddenAttr(el: Element): boolean {
+  return (
+    el.getAttribute("data-tabpilot-ui") === "true" ||
+    el.hasAttribute("hidden") ||
+    el.hasAttribute("inert") ||
+    el.getAttribute("aria-hidden") === "true"
+  );
+}
+
+/** Checks only an ancestor's non-overridable visibility (memoizable across descendants). */
+function isAncestorVisible(el: Element | null, view: (Window & typeof globalThis) | null, cache?: WeakMap<Element, boolean>): boolean {
+  if (!el) return true;
+  if (cache?.has(el)) return cache.get(el)!;
+
+  let visible = !hasHiddenAttr(el);
+  if (visible && view) {
+    const style = view.getComputedStyle(el);
+    if (style.display === "none" || style.opacity === "0" || style.getPropertyValue("content-visibility") === "hidden") {
+      visible = false;
+    }
+  }
+  if (visible) {
+    visible = isAncestorVisible(el.parentElement, view, cache);
+  }
+  cache?.set(el, visible);
+  return visible;
+}
+
+/** Checks only an element's own visibility assuming ancestors are already known visible. */
+export function isSelfVisible(element: Element): boolean {
+  if (hasHiddenAttr(element)) return false;
+  if (element.localName === "input" && (element.getAttribute("type") ?? "").toLowerCase() === "hidden") return false;
+  const layout = element as LayoutElement;
+  if (typeof layout.checkVisibility === "function" && !layout.checkVisibility({ opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true })) {
+    return false;
+  }
+  const view = element.ownerDocument.defaultView;
+  if (view) {
+    const style = view.getComputedStyle(element);
+    if (
+      style.display === "none" ||
+      style.opacity === "0" ||
+      style.getPropertyValue("content-visibility") === "hidden" ||
+      style.visibility === "hidden" ||
+      parseFloat(style.fontSize) === 0
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Hidden-text rules double as a prompt-injection defense: text a user cannot
  * see is never matched or extracted. Layout checks run only where the browser
  * provides layout (checkVisibility); jsdom tests exercise them with stubs.
  */
-export function isVisible(element: Element): boolean {
-  const view = element.ownerDocument.defaultView;
-  const layout = element as LayoutElement;
-  if (typeof layout.checkVisibility === "function" && !layout.checkVisibility({ opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true })) {
-    return false;
-  }
-  for (let el: Element | null = element; el; el = el.parentElement) {
-    if (el.getAttribute("data-tabpilot-ui") === "true") return false;
-    if (el.hasAttribute("hidden") || el.hasAttribute("inert") || el.getAttribute("aria-hidden") === "true") return false;
-    if (el.localName === "input" && (el.getAttribute("type") ?? "").toLowerCase() === "hidden") return false;
-    const style = view?.getComputedStyle(el);
-    if (!style) continue;
-    if (style.display === "none" || style.opacity === "0" || style.getPropertyValue("content-visibility") === "hidden") return false;
-    // visibility and font-size inherit, so the element's own computed value decides.
-    if (el === element && (style.visibility === "hidden" || parseFloat(style.fontSize) === 0)) return false;
-  }
-  return true;
+export function isVisible(element: Element, ancestorCache?: WeakMap<Element, boolean>): boolean {
+  if (!isSelfVisible(element)) return false;
+  return isAncestorVisible(element.parentElement, element.ownerDocument.defaultView, ancestorCache);
 }
 
 /** With real layout: false for text whose box is empty or entirely off the page. */
@@ -52,25 +111,57 @@ function rendersText(el: Element): boolean {
   return rect.right + (view?.scrollX ?? 0) > 0 && rect.bottom + (view?.scrollY ?? 0) > 0;
 }
 
-/** Visible text: skips script/style/template and hidden elements (no hidden-text injection). */
-export function visibleText(node: Node): string {
-  if (node.nodeType === 3) {
-    const text = node.nodeValue ?? "";
-    const parent = node.parentElement;
-    return parent && text.trim() && !rendersText(parent) ? "" : text;
-  }
-  if (node.nodeType !== 1 && node.nodeType !== 9 && node.nodeType !== 11) return "";
-  if (node.nodeType === 1) {
-    const el = node as Element;
-    if (SKIPPED_TAGS.has(el.localName) || !isVisible(el)) return "";
-    // A closed select only shows its selected option.
-    if (el.localName === "select") {
-      return Array.from((el as HTMLSelectElement).selectedOptions, (o) => o.textContent ?? "").join(" ");
+function collectVisibleText(
+  node: Node,
+  checkAncestors: boolean,
+  ancestorCache?: WeakMap<Element, boolean>,
+  maxChars?: number,
+): string {
+  const chunks: string[] = [];
+  let collected = 0;
+  const budget = maxChars !== undefined ? Math.max(0, maxChars) : Number.POSITIVE_INFINITY;
+
+  const walk = (cur: Node, checkAnc: boolean): void => {
+    if (collected >= budget) return;
+    if (cur.nodeType === 3) {
+      const text = cur.nodeValue ?? "";
+      if (!text) return;
+      const trimmed = text.trim();
+      const parent = cur.parentElement;
+      if (parent && trimmed && !rendersText(parent)) return;
+      chunks.push(text);
+      if (trimmed) collected += trimmed.length + 1;
+      return;
     }
-  }
-  let text = "";
-  for (const child of Array.from(node.childNodes)) text += visibleText(child);
-  return text;
+    if (cur.nodeType !== 1 && cur.nodeType !== 9 && cur.nodeType !== 11) return;
+    if (cur.nodeType === 1) {
+      const el = cur as Element;
+      if (SKIPPED_TAGS.has(el.localName)) return;
+      const ok = checkAnc ? isVisible(el, ancestorCache) : isSelfVisible(el);
+      if (!ok) return;
+      // A closed select only shows its selected option.
+      if (el.localName === "select") {
+        const selected = Array.from((el as HTMLSelectElement).selectedOptions, (o) => o.textContent ?? "").join(" ");
+        if (selected) {
+          chunks.push(selected);
+          collected += selected.trim().length + 1;
+        }
+        return;
+      }
+    }
+    for (let child = cur.firstChild; child; child = child.nextSibling) {
+      walk(child, false);
+      if (collected >= budget) return;
+    }
+  };
+
+  walk(node, checkAncestors);
+  return chunks.join("");
+}
+
+/** Visible text: skips script/style/template and hidden elements (no hidden-text injection). */
+export function visibleText(node: Node, ancestorCache?: WeakMap<Element, boolean>, maxChars?: number): string {
+  return collectVisibleText(node, true, ancestorCache, maxChars);
 }
 
 export function roleOf(el: Element): string | null {
@@ -118,31 +209,37 @@ export function roleOf(el: Element): string | null {
   }
 }
 
-function labelledByText(el: Element): string | undefined {
+function labelledByText(el: Element, ancestorCache?: WeakMap<Element, boolean>): string | undefined {
   const ids = el.getAttribute("aria-labelledby")?.trim();
   if (!ids) return undefined;
   const text = ids
     .split(/\s+/)
     .map((id) => el.ownerDocument.getElementById(id))
-    .map((ref) => (ref ? visibleText(ref) : ""))
+    .map((ref) => (ref ? visibleText(ref, ancestorCache) : ""))
     .join(" ");
   return normalize(text) || undefined;
 }
 
-function labelElementsText(el: Element): string[] {
+function labelElementsText(el: Element, ancestorCache?: WeakMap<Element, boolean>): string[] {
   const labels = (el as HTMLInputElement).labels;
-  return labels ? Array.from(labels).map((l) => normalize(visibleText(l))).filter(Boolean) : [];
+  return labels ? Array.from(labels).map((l) => normalize(visibleText(l, ancestorCache))).filter(Boolean) : [];
 }
 
 /** Every label text attached to a control: aria-labelledby, aria-label and <label>s. */
-export function labelTexts(el: Element): string[] {
-  const texts = [labelledByText(el), normalize(el.getAttribute("aria-label") ?? "") || undefined, ...labelElementsText(el)];
+export function labelTexts(el: Element, ancestorCache?: WeakMap<Element, boolean>): string[] {
+  const texts = [
+    labelledByText(el, ancestorCache),
+    normalize(el.getAttribute("aria-label") ?? "") || undefined,
+    ...labelElementsText(el, ancestorCache),
+  ];
   return texts.filter((t): t is string => !!t);
 }
 
 /** A pragmatic subset of the accessible name computation. */
-export function accessibleName(el: Element): string {
-  const fromLabels = labelledByText(el) ?? (normalize(el.getAttribute("aria-label") ?? "") || labelElementsText(el)[0]);
+export function accessibleName(el: Element, ancestorCache?: WeakMap<Element, boolean>): string {
+  const fromLabels =
+    labelledByText(el, ancestorCache) ??
+    (normalize(el.getAttribute("aria-label") ?? "") || labelElementsText(el, ancestorCache)[0]);
   if (fromLabels) return fromLabels;
   if (el.localName === "input") {
     const type = (el.getAttribute("type") ?? "text").toLowerCase();
@@ -154,7 +251,7 @@ export function accessibleName(el: Element): string {
   if (el.localName === "img") return normalize(el.getAttribute("alt") ?? "");
   const role = roleOf(el);
   if (role && NAME_FROM_CONTENT.has(role)) {
-    const text = normalize(visibleText(el));
+    const text = normalize(visibleText(el, ancestorCache));
     if (text) return text;
   }
   return normalize(el.getAttribute("title") ?? el.getAttribute("placeholder") ?? "");
@@ -170,26 +267,48 @@ function querySafe(root: Document | Element, selector: string): Element[] {
 
 /** Every visible element matching one locator, in document order. */
 export function findAllElements(doc: Document, locator: Locator): Element[] {
-  if ("css" in locator) return querySafe(doc, locator.css).filter(isVisible);
+  const ancestorCache = new WeakMap<Element, boolean>();
+  if ("css" in locator) return querySafe(doc, locator.css).filter((el) => isVisible(el, ancestorCache));
   if ("placeholder" in locator) {
-    return querySafe(doc, "[placeholder]").filter((el) => same(el.getAttribute("placeholder")!, locator.placeholder) && isVisible(el));
+    return querySafe(doc, "[placeholder]").filter(
+      (el) => same(el.getAttribute("placeholder")!, locator.placeholder) && isVisible(el, ancestorCache),
+    );
   }
   if ("label" in locator) {
     return querySafe(doc, "input, select, textarea, [contenteditable], [role]").filter(
-      (el) => isVisible(el) && labelTexts(el).some((t) => same(t, locator.label)),
+      (el) => isVisible(el, ancestorCache) && labelTexts(el, ancestorCache).some((t) => same(t, locator.label)),
     );
   }
   if ("role" in locator) {
-    return querySafe(doc, "*").filter(
-      (el) => roleOf(el) === locator.role && isVisible(el) && (locator.name === undefined || same(accessibleName(el), locator.name)),
+    const selector = ROLE_SELECTORS[locator.role] ?? "[role]";
+    return querySafe(doc, selector).filter(
+      (el) =>
+        roleOf(el) === locator.role &&
+        isVisible(el, ancestorCache) &&
+        (locator.name === undefined || same(accessibleName(el, ancestorCache), locator.name)),
     );
   }
   // text: the innermost visible elements whose own visible text matches.
+  // Iterate in reverse document order so descendants match before ancestors and
+  // ancestors containing a match (or exceeding the needle length budget) short-circuit immediately.
+  const needle = normalize(locator.text).toLowerCase();
+  if (!needle) return [];
   const body = doc.body ?? doc.documentElement;
-  const matches = querySafe(body, "*").filter(
-    (el) => !SKIPPED_TAGS.has(el.localName) && isVisible(el) && same(visibleText(el), locator.text),
-  );
-  return matches.filter((el) => !matches.some((other) => other !== el && el.contains(other)));
+  if (!body) return [];
+  const all = querySafe(body, "*");
+  const maxTextBudget = needle.length + 16;
+  const reversedMatches: Element[] = [];
+  for (let i = all.length - 1; i >= 0; i--) {
+    const el = all[i]!;
+    if (SKIPPED_TAGS.has(el.localName) || hasHiddenAttr(el)) continue;
+    if (reversedMatches.some((matched) => el.contains(matched))) continue;
+    const raw = el.textContent;
+    if (!raw || !normalize(raw).toLowerCase().includes(needle)) continue;
+    if (isVisible(el, ancestorCache) && same(visibleText(el, ancestorCache, maxTextBudget), locator.text)) {
+      reversedMatches.push(el);
+    }
+  }
+  return reversedMatches.reverse();
 }
 
 export function findElement(doc: Document, locator: Locator): Element | null {

@@ -1,4 +1,4 @@
-import { accessibleName, isVisible, labelTexts, normalize, roleOf } from "./locate.js";
+import { accessibleName, isSelfVisible, isVisible, labelTexts, normalize, roleOf } from "./locate.js";
 
 /**
  * Compact, prompt-injection-hardened DOM snapshot and ephemeral ref registry (S2, S4).
@@ -131,19 +131,33 @@ function hasVisibleLayout(el: Element): boolean {
 }
 
 /** True when an ancestor clips this element to zero width or height (e.g. rc-select ARIA mirrors). */
-function isZeroClippedByAncestor(el: Element): boolean {
+function isElementOrAncestorZeroClipped(el: Element | null, clipCache?: WeakMap<Element, boolean>): boolean {
+  if (!el) return false;
   if (typeof (el as LayoutElement).checkVisibility !== "function") return false;
+  if (clipCache?.has(el)) return clipCache.get(el)!;
+
   const view = el.ownerDocument.defaultView;
-  if (!view) return false;
-  for (let cur = el.parentElement; cur; cur = cur.parentElement) {
-    const style = view.getComputedStyle(cur);
+  let clipped = false;
+  if (view) {
+    const style = view.getComputedStyle(el);
     const clippedX = style.overflowX === "hidden" || style.overflowX === "clip" || style.overflow === "hidden";
     const clippedY = style.overflowY === "hidden" || style.overflowY === "clip" || style.overflow === "hidden";
-    if (!clippedX && !clippedY) continue;
-    const rect = cur.getBoundingClientRect();
-    if ((clippedX && rect.width === 0) || (clippedY && rect.height === 0)) return true;
+    if (clippedX || clippedY) {
+      const rect = el.getBoundingClientRect();
+      if ((clippedX && rect.width === 0) || (clippedY && rect.height === 0)) {
+        clipped = true;
+      }
+    }
   }
-  return false;
+  if (!clipped) {
+    clipped = isElementOrAncestorZeroClipped(el.parentElement, clipCache);
+  }
+  clipCache?.set(el, clipped);
+  return clipped;
+}
+
+function isZeroClippedByAncestor(el: Element, clipCache?: WeakMap<Element, boolean>): boolean {
+  return isElementOrAncestorZeroClipped(el.parentElement, clipCache);
 }
 
 /**
@@ -151,7 +165,11 @@ function isZeroClippedByAncestor(el: Element): boolean {
  * where the native <input type="checkbox|radio"> has opacity:0 or zero-size inside a visible
  * label or control wrapper. Strictly limited to checkbox/radio so hidden text traps stay blocked.
  */
-function styledControlHost(el: Element): Element | null {
+function styledControlHost(
+  el: Element,
+  ancestorCache?: WeakMap<Element, boolean>,
+  clipCache?: WeakMap<Element, boolean>,
+): Element | null {
   if (el.localName !== "input") return null;
   const type = (el.getAttribute("type") ?? "").trim().toLowerCase();
   if (type !== "checkbox" && type !== "radio") return null;
@@ -163,32 +181,52 @@ function styledControlHost(el: Element): Element | null {
   }
   const host = el.closest("label") ?? el.parentElement;
   if (!host || isTabPilotUi(host)) return null;
-  if (!isVisible(host) || !hasVisibleLayout(host) || isZeroClippedByAncestor(host)) return null;
+  if (!isVisible(host, ancestorCache) || !hasVisibleLayout(host) || isZeroClippedByAncestor(host, clipCache)) return null;
   return host;
 }
 
-/** Visible page text with prompt-injection firewall and TabPilot UI exclusion. */
-export function visiblePageText(node: Node): string {
-  if (node.nodeType === 3) {
-    const text = node.nodeValue ?? "";
-    const parent = node.parentElement;
-    if (parent && text.trim() && !hasVisibleLayout(parent)) return "";
-    return text;
-  }
-  if (node.nodeType !== 1 && node.nodeType !== 9 && node.nodeType !== 11) return "";
-  if (node.nodeType === 1) {
-    const el = node as Element;
-    if (el.getAttribute("data-tabpilot-ui") === "true") return "";
-    if (SKIPPED_TAGS.has(el.localName) || !isVisible(el) || !hasVisibleLayout(el)) return "";
-    if (el.localName === "select") {
-      return Array.from((el as HTMLSelectElement).selectedOptions, (o) => o.textContent ?? "").join(" ");
+/** Visible page text with prompt-injection firewall, single-pass visibility, optional char budget, and TabPilot UI exclusion. */
+export function visiblePageText(node: Node, maxChars?: number): string {
+  const chunks: string[] = [];
+  let collectedChars = 0;
+  const budget = maxChars !== undefined ? Math.max(0, maxChars) : Number.POSITIVE_INFINITY;
+
+  const walk = (cur: Node, checkAncestors: boolean): void => {
+    if (collectedChars >= budget) return;
+    if (cur.nodeType === 3) {
+      const text = cur.nodeValue ?? "";
+      if (!text) return;
+      const trimmed = text.trim();
+      const parent = cur.parentElement;
+      if (parent && trimmed && !hasVisibleLayout(parent)) return;
+      chunks.push(text);
+      if (trimmed) collectedChars += trimmed.length + 1;
+      return;
     }
-  }
-  let text = "";
-  for (const child of Array.from(node.childNodes)) {
-    text += visiblePageText(child);
-  }
-  return text;
+    if (cur.nodeType !== 1 && cur.nodeType !== 9 && cur.nodeType !== 11) return;
+    if (cur.nodeType === 1) {
+      const el = cur as Element;
+      if (el.getAttribute("data-tabpilot-ui") === "true") return;
+      if (SKIPPED_TAGS.has(el.localName)) return;
+      const ok = checkAncestors ? isVisible(el) : isSelfVisible(el);
+      if (!ok || !hasVisibleLayout(el)) return;
+      if (el.localName === "select") {
+        const selected = Array.from((el as HTMLSelectElement).selectedOptions, (o) => o.textContent ?? "").join(" ");
+        if (selected) {
+          chunks.push(selected);
+          collectedChars += selected.trim().length + 1;
+        }
+        return;
+      }
+    }
+    for (let child = cur.firstChild; child; child = child.nextSibling) {
+      walk(child, false);
+      if (collectedChars >= budget) return;
+    }
+  };
+
+  walk(node, true);
+  return chunks.join("");
 }
 
 function isEditableContent(el: Element): boolean {
@@ -228,14 +266,19 @@ function visibleSelectOptions(select: HTMLSelectElement): string[] {
   return out;
 }
 
-function buildSnapshotElement(ref: string, el: Element, visualHost: Element | null = null): SnapshotElement {
+function buildSnapshotElement(
+  ref: string,
+  el: Element,
+  visualHost: Element | null = null,
+  ancestorCache?: WeakMap<Element, boolean>,
+): SnapshotElement {
   const tag = el.localName;
   const role =
     roleOf(el) ?? (isEditableContent(el) ? "textbox" : el.hasAttribute("aria-selected") ? "option" : tag);
   const hostText = visualHost ? normalize(visiblePageText(visualHost)) : "";
   const rawName =
-    accessibleName(el) ||
-    labelTexts(el)[0] ||
+    accessibleName(el, ancestorCache) ||
+    labelTexts(el, ancestorCache)[0] ||
     hostText ||
     (role === "option" ? normalize(visiblePageText(el)) : "");
   const name = rawName.length > MAX_NAME_CHARS ? rawName.slice(0, MAX_NAME_CHARS) : rawName;
@@ -309,12 +352,15 @@ export function takeSnapshot(doc: Document, registry: RefRegistry, options: Snap
   let truncated = false;
 
   if (root) {
+    const ancestorCache = new WeakMap<Element, boolean>();
+    const clipCache = new WeakMap<Element, boolean>();
     const candidates = Array.from(root.querySelectorAll(CANDIDATE_SELECTOR));
     for (const el of candidates) {
       if (isTabPilotUi(el)) continue;
       if (!isSnapshotCandidate(el)) continue;
-      const ownVisible = isVisible(el) && hasVisibleLayout(el) && !isZeroClippedByAncestor(el);
-      const visualHost = ownVisible ? null : styledControlHost(el);
+      const ownVisible =
+        isVisible(el, ancestorCache) && hasVisibleLayout(el) && !isZeroClippedByAncestor(el, clipCache);
+      const visualHost = ownVisible ? null : styledControlHost(el, ancestorCache, clipCache);
       if (!ownVisible && !visualHost) continue;
       if (elements.length >= maxElements) {
         truncated = true;
@@ -322,7 +368,7 @@ export function takeSnapshot(doc: Document, registry: RefRegistry, options: Snap
       }
       const ref = `e${elements.length + 1}`;
       registry.set(ref, el);
-      elements.push(buildSnapshotElement(ref, el, visualHost));
+      elements.push(buildSnapshotElement(ref, el, visualHost, ancestorCache));
     }
   }
 
@@ -350,7 +396,7 @@ export function takeSnapshot(doc: Document, registry: RefRegistry, options: Snap
   };
 
   if (includeText) {
-    const compact = root ? normalize(visiblePageText(root)) : "";
+    const compact = root ? normalize(visiblePageText(root, MAX_SNAPSHOT_TEXT_CHARS + 512)) : "";
     snapshot.text = compact.length > MAX_SNAPSHOT_TEXT_CHARS ? compact.slice(0, MAX_SNAPSHOT_TEXT_CHARS) : compact;
   }
 

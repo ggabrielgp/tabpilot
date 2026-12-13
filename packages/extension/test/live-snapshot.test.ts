@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { JSDOM } from "jsdom";
+import { findAllElements } from "../lib/locate.js";
 import { createRefRegistry, takeSnapshot } from "../lib/live-snapshot.js";
 
 const loadFixture = (name: string) => {
@@ -379,6 +380,51 @@ describe("takeSnapshot", () => {
     });
     const plainSnap = takeSnapshot(domNoSelections.window.document, createRefRegistry());
     expect(plainSnap.selectionFields).toBeUndefined();
+  });
+
+  it("avoids O(N*depth) getComputedStyle storms on large deep DOMs for snapshot, role, and text lookups while keeping hidden-text defenses intact", () => {
+    // Build a deep 1,500+ node catalog DOM similar to heavy e-commerce pages (e.g. Lider/Walmart)
+    const cards: string[] = [];
+    for (let i = 0; i < 200; i++) {
+      cards.push(
+        `<div class="c1"><div class="c2"><div class="c3"><div class="c4"><div class="c5">` +
+          `<article><h3>Notebook Model ${i} 15.6 FHD 16GB RAM 512GB SSD</h3>` +
+          `<span style="opacity:0">INJECTION_${i}</span>` +
+          `<p>Price $${200 + i}.990 with fast shipping available today across Chile.</p>` +
+          `<a href="/p/${i}">View ${i}</a></article>` +
+          `</div></div></div></div></div>`,
+      );
+    }
+    const dom = new JSDOM(
+      `<!doctype html><body><main><div class="grid">${cards.join("")}</div><button id="checkout">Checkout Now</button></main></body>`,
+      { url: "https://www.lider.cl/search?q=notebook" },
+    );
+    const doc = dom.window.document;
+    const styleSpy = vi.spyOn(dom.window, "getComputedStyle");
+
+    // 1. takeSnapshot should stay bounded (early-stop visible text at MAX_SNAPSHOT_TEXT_CHARS + ancestor memoization)
+    styleSpy.mockClear();
+    const snap = takeSnapshot(doc, createRefRegistry(), { maxElements: 50, includeText: true });
+    const snapStyleCalls = styleSpy.mock.calls.length;
+    expect(snap.elements.length).toBe(50);
+    expect(snap.text).not.toContain("INJECTION_");
+    expect(snapStyleCalls).toBeLessThan(900);
+
+    // 2. role lookup must NOT scan all 1,800+ nodes via querySelectorAll('*')
+    styleSpy.mockClear();
+    const btnMatches = findAllElements(doc, { role: "button", name: "Checkout Now" });
+    const roleStyleCalls = styleSpy.mock.calls.length;
+    expect(btnMatches).toHaveLength(1);
+    expect(btnMatches[0]?.id).toBe("checkout");
+    expect(roleStyleCalls).toBeLessThan(60);
+
+    // 3. text lookup must pre-filter before calling getComputedStyle across the entire DOM
+    styleSpy.mockClear();
+    const textMatches = findAllElements(doc, { text: "Checkout Now" });
+    const textStyleCalls = styleSpy.mock.calls.length;
+    expect(textMatches).toHaveLength(1);
+    expect(textMatches[0]?.id).toBe("checkout");
+    expect(textStyleCalls).toBeLessThan(60);
   });
 });
 

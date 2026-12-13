@@ -60,66 +60,21 @@ const HANDOFF_PILL_SHADOW = "0 14px 36px rgba(15, 23, 42, 0.56), 0 0 28px rgba(2
 const HANDOFF_DOT_BG = "linear-gradient(135deg, #fbbf24, #f59e0b)";
 
 const OVERLAY_STYLES = `
-@keyframes tabpilot-aura-standby {
-  0%, 100% {
-    border-color: rgba(99, 102, 241, 0.82);
-    box-shadow:
-      inset 0 10px 30px -2px rgba(56, 189, 248, 0.56),
-      inset -10px 0 30px -2px rgba(99, 102, 241, 0.54),
-      inset 0 -10px 32px -2px rgba(236, 72, 153, 0.50),
-      inset 10px 0 32px -2px rgba(168, 85, 247, 0.52),
-      inset 0 0 38px 4px rgba(99, 102, 241, 0.22);
-    filter: hue-rotate(0deg);
-  }
-  50% {
-    border-color: rgba(168, 85, 247, 0.88);
-    box-shadow:
-      inset 0 12px 42px 0 rgba(168, 85, 247, 0.62),
-      inset -12px 0 42px 0 rgba(236, 72, 153, 0.58),
-      inset 0 -12px 44px 0 rgba(56, 189, 248, 0.58),
-      inset 12px 0 44px 0 rgba(99, 102, 241, 0.56),
-      inset 0 0 46px 6px rgba(168, 85, 247, 0.26);
-    filter: hue-rotate(12deg);
-  }
-}
-
 @keyframes tabpilot-aura-active {
   0%, 100% {
-    border-color: rgba(56, 189, 248, 0.90);
-    box-shadow:
-      inset 0 12px 36px -2px rgba(56, 189, 248, 0.68),
-      inset -12px 0 36px -2px rgba(99, 102, 241, 0.66),
-      inset 0 -12px 38px -2px rgba(236, 72, 153, 0.64),
-      inset 12px 0 38px -2px rgba(168, 85, 247, 0.64),
-      inset 0 0 78px 10px rgba(99, 102, 241, 0.28);
-    filter: hue-rotate(0deg);
+    opacity: 0.78;
   }
   50% {
-    border-color: rgba(236, 72, 153, 0.92);
-    box-shadow:
-      inset 0 14px 46px 0 rgba(168, 85, 247, 0.74),
-      inset -14px 0 46px 0 rgba(236, 72, 153, 0.70),
-      inset 0 -14px 48px 0 rgba(56, 189, 248, 0.70),
-      inset 14px 0 48px 0 rgba(99, 102, 241, 0.68),
-      inset 0 0 92px 14px rgba(168, 85, 247, 0.34);
-    filter: hue-rotate(18deg);
+    opacity: 1;
   }
 }
 
 @keyframes tabpilot-aura-handoff {
   0%, 100% {
-    border-color: rgba(245, 158, 11, 0.92);
-    box-shadow:
-      inset 0 0 0 3px rgba(251, 146, 60, 0.65),
-      inset 0 0 34px 8px rgba(245, 158, 11, 0.56),
-      inset 0 0 76px 14px rgba(251, 146, 60, 0.32);
+    opacity: 0.80;
   }
   50% {
-    border-color: rgba(251, 146, 60, 1);
-    box-shadow:
-      inset 0 0 0 4px rgba(245, 158, 11, 0.82),
-      inset 0 0 46px 12px rgba(245, 158, 11, 0.68),
-      inset 0 0 96px 18px rgba(251, 146, 60, 0.42);
+    opacity: 1;
   }
 }
 
@@ -155,7 +110,8 @@ const OVERLAY_STYLES = `
   pointer-events: none;
   box-sizing: border-box;
   border: 4px solid transparent;
-  transition: border-color 180ms ease, box-shadow 180ms ease;
+  will-change: opacity;
+  transition: border-color 180ms ease, opacity 180ms ease;
 }
 
 [data-tabpilot-role="aura"][data-tabpilot-aura-mode="standby"] {
