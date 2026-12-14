@@ -49,12 +49,82 @@ function hasHiddenAttr(el: Element): boolean {
   );
 }
 
+/** Walks up across parentElement, open ShadowRoot hosts, and same-origin iframe boundaries. */
+export function parentAcrossBoundaries(el: Element): Element | null {
+  if (el.parentElement) return el.parentElement;
+  const root = el.getRootNode?.();
+  if (root && root !== el.ownerDocument && "host" in root) {
+    const host = (root as ShadowRoot).host;
+    if (host && host.nodeType === 1) return host;
+  }
+  try {
+    const frame = el.ownerDocument?.defaultView?.frameElement;
+    if (frame && frame.nodeType === 1) return frame as Element;
+  } catch {
+    // Cross-origin frame boundary
+  }
+  return null;
+}
+
+/** Safely returns an iframe's same-origin contentDocument (null for cross-origin or detached). */
+export function sameOriginFrameDoc(el: Element): Document | null {
+  if (el.localName !== "iframe") return null;
+  try {
+    const doc = (el as HTMLIFrameElement).contentDocument;
+    return doc && (doc.body || doc.documentElement) ? doc : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Queries a selector across the root, open Shadow DOM trees, and accessible same-origin iframes.
+ * Skips TabPilot UI roots and elements with hidden attributes, bounded to maxDepth.
+ */
+export function queryDeep(root: Document | ShadowRoot | Element, selector: string, maxDepth = 4): Element[] {
+  const out: Element[] = [];
+
+  const visit = (scope: Document | ShadowRoot | Element, depth: number) => {
+    try {
+      const matched = scope.querySelectorAll(selector);
+      for (let i = 0; i < matched.length; i++) {
+        out.push(matched[i]!);
+      }
+    } catch {
+      return;
+    }
+    if (depth >= maxDepth) return;
+
+    let all: NodeListOf<Element>;
+    try {
+      all = scope.querySelectorAll("*");
+    } catch {
+      return;
+    }
+    for (let i = 0; i < all.length; i++) {
+      const el = all[i]!;
+      if (hasHiddenAttr(el)) continue;
+      if (el.shadowRoot) {
+        visit(el.shadowRoot, depth + 1);
+      }
+      if (el.localName === "iframe") {
+        const frameDoc = sameOriginFrameDoc(el);
+        if (frameDoc) visit(frameDoc, depth + 1);
+      }
+    }
+  };
+
+  visit(root, 0);
+  return out;
+}
+
 /** Checks only an ancestor's non-overridable visibility (memoizable across descendants). */
-function isAncestorVisible(el: Element | null, view: (Window & typeof globalThis) | null, cache?: WeakMap<Element, boolean>): boolean {
+function isAncestorVisible(el: Element | null, cache?: WeakMap<Element, boolean>): boolean {
   if (!el) return true;
   if (cache?.has(el)) return cache.get(el)!;
 
   let visible = !hasHiddenAttr(el);
+  const view = el.ownerDocument?.defaultView;
   if (visible && view) {
     const style = view.getComputedStyle(el);
     if (style.display === "none" || style.opacity === "0" || style.getPropertyValue("content-visibility") === "hidden") {
@@ -62,7 +132,7 @@ function isAncestorVisible(el: Element | null, view: (Window & typeof globalThis
     }
   }
   if (visible) {
-    visible = isAncestorVisible(el.parentElement, view, cache);
+    visible = isAncestorVisible(parentAcrossBoundaries(el), cache);
   }
   cache?.set(el, visible);
   return visible;
@@ -99,7 +169,7 @@ export function isSelfVisible(element: Element): boolean {
  */
 export function isVisible(element: Element, ancestorCache?: WeakMap<Element, boolean>): boolean {
   if (!isSelfVisible(element)) return false;
-  return isAncestorVisible(element.parentElement, element.ownerDocument.defaultView, ancestorCache);
+  return isAncestorVisible(parentAcrossBoundaries(element), ancestorCache);
 }
 
 /** With real layout: false for text whose box is empty or entirely off the page. */
@@ -146,6 +216,18 @@ function collectVisibleText(
           chunks.push(selected);
           collected += selected.trim().length + 1;
         }
+        return;
+      }
+      if (el.shadowRoot) {
+        for (let child = el.shadowRoot.firstChild; child; child = child.nextSibling) {
+          walk(child, false);
+          if (collected >= budget) return;
+        }
+      }
+      if (el.localName === "iframe") {
+        const frameDoc = sameOriginFrameDoc(el);
+        const frameRoot = frameDoc?.body ?? frameDoc?.documentElement;
+        if (frameRoot) walk(frameRoot, false);
         return;
       }
     }
@@ -258,11 +340,7 @@ export function accessibleName(el: Element, ancestorCache?: WeakMap<Element, boo
 }
 
 function querySafe(root: Document | Element, selector: string): Element[] {
-  try {
-    return Array.from(root.querySelectorAll(selector));
-  } catch {
-    return [];
-  }
+  return queryDeep(root, selector);
 }
 
 /** Every visible element matching one locator, in document order. */

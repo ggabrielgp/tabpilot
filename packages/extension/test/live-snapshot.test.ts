@@ -458,6 +458,61 @@ describe("takeSnapshot", () => {
     expect(snap.elements[0]?.name).toBe("Ir al carro");
     expect(snap.truncated).toBe(true);
   });
+
+  it("traverses open Shadow DOM and same-origin iframes while blocking hidden hosts and password leakage", () => {
+    const dom = new JSDOM(
+      `<!doctype html><body>
+        <div id="visible-host"></div>
+        <div id="hidden-host" style="display:none"></div>
+        <iframe id="same-origin-frame"></iframe>
+        <iframe id="hidden-frame" style="display:none"></iframe>
+      </body>`,
+      { url: "https://example.com/" },
+    );
+    const doc = dom.window.document;
+
+    // Open Shadow DOM on visible host (includes button + password input + hidden injection)
+    const shadow = doc.getElementById("visible-host")!.attachShadow({ mode: "open" });
+    shadow.innerHTML = `<button id="shadow-pay">Pay in Shadow</button><input type="password" value="secret-shadow-pw" aria-label="Shadow PIN" /><span style="opacity:0">SHADOW_INJECTION</span>`;
+
+    // Open Shadow DOM on hidden host must be completely blocked
+    const hiddenShadow = doc.getElementById("hidden-host")!.attachShadow({ mode: "open" });
+    hiddenShadow.innerHTML = `<button>Hidden Shadow Trap</button>`;
+
+    // Same-origin iframe content
+    const frame = doc.getElementById("same-origin-frame") as HTMLIFrameElement;
+    frame.contentDocument!.body.innerHTML = `<button id="iframe-btn">Confirm Inside Frame</button><p>Frame visible text</p>`;
+
+    // Hidden same-origin iframe must be blocked
+    const hiddenFrame = doc.getElementById("hidden-frame") as HTMLIFrameElement;
+    hiddenFrame.contentDocument!.body.innerHTML = `<button>Hidden Frame Trap</button>`;
+
+    const registry = createRefRegistry();
+    const snap = takeSnapshot(doc, registry, { includeText: true, includeBbox: false });
+    const names = snap.elements.map((e) => e.name);
+
+    expect(names).toContain("Pay in Shadow");
+    expect(names).toContain("Confirm Inside Frame");
+    expect(names).not.toContain("Hidden Shadow Trap");
+    expect(names).not.toContain("Hidden Frame Trap");
+
+    // Password inside shadow DOM is redacted
+    const shadowPw = snap.elements.find((e) => e.name === "Shadow PIN");
+    expect(shadowPw?.isPassword).toBe(true);
+    expect(shadowPw?.value).toBeUndefined();
+    expect(JSON.stringify(snap)).not.toContain("secret-shadow-pw");
+    expect(snap.text).not.toContain("SHADOW_INJECTION");
+    expect(snap.text).toContain("Frame visible text");
+
+    // Compact mode (includeBbox: false) omits bbox fields
+    expect(snap.elements.every((e) => e.bbox === undefined)).toBe(true);
+
+    // findAllElements locates elements inside Shadow DOM and same-origin iframes
+    expect(findAllElements(doc, { role: "button", name: "Pay in Shadow" })).toHaveLength(1);
+    expect(findAllElements(doc, { role: "button", name: "Confirm Inside Frame" })).toHaveLength(1);
+    expect(findAllElements(doc, { role: "button", name: "Hidden Shadow Trap" })).toHaveLength(0);
+    expect(findAllElements(doc, { role: "button", name: "Hidden Frame Trap" })).toHaveLength(0);
+  });
 });
 
 function eName(e: { name: string }) {

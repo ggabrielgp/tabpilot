@@ -1,4 +1,14 @@
-import { accessibleName, isSelfVisible, isVisible, labelTexts, normalize, roleOf } from "./locate.js";
+import {
+  accessibleName,
+  isSelfVisible,
+  isVisible,
+  labelTexts,
+  normalize,
+  parentAcrossBoundaries,
+  queryDeep,
+  roleOf,
+  sameOriginFrameDoc,
+} from "./locate.js";
 
 /**
  * Compact, prompt-injection-hardened DOM snapshot and ephemeral ref registry (S2, S4).
@@ -80,6 +90,7 @@ export interface PageSnapshot {
 export interface SnapshotOptions {
   maxElements?: number;
   includeText?: boolean;
+  includeBbox?: boolean;
 }
 
 export interface RefRegistry {
@@ -150,14 +161,14 @@ function isElementOrAncestorZeroClipped(el: Element | null, clipCache?: WeakMap<
     }
   }
   if (!clipped) {
-    clipped = isElementOrAncestorZeroClipped(el.parentElement, clipCache);
+    clipped = isElementOrAncestorZeroClipped(parentAcrossBoundaries(el), clipCache);
   }
   clipCache?.set(el, clipped);
   return clipped;
 }
 
 function isZeroClippedByAncestor(el: Element, clipCache?: WeakMap<Element, boolean>): boolean {
-  return isElementOrAncestorZeroClipped(el.parentElement, clipCache);
+  return isElementOrAncestorZeroClipped(parentAcrossBoundaries(el), clipCache);
 }
 
 /**
@@ -218,6 +229,18 @@ export function visiblePageText(node: Node, maxChars?: number): string {
         }
         return;
       }
+      if (el.shadowRoot) {
+        for (let child = el.shadowRoot.firstChild; child; child = child.nextSibling) {
+          walk(child, false);
+          if (collectedChars >= budget) return;
+        }
+      }
+      if (el.localName === "iframe") {
+        const frameDoc = sameOriginFrameDoc(el);
+        const frameRoot = frameDoc?.body ?? frameDoc?.documentElement;
+        if (frameRoot) walk(frameRoot, false);
+        return;
+      }
     }
     for (let child = cur.firstChild; child; child = child.nextSibling) {
       walk(child, false);
@@ -271,6 +294,7 @@ function buildSnapshotElement(
   el: Element,
   visualHost: Element | null = null,
   ancestorCache?: WeakMap<Element, boolean>,
+  includeBbox = true,
 ): SnapshotElement {
   const tag = el.localName;
   const role =
@@ -327,15 +351,17 @@ function buildSnapshotElement(
     if (rawHref) item.href = rawHref.slice(0, MAX_HREF_CHARS);
   }
 
-  const ownRect = el.getBoundingClientRect();
-  const rect = ownRect.width > 0 || ownRect.height > 0 ? ownRect : (visualHost?.getBoundingClientRect() ?? ownRect);
-  if (rect.width > 0 || rect.height > 0) {
-    item.bbox = {
-      x: Math.round(rect.x ?? rect.left),
-      y: Math.round(rect.y ?? rect.top),
-      w: Math.round(rect.width),
-      h: Math.round(rect.height),
-    };
+  if (includeBbox) {
+    const ownRect = el.getBoundingClientRect();
+    const rect = ownRect.width > 0 || ownRect.height > 0 ? ownRect : (visualHost?.getBoundingClientRect() ?? ownRect);
+    if (rect.width > 0 || rect.height > 0) {
+      item.bbox = {
+        x: Math.round(rect.x ?? rect.left),
+        y: Math.round(rect.y ?? rect.top),
+        w: Math.round(rect.width),
+        h: Math.round(rect.height),
+      };
+    }
   }
 
   return item;
@@ -344,6 +370,7 @@ function buildSnapshotElement(
 export function takeSnapshot(doc: Document, registry: RefRegistry, options: SnapshotOptions = {}): PageSnapshot {
   const maxElements = Math.max(0, options.maxElements ?? DEFAULT_MAX_ELEMENTS);
   const includeText = options.includeText ?? true;
+  const includeBbox = options.includeBbox ?? true;
 
   registry.clear();
 
@@ -357,7 +384,7 @@ export function takeSnapshot(doc: Document, registry: RefRegistry, options: Snap
     const view = doc.defaultView;
     const vw = view?.innerWidth || 1280;
     const vh = view?.innerHeight || 720;
-    const candidates = Array.from(root.querySelectorAll(CANDIDATE_SELECTOR));
+    const candidates = queryDeep(root, CANDIDATE_SELECTOR);
 
     const inViewport: Array<{ el: Element; visualHost: Element | null }> = [];
     const offViewport: Array<{ el: Element; visualHost: Element | null }> = [];
@@ -404,7 +431,7 @@ export function takeSnapshot(doc: Document, registry: RefRegistry, options: Snap
     for (const entry of combined.slice(0, maxElements)) {
       const ref = `e${elements.length + 1}`;
       registry.set(ref, entry.el);
-      elements.push(buildSnapshotElement(ref, entry.el, entry.visualHost, ancestorCache));
+      elements.push(buildSnapshotElement(ref, entry.el, entry.visualHost, ancestorCache, includeBbox));
     }
   }
 
