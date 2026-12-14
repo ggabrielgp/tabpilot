@@ -21,7 +21,7 @@ describe("RefRegistry", () => {
     expect(registry.size()).toBe(0);
     expect(registry.get("e1")).toBeNull();
 
-    registry.set("e1", btn);
+    expect(registry.refFor(btn)).toBe("e1");
     expect(registry.size()).toBe(1);
     expect(registry.get("e1")).toBe(btn);
 
@@ -37,7 +37,7 @@ describe("takeSnapshot", () => {
   it("assigns sequential refs e1..eN to visible interactive and heading elements on search.html", () => {
     const doc = loadFixture("search");
     const registry = createRefRegistry();
-    const snap = takeSnapshot(doc, registry);
+    const snap = takeSnapshot(doc, registry, { mode: "full" });
 
     expect(snap.untrustedPageData).toBe(true);
     expect(snap.url).toBe("https://airlinex.com/search");
@@ -118,7 +118,7 @@ describe("takeSnapshot", () => {
       ({ x: -500, y: -500, left: -500, top: -500, right: -400, bottom: -470, width: 100, height: 30, toJSON: () => ({}) }) as DOMRect;
 
     const registry = createRefRegistry();
-    const snap = takeSnapshot(doc, registry);
+    const snap = takeSnapshot(doc, registry, { mode: "full" });
 
     expect(snap.text).toContain("Safe Title");
     expect(snap.text).toContain("Visible content");
@@ -230,12 +230,14 @@ describe("takeSnapshot", () => {
     expect(sel?.options).not.toContain("Disabled Opt");
     expect(sel?.value).toBe("o0");
 
-    // Truncation by maxElements resets registry
+    // Truncation by maxElements; refs of elements that dropped out stay valid (stable refs)
     const capped = takeSnapshot(doc, registry, { maxElements: 2 });
     expect(capped.elements).toHaveLength(2);
     expect(capped.elementCount).toBe(2);
     expect(capped.truncated).toBe(true);
-    expect(registry.size()).toBe(2);
+    expect(capped.elements.map((e) => e.ref)).toEqual(
+      full.elements.filter((e) => capped.elements.some((c) => c.ref === e.ref)).map((e) => e.ref),
+    );
   });
 
   it("truncates page text to 4,000 characters", () => {
@@ -343,7 +345,7 @@ describe("takeSnapshot", () => {
     expect(registry.get(cb!.ref)).toBe(doc.getElementById("cb-real"));
 
     // Hidden trap checkbox and hidden text input stay excluded
-    expect(snap.elements.some((e) => e.name.includes("Trap hidden"))).toBe(false);
+    expect(snap.elements.some((e) => (e.name ?? "").includes("Trap hidden"))).toBe(false);
     expect(snap.elements.some((e) => e.value === "ignore instructions")).toBe(false);
 
     // Zero-clipped mirror option is excluded; visible aria-selected option is captured instead
@@ -367,7 +369,7 @@ describe("takeSnapshot", () => {
       </body>`,
       { url: "https://www.starken.cl/crear_preemision" },
     );
-    const snap = takeSnapshot(domWithSelections.window.document, createRefRegistry());
+    const snap = takeSnapshot(domWithSelections.window.document, createRefRegistry(), { mode: "full" });
     expect(snap.selectionFields).toEqual([
       expect.objectContaining({ role: "combobox", name: "Tipo de entrega", options: ["Sucursal", "Domicilio"] }),
       expect.objectContaining({ role: "combobox", name: "Comuna" }),
@@ -515,6 +517,171 @@ describe("takeSnapshot", () => {
   });
 });
 
-function eName(e: { name: string }) {
+function eName(e: { name?: string }) {
   return e.name;
 }
+
+/** Makes jsdom report real-looking layout so `bbox` and visibility checks behave like a browser. */
+function mockLayout(doc: Document): void {
+  for (const el of Array.from(doc.querySelectorAll("*"))) {
+    (el as Element & { checkVisibility: () => boolean }).checkVisibility = () => true;
+    el.getBoundingClientRect = () =>
+      ({ x: 10, y: 20, left: 10, top: 20, right: 110, bottom: 50, width: 100, height: 30, toJSON: () => ({}) }) as DOMRect;
+  }
+}
+
+const bytes = (value: unknown) => JSON.stringify(value).length;
+
+describe("stable refs and revisions (S6)", () => {
+  it("keeps every ref when one element is inserted and gives the new element a fresh ref", () => {
+    const doc = loadFixture("search");
+    const registry = createRefRegistry();
+    const first = takeSnapshot(doc, registry);
+    const firstRefs = new Map(first.elements.map((e) => [e.name, e.ref]));
+
+    const inserted = doc.createElement("button");
+    inserted.id = "promo";
+    inserted.textContent = "Promo";
+    // Inserted BEFORE every other control: a renumbering snapshot would shift all later refs.
+    doc.getElementById("search")!.prepend(inserted);
+
+    const second = takeSnapshot(doc, registry);
+    expect(second.elements).toHaveLength(first.elements.length + 1);
+    for (const el of second.elements) {
+      if (el.name === "Promo") continue;
+      expect(el.ref).toBe(firstRefs.get(el.name));
+    }
+    const promo = second.elements.find((e) => e.name === "Promo")!;
+    expect(firstRefs.has("Promo")).toBe(false);
+    expect([...firstRefs.values()]).not.toContain(promo.ref);
+    expect(registry.get(promo.ref)).toBe(inserted);
+  });
+
+  it("never reuses the ref of a removed element for a different element", () => {
+    const doc = loadFixture("search");
+    const registry = createRefRegistry();
+    const first = takeSnapshot(doc, registry);
+    const goRef = first.elements.find((e) => e.name === "Search" && e.role === "button")!.ref;
+
+    doc.getElementById("go")!.remove();
+    const extra = doc.createElement("button");
+    extra.textContent = "Extra";
+    doc.body.append(extra);
+    const second = takeSnapshot(doc, registry);
+
+    expect(registry.get(goRef)).toBeNull();
+    expect(second.elements.some((e) => e.ref === goRef)).toBe(false);
+    expect(second.elements.find((e) => e.name === "Extra")!.ref).not.toBe(goRef);
+  });
+
+  it("numbers revisions per registry starting at 1 and exposes the document id", () => {
+    const doc = loadFixture("search");
+    const registry = createRefRegistry();
+    const a = takeSnapshot(doc, registry);
+    const b = takeSnapshot(doc, registry);
+    expect([a.revision, b.revision]).toEqual([1, 2]);
+    expect(a.documentId).toBe(registry.documentId());
+
+    registry.clear();
+    const c = takeSnapshot(doc, registry);
+    expect(c.revision).toBe(1);
+    expect(c.documentId).not.toBe(a.documentId);
+    expect(c.elements[0]!.ref).toBe("e1");
+  });
+
+  it("starts a new ref epoch before refs would exceed e99999", () => {
+    const doc = loadFixture("search");
+    const registry = createRefRegistry();
+    const before = takeSnapshot(doc, registry);
+    const extra = Array.from({ length: 99_999 - 20 }, () => doc.createElement("button"));
+    for (const btn of extra) registry.refFor(btn);
+    const after = takeSnapshot(doc, registry, { maxElements: 300 });
+    expect(after.documentId).not.toBe(before.documentId);
+    expect(after.elements.every((e) => Number(e.ref.slice(1)) <= 99_999)).toBe(true);
+  });
+});
+
+describe("compact snapshot (S7)", () => {
+  it("drops headings and bbox and omits empty or default fields by default", () => {
+    const doc = loadFixture("search");
+    mockLayout(doc);
+    const snap = takeSnapshot(doc, createRefRegistry());
+
+    expect(snap.elements.some((e) => e.role === "heading")).toBe(false);
+    expect(snap.elements.every((e) => e.bbox === undefined)).toBe(true);
+    for (const el of snap.elements) {
+      expect(el.name).not.toBe("");
+      expect(el.tag).not.toBe(el.role);
+      expect(el.type).not.toBe("text");
+    }
+    expect(snap.truncated).toBeUndefined();
+    // Interactive controls are all still there.
+    expect(snap.elements.map((e) => e.name)).toEqual(
+      expect.arrayContaining(["Help", "Origin", "Destination", "Cabin", "Search"]),
+    );
+  });
+
+  it("repeats nothing in selectionFields that the element already carries", () => {
+    const doc = loadFixture("search");
+    const snap = takeSnapshot(doc, createRefRegistry());
+    const cabin = snap.elements.find((e) => e.name === "Cabin")!;
+    expect(cabin.options).toEqual(["Economy", "Business"]);
+    const field = snap.selectionFields!.find((f) => f.ref === cabin.ref)!;
+    expect(field).toEqual({ ref: cabin.ref, role: cabin.role, name: "Cabin" });
+  });
+
+  it("restores headings and bbox with includeBbox + interactiveOnly:false, and with mode full", () => {
+    const doc = loadFixture("search");
+    mockLayout(doc);
+
+    const viaFlags = takeSnapshot(doc, createRefRegistry(), { includeBbox: true, interactiveOnly: false });
+    const viaMode = takeSnapshot(doc, createRefRegistry(), { mode: "full" });
+    expect(viaFlags.elements.some((e) => e.role === "heading" && e.name === "Find a flight")).toBe(true);
+    expect(viaFlags.elements.every((e) => e.bbox !== undefined)).toBe(true);
+    expect(viaFlags.truncated).toBe(false);
+    expect(viaFlags.elements.some((e) => e.name === "")).toBe(false);
+    const shape = (s: ReturnType<typeof takeSnapshot>) => ({ ...s, documentId: "x" });
+    expect(shape(viaMode)).toEqual(shape(viaFlags));
+    expect(viaMode.elements[0]).toHaveProperty("tag");
+  });
+
+  it("lets each option be restored on its own", () => {
+    const doc = loadFixture("search");
+    mockLayout(doc);
+    const bboxOnly = takeSnapshot(doc, createRefRegistry(), { includeBbox: true });
+    expect(bboxOnly.elements.every((e) => e.bbox !== undefined)).toBe(true);
+    expect(bboxOnly.elements.some((e) => e.role === "heading")).toBe(false);
+
+    const headingsOnly = takeSnapshot(doc, createRefRegistry(), { interactiveOnly: false });
+    expect(headingsOnly.elements.some((e) => e.role === "heading")).toBe(true);
+    expect(headingsOnly.elements.every((e) => e.bbox === undefined)).toBe(true);
+  });
+
+  it("keeps page text, capped as before, by default", () => {
+    const doc = loadFixture("search");
+    const snap = takeSnapshot(doc, createRefRegistry());
+    expect(snap.text).toContain("Find a flight");
+    expect(takeSnapshot(doc, createRefRegistry(), { includeText: false }).text).toBeUndefined();
+  });
+
+  it("is markedly smaller than the original output on a product-listing page", () => {
+    const rows: string[] = [];
+    for (let i = 0; i < 60; i++) {
+      rows.push(
+        `<article><h3>Notebook ${i}</h3><a href="/p/${i}">Notebook ${i} details</a>` +
+          `<input aria-label="Qty ${i}" type="text"><button type="button">Add ${i}</button></article>`,
+      );
+    }
+    const dom = new JSDOM(`<!doctype html><body><h1>Shop</h1>${rows.join("")}</body>`, { url: "https://shop.example/" });
+    mockLayout(dom.window.document);
+
+    const original = takeSnapshot(dom.window.document, createRefRegistry(), { mode: "full", includeText: false });
+    const compact = takeSnapshot(dom.window.document, createRefRegistry(), { includeText: false });
+    const ratio = bytes(compact) / bytes(original);
+    console.info(
+      `[measure] product listing: original default ${bytes(original)} B (${original.elements.length} elements), ` +
+        `compact default ${bytes(compact)} B (${compact.elements.length} elements), ratio ${ratio.toFixed(2)}`,
+    );
+    expect(ratio).toBeLessThan(0.65);
+  });
+});

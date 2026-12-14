@@ -11,8 +11,15 @@ import {
 } from "./locate.js";
 
 /**
- * Compact, prompt-injection-hardened DOM snapshot and ephemeral ref registry (S2, S4).
+ * Compact, prompt-injection-hardened DOM snapshot and ref registry (S2, S4, S6, S7).
  * Pure DOM TypeScript: runs identically inside extension content scripts and Vitest/jsdom.
+ *
+ * Refs are stable for the lifetime of one document: the registry remembers which ref each
+ * element got and only allocates new refs for new elements. Each snapshot carries a
+ * per-document `revision` so the actor can answer with a diff against a known base (S6).
+ * By default a snapshot is compact: interactive elements only, no bbox, empty/default
+ * fields omitted (S7). `mode: "full"` (or `includeBbox: true` with `interactiveOnly: false`)
+ * restores the original verbose output.
  */
 
 export const DEFAULT_MAX_ELEMENTS = 150;
@@ -21,6 +28,8 @@ export const MAX_SELECT_OPTIONS = 30;
 export const MAX_HREF_CHARS = 200;
 export const MAX_NAME_CHARS = 200;
 export const MAX_VALUE_CHARS = 500;
+/** Highest ref number the protocol accepts (`e99999`, see LiveRefSchema). */
+export const MAX_REF_NUMBER = 99_999;
 
 const SKIPPED_TAGS = new Set(["script", "style", "noscript", "template", "datalist"]);
 const INTERACTIVE_ROLES = new Set([
@@ -55,8 +64,10 @@ export interface SnapshotBBox {
 export interface SnapshotElement {
   ref: string;
   role: string;
-  tag: string;
-  name: string;
+  /** Omitted in compact snapshots when it equals `role`. */
+  tag?: string;
+  /** Omitted in compact snapshots when empty. */
+  name?: string;
   type?: string;
   value?: string;
   isPassword?: true;
@@ -71,17 +82,25 @@ export interface SnapshotElement {
 export interface SnapshotSelectionField {
   ref: string;
   role: string;
-  name: string;
+  name?: string;
   options?: string[];
   value?: string;
 }
 
 export interface PageSnapshot {
   untrustedPageData: true;
+  /** Per-document snapshot counter; refs stay stable while the document lives. */
+  revision: number;
+  /**
+   * Identifies the document the refs belong to. Internal: the Agent Space strips it before the
+   * snapshot reaches the agent and uses it to tell whether a base revision is still valid.
+   */
+  documentId?: string;
   url: string;
   title: string;
   elementCount: number;
-  truncated: boolean;
+  /** Always present in full-format snapshots; omitted in compact snapshots when false. */
+  truncated?: boolean;
   elements: SnapshotElement[];
   selectionFields?: SnapshotSelectionField[];
   text?: string;
@@ -89,33 +108,115 @@ export interface PageSnapshot {
 
 export interface SnapshotOptions {
   maxElements?: number;
+  /** Page text cap behavior is unchanged; default true for full snapshots. */
   includeText?: boolean;
+  /** Include each element's bounding box. Default false (compact). */
   includeBbox?: boolean;
+  /** Only links, buttons, fields and other interactive elements (no headings). Default true. */
+  interactiveOnly?: boolean;
+  /** `"full"` restores the original verbose output (all candidates, bbox, every field). */
+  mode?: "compact" | "full";
+}
+
+export interface ResolvedSnapshotOptions {
+  maxElements: number;
+  includeBbox: boolean;
+  interactiveOnly: boolean;
+  /** True when elements keep every field (original output); false for the slim compact shape. */
+  verbose: boolean;
+}
+
+/**
+ * Resolves snapshot options. Compact is the default. `mode: "full"` selects the original
+ * output; so does passing both `includeBbox: true` and `interactiveOnly: false` without a mode.
+ */
+export function resolveSnapshotOptions(options: SnapshotOptions = {}): ResolvedSnapshotOptions {
+  const verbose =
+    options.mode === "full" ||
+    (options.mode === undefined && options.includeBbox === true && options.interactiveOnly === false);
+  return {
+    maxElements: Math.max(0, options.maxElements ?? DEFAULT_MAX_ELEMENTS),
+    includeBbox: options.includeBbox ?? verbose,
+    interactiveOnly: options.interactiveOnly ?? !verbose,
+    verbose,
+  };
+}
+
+/** Stable key of everything that shapes element output; a diff is only valid between equal keys. */
+export function snapshotShapeKey(options: SnapshotOptions = {}): string {
+  const r = resolveSnapshotOptions(options);
+  return `${r.maxElements}|${r.includeBbox ? 1 : 0}|${r.interactiveOnly ? 1 : 0}|${r.verbose ? 1 : 0}`;
 }
 
 export interface RefRegistry {
+  /** Resolves a ref to its element, or null when it left the page. */
   get(ref: string): Element | null;
-  set(ref: string, el: Element): void;
+  /** Returns the element's stable ref, allocating a new one only the first time it is seen. */
+  refFor(el: Element): string;
+  /** Makes sure `count` more refs fit; when they would not, forgets every ref (new ref epoch). */
+  reserve(count: number): void;
+  /** Drops entries whose element left the document. Refs of live elements are untouched. */
+  prune(): void;
+  /** Identity of the current ref epoch (one per document, new after `clear`). */
+  documentId(): string;
+  /** Bumps and returns the snapshot revision of the current epoch (starts at 1). */
+  nextRevision(): number;
+  /** Forgets all refs and starts a new epoch with a new documentId and revision counter. */
   clear(): void;
   size(): number;
 }
 
+function newDocumentId(): string {
+  return Math.random().toString(36).slice(2, 10).padEnd(8, "0");
+}
+
 export function createRefRegistry(): RefRegistry {
-  const map = new Map<string, Element>();
+  let byRef = new Map<string, Element>();
+  let byElement = new WeakMap<Element, string>();
+  let counter = 0;
+  let revision = 0;
+  let documentId = newDocumentId();
+
+  const reset = () => {
+    byRef = new Map();
+    byElement = new WeakMap();
+    counter = 0;
+    revision = 0;
+    documentId = newDocumentId();
+  };
+
   return {
     get(ref: string): Element | null {
-      const el = map.get(ref);
+      const el = byRef.get(ref);
       if (!el || !el.isConnected) return null;
       return el;
     },
-    set(ref: string, el: Element): void {
-      map.set(ref, el);
+    refFor(el: Element): string {
+      let ref = byElement.get(el);
+      if (ref === undefined) {
+        ref = `e${++counter}`;
+        byElement.set(el, ref);
+      }
+      byRef.set(ref, el);
+      return ref;
     },
-    clear(): void {
-      map.clear();
+    reserve(count: number): void {
+      if (counter + count > MAX_REF_NUMBER) reset();
     },
+    prune(): void {
+      for (const [ref, el] of byRef) {
+        if (!el.isConnected) byRef.delete(ref);
+      }
+    },
+    documentId(): string {
+      return documentId;
+    },
+    nextRevision(): number {
+      return ++revision;
+    },
+    clear: reset,
     size(): number {
-      return map.size;
+      return byRef.size;
     },
   };
 }
@@ -259,7 +360,7 @@ function isEditableContent(el: Element): boolean {
   return normalized === "" || normalized === "true";
 }
 
-function isSnapshotCandidate(el: Element): boolean {
+function isSnapshotCandidate(el: Element, interactiveOnly: boolean): boolean {
   const tag = el.localName;
   if (tag === "a") return el.hasAttribute("href");
   if (tag === "button" || tag === "textarea" || tag === "select") return true;
@@ -267,7 +368,7 @@ function isSnapshotCandidate(el: Element): boolean {
     const type = (el.getAttribute("type") ?? "text").trim().toLowerCase();
     return type !== "hidden";
   }
-  if (/^h[1-6]$/.test(tag)) return true;
+  if (/^h[1-6]$/.test(tag) && !interactiveOnly) return true;
   if (isEditableContent(el)) return true;
   const explicitRole = el.getAttribute("role")?.trim().split(/\s+/)[0]?.toLowerCase();
   if (explicitRole !== undefined && INTERACTIVE_ROLES.has(explicitRole)) return true;
@@ -295,6 +396,7 @@ function buildSnapshotElement(
   visualHost: Element | null = null,
   ancestorCache?: WeakMap<Element, boolean>,
   includeBbox = true,
+  verbose = true,
 ): SnapshotElement {
   const tag = el.localName;
   const role =
@@ -364,15 +466,31 @@ function buildSnapshotElement(
     }
   }
 
-  return item;
+  return verbose ? item : slimElement(item);
+}
+
+/** Compact shape (S7): drops fields that carry no information for the agent. */
+function slimElement(item: SnapshotElement): SnapshotElement {
+  const slim = { ...item };
+  if (slim.name === "") delete slim.name;
+  if (slim.tag === slim.role) delete slim.tag;
+  if (slim.type === "text") delete slim.type;
+  return slim;
+}
+
+/** Visible page text capped at MAX_SNAPSHOT_TEXT_CHARS. */
+export function snapshotPageText(doc: Document): string {
+  const root = doc.body ?? doc.documentElement;
+  const compact = root ? normalize(visiblePageText(root, MAX_SNAPSHOT_TEXT_CHARS + 512)) : "";
+  return compact.length > MAX_SNAPSHOT_TEXT_CHARS ? compact.slice(0, MAX_SNAPSHOT_TEXT_CHARS) : compact;
 }
 
 export function takeSnapshot(doc: Document, registry: RefRegistry, options: SnapshotOptions = {}): PageSnapshot {
-  const maxElements = Math.max(0, options.maxElements ?? DEFAULT_MAX_ELEMENTS);
+  const { maxElements, includeBbox, interactiveOnly, verbose } = resolveSnapshotOptions(options);
   const includeText = options.includeText ?? true;
-  const includeBbox = options.includeBbox ?? true;
 
-  registry.clear();
+  registry.reserve(maxElements);
+  registry.prune();
 
   const root = doc.body ?? doc.documentElement;
   const elements: SnapshotElement[] = [];
@@ -391,7 +509,7 @@ export function takeSnapshot(doc: Document, registry: RefRegistry, options: Snap
 
     for (const el of candidates) {
       if (isTabPilotUi(el)) continue;
-      if (!isSnapshotCandidate(el)) continue;
+      if (!isSnapshotCandidate(el, interactiveOnly)) continue;
       const ownVisible =
         isVisible(el, ancestorCache) && hasVisibleLayout(el) && !isZeroClippedByAncestor(el, clipCache);
       const visualHost = ownVisible ? null : styledControlHost(el, ancestorCache, clipCache);
@@ -429,39 +547,42 @@ export function takeSnapshot(doc: Document, registry: RefRegistry, options: Snap
       truncated = true;
     }
     for (const entry of combined.slice(0, maxElements)) {
-      const ref = `e${elements.length + 1}`;
-      registry.set(ref, entry.el);
-      elements.push(buildSnapshotElement(ref, entry.el, entry.visualHost, ancestorCache, includeBbox));
+      const ref = registry.refFor(entry.el);
+      elements.push(buildSnapshotElement(ref, entry.el, entry.visualHost, ancestorCache, includeBbox, verbose));
     }
   }
 
   const selectionFields: SnapshotSelectionField[] = [];
   for (const item of elements) {
     if (item.tag === "select" || item.role === "combobox" || item.role === "listbox" || item.role === "radio") {
-      selectionFields.push({
-        ref: item.ref,
-        role: item.role,
-        name: item.name,
-        ...(item.options && item.options.length > 0 ? { options: item.options } : {}),
-        ...(item.value !== undefined ? { value: item.value } : {}),
-      });
+      // Compact snapshots point at the element (which already carries options/value) instead of repeating them.
+      selectionFields.push(
+        verbose
+          ? {
+              ref: item.ref,
+              role: item.role,
+              name: item.name ?? "",
+              ...(item.options && item.options.length > 0 ? { options: item.options } : {}),
+              ...(item.value !== undefined ? { value: item.value } : {}),
+            }
+          : { ref: item.ref, role: item.role, ...(item.name ? { name: item.name } : {}) },
+      );
     }
   }
 
   const snapshot: PageSnapshot = {
     untrustedPageData: true,
+    revision: registry.nextRevision(),
+    documentId: registry.documentId(),
     url: doc.location?.href ?? "",
     title: doc.title ?? "",
     elementCount: elements.length,
-    truncated,
+    ...(verbose || truncated ? { truncated } : {}),
     elements,
     ...(selectionFields.length > 0 ? { selectionFields } : {}),
   };
 
-  if (includeText) {
-    const compact = root ? normalize(visiblePageText(root, MAX_SNAPSHOT_TEXT_CHARS + 512)) : "";
-    snapshot.text = compact.length > MAX_SNAPSHOT_TEXT_CHARS ? compact.slice(0, MAX_SNAPSHOT_TEXT_CHARS) : compact;
-  }
+  if (includeText) snapshot.text = snapshotPageText(doc);
 
   return snapshot;
 }

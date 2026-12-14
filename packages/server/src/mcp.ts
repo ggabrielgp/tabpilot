@@ -81,7 +81,7 @@ const LIVE_ACTION_JSON_SCHEMA = {
   properties: {
     op: { type: "string", enum: ["goto", "click", "fill", "select", "press", "scroll", "waitFor"] },
     url: { type: "string", description: "Absolute http(s) URL (for goto)." },
-    ref: { type: "string", pattern: "^e[1-9][0-9]{0,4}$", description: "Ephemeral element ref from browser_snapshot." },
+    ref: { type: "string", pattern: "^e[1-9][0-9]{0,4}$", description: "Element ref from browser_snapshot or browser_act. Refs stay stable while the page document lives and reset on a new page load." },
     target: TARGET_JSON_SCHEMA,
     value: { type: "string", description: "Text value (for fill or select)." },
     key: { type: "string", minLength: 1, maxLength: 32, description: "Keyboard key name (for press)." },
@@ -94,6 +94,26 @@ const LIVE_ACTION_JSON_SCHEMA = {
   additionalProperties: false,
 };
 
+/** Options shared by browser_snapshot and browser_act that shape the snapshot they return. */
+const SNAPSHOT_SHAPE_JSON_PROPERTIES = {
+  maxElements: { type: "integer", minimum: 1, maximum: 300, description: "Maximum interactive elements to include (1-300). Default 150." },
+  includeText: {
+    type: "boolean",
+    description:
+      "Include visible page text (capped at ~4000 chars). Default true for full snapshots (browser_snapshot and full fallbacks) and false for diffs; set true to get text in a diff too.",
+  },
+  includeBbox: { type: "boolean", description: "Include each element's bbox {x,y,w,h}. Default false." },
+  interactiveOnly: {
+    type: "boolean",
+    description: "Only interactive elements (links, buttons, fields, selects, contenteditable, ARIA widgets); false also lists headings. Default true.",
+  },
+  mode: {
+    type: "string",
+    enum: ["compact", "full"],
+    description: "\"full\" restores the verbose snapshot: headings, bbox and every field (same as includeBbox:true + interactiveOnly:false). Default \"compact\".",
+  },
+} as const;
+
 const LIVE_SERVER_INSTRUCTIONS = [
   "TabPilot provides both JIT auto-learned workflow tools and live browser_* tools.",
   "1. Prefer learned workflows organically: before calling browser_open on a website, check whether a listed workflow tool already matches the user's site and task—read-only flows run in ~2s, and side-effects form flows return a guided Agent Space playbook with pre-tested locators.",
@@ -102,7 +122,8 @@ const LIVE_SERVER_INSTRUCTIONS = [
   "4. Self-heal on failure: if a learned workflow fails because the site changed, fall back to live browser_* tools to finish the task, then overwrite the same auto workflow name via browser_save_recipe to self-heal it.",
   "5. Whenever you need a user decision, login, 2FA, CAPTCHA, form details, or final checkout/payment confirmation on a page, ALWAYS call browser_wait_for_human first so the browser badge visibly alerts the user in sync with your chat message.",
   "6. If browser_snapshot or browser_act returns handoff_required (for example, a password field or a native browser permission prompt such as geolocation or notifications), immediately inform the user in chat so they can respond in the browser before you retry.",
-  "7. Always release control when done: as soon as you finish the user's task (e.g., results are displayed or a form/cart is ready for human review or payment), ALWAYS call browser_release so the tab stays open for the user without overlay or agent control (or browser_close if the tab is no longer needed). Never leave an owned tab with an active or standby overlay after completing a task.",
+  "7. Reading snapshots: browser_snapshot returns the full page (with a `revision`); browser_act returns by default a diff (`kind: \"diff\"`, `baseRevision`, `revision`, `added`, `removed`, `changed`) relative to the last snapshot you received for that tab, falling back to a full snapshot after navigation or large changes. Apply a diff to the snapshot you hold; element refs stay stable while the page document lives. Diffs do not repeat selectionFields (selects appear as elements). Snapshots are compact (interactive elements only, no bbox) unless you pass mode:\"full\", includeBbox or interactiveOnly:false.",
+  "8. Always release control when done: as soon as you finish the user's task (e.g., results are displayed or a form/cart is ready for human review or payment), ALWAYS call browser_release so the tab stays open for the user without overlay or agent control (or browser_close if the tab is no longer needed). Never leave an owned tab with an active or standby overlay after completing a task.",
 ].join(" ");
 
 const LIVE_BROWSER_TOOLS: readonly Tool[] = [
@@ -168,13 +189,13 @@ const LIVE_BROWSER_TOOLS: readonly Tool[] = [
   },
   {
     name: "browser_snapshot" satisfies LiveToolName,
-    description: "Capture a prompt-injection-filtered snapshot of visible interactive elements (refs e1..eN) in an Agent Space tab.",
+    description:
+      "Capture a prompt-injection-filtered FULL snapshot of the visible interactive elements (refs e1..eN, plus a `revision` number) in an Agent Space tab, with the visible page text. Compact by default: interactive elements only, no bbox, empty fields omitted; pass mode:\"full\" for headings, bbox and every field. It becomes the base for the diffs browser_act returns, so call it whenever you need the whole page again (for example after browser_act returned a diff you cannot follow).",
     inputSchema: {
       type: "object",
       properties: {
         tabId: { type: "integer", minimum: 1, description: "Target Agent Space tab ID (defaults to active Agent Space tab)." },
-        maxElements: { type: "integer", minimum: 1, maximum: 300, description: "Maximum interactive elements to include (1-300)." },
-        includeText: { type: "boolean", description: "Include visible page text blocks in the snapshot." },
+        ...SNAPSHOT_SHAPE_JSON_PROPERTIES,
       },
       additionalProperties: false,
     },
@@ -182,14 +203,20 @@ const LIVE_BROWSER_TOOLS: readonly Tool[] = [
   },
   {
     name: "browser_act" satisfies LiveToolName,
-    description: "Execute a batch of 1-20 browser actions (goto, click, fill, select, press, scroll, waitFor) in an Agent Space tab.",
+    description:
+      "Execute a batch of 1-20 browser actions (goto, click, fill, select, press, scroll, waitFor) in an Agent Space tab. By default the reply carries a snapshot DIFF against the last snapshot you received for this tab (its `baseRevision`): `added` (full elements), `removed` (refs) and `changed` (ref + only the changed fields; null means the field is gone). Refs not mentioned are unchanged and still valid. If the page navigated, your base is unknown or stale, or the change is large, the reply is a full snapshot instead (no `kind`, has `elements`). A diff carries no page text; call browser_snapshot (or pass includeText:true) to read it. Use snapshotAfter:\"full\" to force a full snapshot, or false to skip the snapshot when you do not need it.",
     inputSchema: {
       type: "object",
       properties: {
         tabId: { type: "integer", minimum: 1, description: "Target Agent Space tab ID (defaults to active Agent Space tab)." },
         actions: { type: "array", items: LIVE_ACTION_JSON_SCHEMA, minItems: 1, maxItems: 20 },
         visual: { type: "boolean", description: "Show smooth cursor and status overlay while executing actions." },
-        snapshotAfter: { type: "boolean", description: "Capture and return a fresh snapshot after the action batch finishes." },
+        snapshotAfter: {
+          description:
+            "What to return after the batch. true/\"diff\" (default): a diff against your last received snapshot, or a full snapshot when a diff does not apply. \"full\": always a full snapshot. false: no snapshot.",
+          oneOf: [{ type: "boolean" }, { type: "string", enum: ["diff", "full"] }],
+        },
+        ...SNAPSHOT_SHAPE_JSON_PROPERTIES,
       },
       required: ["actions"],
       additionalProperties: false,

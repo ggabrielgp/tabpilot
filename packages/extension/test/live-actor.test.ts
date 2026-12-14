@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from "vitest";
 import { JSDOM } from "jsdom";
 import { StepSchema } from "@tabpilot/shared";
 import { createLiveActor } from "../lib/live-actor.js";
+import type { PageSnapshot } from "../lib/live-snapshot.js";
+import type { SnapshotDiff } from "../lib/snapshot-diff.js";
 import { resolveTarget } from "../lib/locate.js";
 
 const loadFixture = (name: string) => {
@@ -530,9 +532,10 @@ describe("createLiveActor", () => {
     expect(result.ok).toBe(true);
     if (result.ok) {
       expect(result.snapshot).toBeDefined();
-      expect(result.snapshot!.text).toContain("Step 2: Package dimensions");
-      expect(result.snapshot!.elements.some((e) => e.name === "Weight (kg)")).toBe(true);
-      expect(result.snapshot!.elements.some((e) => e.name === "Calculate")).toBe(true);
+      const after = result.snapshot as PageSnapshot; // no snapshotBase given, so a full snapshot
+      expect(after.text).toContain("Step 2: Package dimensions");
+      expect(after.elements.some((e) => e.name === "Weight (kg)")).toBe(true);
+      expect(after.elements.some((e) => e.name === "Calculate")).toBe(true);
       // Recorded click step must still have valid multi-locators even though #next-btn was unmounted by SPA
       expect(result.recordedSteps).toHaveLength(1);
       expect(StepSchema.parse(result.recordedSteps![0])).toMatchObject({ op: "click" });
@@ -749,8 +752,9 @@ describe("createLiveActor", () => {
     ]);
     expect(enterRes.ok).toBe(true);
     if (enterRes.ok) {
-      expect(enterRes.snapshot?.text).toContain("Package Delivered");
-      expect(enterRes.snapshot?.elements.some((e) => e.name === "Download receipt")).toBe(true);
+      const delivered = enterRes.snapshot as PageSnapshot;
+      expect(delivered.text).toContain("Package Delivered");
+      expect(delivered.elements.some((e) => e.name === "Download receipt")).toBe(true);
     }
 
     // Steps executed before a goto navigateTo handoff are preserved in recordedSteps
@@ -801,5 +805,241 @@ describe("createLiveActor", () => {
       { completedSteps: 3, ops: ["fill", "click"] },
     ]);
     actor.destroy();
+  });
+});
+
+describe("snapshot after a batch: diff by default (S6)", () => {
+  const baseOf = (s: PageSnapshot) => ({ documentId: s.documentId!, revision: s.revision });
+  const asDiff = (r: { ok: boolean; snapshot?: unknown }) => r.snapshot as SnapshotDiff;
+  const asFull = (r: { ok: boolean; snapshot?: unknown }) => r.snapshot as PageSnapshot;
+
+  it("returns only what a fill changed, with base and current revision", async () => {
+    const doc = loadFixture("search");
+    const actor = createLiveActor(doc, { animationMs: 0 });
+    const base = actor.snapshot();
+    const originRef = base.elements.find((e) => e.name === "Origin")!.ref;
+
+    const result = await actor.runBatch([{ op: "fill", ref: originRef, value: "MAD" }], {
+      snapshotBase: baseOf(base),
+    });
+
+    expect(result.ok).toBe(true);
+    const diff = asDiff(result as { ok: boolean; snapshot?: unknown });
+    expect(diff).toMatchObject({
+      kind: "diff",
+      baseRevision: base.revision,
+      revision: base.revision + 1,
+      changed: [{ ref: originRef, value: "MAD" }],
+    });
+    expect(diff.added).toBeUndefined();
+    expect(diff.removed).toBeUndefined();
+    expect(diff).not.toHaveProperty("elements");
+    expect(diff).not.toHaveProperty("text");
+  });
+
+  it("reports elements the batch added and removed by ref and keeps untouched refs stable", async () => {
+    const doc = loadFixture("search");
+    doc.getElementById("search")!.addEventListener("submit", (e) => {
+      e.preventDefault();
+      doc.getElementById("go")!.remove();
+      doc.querySelector(".results")!.innerHTML = '<a href="/f/1">Flight 1</a>';
+    });
+    const actor = createLiveActor(doc, { animationMs: 0, settleQuietMs: 20, settleMaxMs: 100 });
+    const base = actor.snapshot();
+    const goRef = base.elements.find((e) => e.name === "Search" && e.role === "button")!.ref;
+
+    const result = await actor.runBatch([{ op: "click", ref: goRef }], { snapshotBase: baseOf(base) });
+    const diff = asDiff(result as { ok: boolean; snapshot?: unknown });
+
+    expect(diff.kind).toBe("diff");
+    expect(diff.removed).toEqual([goRef]);
+    expect(diff.added).toHaveLength(1);
+    expect(diff.added![0]).toMatchObject({ role: "link", name: "Flight 1", href: "/f/1" });
+    expect(base.elements.map((e) => e.ref)).not.toContain(diff.added![0]!.ref);
+  });
+
+  it("a diff becomes the new base: the next diff is relative to the previous reply", async () => {
+    const doc = loadFixture("search");
+    const actor = createLiveActor(doc, { animationMs: 0 });
+    const base = actor.snapshot();
+    const originRef = base.elements.find((e) => e.name === "Origin")!.ref;
+
+    const first = asDiff(
+      (await actor.runBatch([{ op: "fill", ref: originRef, value: "MAD" }], { snapshotBase: baseOf(base) })) as never,
+    );
+    const second = asDiff(
+      (await actor.runBatch([{ op: "fill", ref: originRef, value: "BCN" }], {
+        snapshotBase: { documentId: base.documentId!, revision: first.revision },
+      })) as never,
+    );
+    expect(second).toMatchObject({ kind: "diff", baseRevision: first.revision, changed: [{ ref: originRef, value: "BCN" }] });
+  });
+
+  it("falls back to a full snapshot when the agent has no base revision", async () => {
+    const doc = loadFixture("search");
+    const actor = createLiveActor(doc, { animationMs: 0 });
+    const base = actor.snapshot();
+    const originRef = base.elements.find((e) => e.name === "Origin")!.ref;
+
+    const result = await actor.runBatch([{ op: "fill", ref: originRef, value: "MAD" }]);
+    const full = asFull(result as never);
+    expect(full).not.toHaveProperty("kind");
+    expect(full.elements.length).toBeGreaterThan(0);
+    expect(full.text).toContain("Find a flight");
+    expect(full.revision).toBe(base.revision + 1);
+  });
+
+  it("falls back to a full snapshot when the base revision is unknown or no longer the latest", async () => {
+    const doc = loadFixture("search");
+    const actor = createLiveActor(doc, { animationMs: 0 });
+    const base = actor.snapshot();
+    const originRef = base.elements.find((e) => e.name === "Origin")!.ref;
+
+    const unknown = await actor.runBatch([{ op: "fill", ref: originRef, value: "a" }], {
+      snapshotBase: { documentId: base.documentId!, revision: 999 },
+    });
+    expect(asFull(unknown as never)).not.toHaveProperty("kind");
+    expect(asFull(unknown as never).elements.length).toBeGreaterThan(0);
+
+    // An intermediate snapshot (e.g. an explicit browser_snapshot) moves the latest revision on.
+    const intermediate = actor.snapshot();
+    const stale = await actor.runBatch([{ op: "fill", ref: originRef, value: "b" }], {
+      snapshotBase: baseOf(base),
+    });
+    expect(asFull(stale as never)).not.toHaveProperty("kind");
+    expect(asFull(stale as never).revision).toBeGreaterThan(intermediate.revision);
+  });
+
+  it("falls back to a full snapshot on a new document (navigation) even when revision numbers collide", async () => {
+    const oldPage = createLiveActor(loadFixture("search"), { animationMs: 0 });
+    const staleBase = baseOf(oldPage.snapshot());
+
+    // A navigation unloads the script; the new page gets a fresh actor, registry and document id.
+    const newPage = createLiveActor(loadFixture("search"), { animationMs: 0 });
+    const fresh = newPage.snapshot();
+    expect(fresh.revision).toBe(staleBase.revision);
+    const originRef = fresh.elements.find((e) => e.name === "Origin")!.ref;
+
+    const result = await newPage.runBatch([{ op: "fill", ref: originRef, value: "MAD" }], { snapshotBase: staleBase });
+    expect(asFull(result as never)).not.toHaveProperty("kind");
+    expect(asFull(result as never).elements.length).toBeGreaterThan(0);
+  });
+
+  it("falls back to a full snapshot when the snapshot options differ from the base", async () => {
+    const doc = loadFixture("search");
+    const actor = createLiveActor(doc, { animationMs: 0 });
+    const base = actor.snapshot();
+    const originRef = base.elements.find((e) => e.name === "Origin")!.ref;
+    const result = await actor.runBatch([{ op: "fill", ref: originRef, value: "MAD" }], {
+      snapshotBase: baseOf(base),
+      snapshotOptions: { interactiveOnly: false },
+    });
+    expect(asFull(result as never)).not.toHaveProperty("kind");
+    expect(asFull(result as never).elements.some((e) => e.role === "heading")).toBe(true);
+  });
+
+  it("falls back to a full snapshot when most of the page changed", async () => {
+    const doc = loadFixture("search");
+    const actor = createLiveActor(doc, { animationMs: 0, settleQuietMs: 20, settleMaxMs: 100 });
+    const base = actor.snapshot();
+    const goRef = base.elements.find((e) => e.name === "Search" && e.role === "button")!.ref;
+    doc.getElementById("search")!.addEventListener("submit", (e) => {
+      e.preventDefault();
+      doc.body.innerHTML = "<button>One</button><button>Two</button><a href='/x'>Three</a>";
+    });
+
+    const result = await actor.runBatch([{ op: "click", ref: goRef }], { snapshotBase: baseOf(base) });
+    const full = asFull(result as never);
+    expect(full).not.toHaveProperty("kind");
+    expect(full.elements.map((e) => e.name)).toEqual(["One", "Two", "Three"]);
+  });
+
+  it("snapshotAfter 'full' forces a full snapshot and false returns none", async () => {
+    const doc = loadFixture("search");
+    const actor = createLiveActor(doc, { animationMs: 0 });
+    const base = actor.snapshot();
+    const originRef = base.elements.find((e) => e.name === "Origin")!.ref;
+
+    const forced = await actor.runBatch([{ op: "fill", ref: originRef, value: "a" }], {
+      snapshotAfter: "full",
+      snapshotBase: baseOf(base),
+    });
+    expect(asFull(forced as never)).not.toHaveProperty("kind");
+    expect(asFull(forced as never).elements.length).toBeGreaterThan(0);
+
+    const skipped = await actor.runBatch([{ op: "fill", ref: originRef, value: "b" }], { snapshotAfter: false });
+    expect(skipped.ok && skipped.snapshot).toBeUndefined();
+  });
+
+  it("includes page text in a diff only when asked, and honours includeText:false in a full snapshot", async () => {
+    const doc = loadFixture("search");
+    const actor = createLiveActor(doc, { animationMs: 0 });
+    const base = actor.snapshot();
+    const originRef = base.elements.find((e) => e.name === "Origin")!.ref;
+
+    const withText = asDiff(
+      (await actor.runBatch([{ op: "fill", ref: originRef, value: "a" }], {
+        snapshotBase: baseOf(base),
+        snapshotOptions: { includeText: true },
+      })) as never,
+    );
+    expect(withText.kind).toBe("diff");
+    expect(withText.text).toContain("Find a flight");
+
+    const noText = await actor.runBatch([{ op: "fill", ref: originRef, value: "b" }], {
+      snapshotOptions: { includeText: false },
+    });
+    expect(asFull(noText as never).text).toBeUndefined();
+  });
+});
+
+describe("token cost of snapshots (S6, S7 measurement)", () => {
+  const bytes = (value: unknown) => JSON.stringify(value).length;
+  const withLayout = (doc: Document) => {
+    for (const el of Array.from(doc.querySelectorAll("*"))) {
+      (el as Element & { checkVisibility: () => boolean }).checkVisibility = () => true;
+      el.getBoundingClientRect = () =>
+        ({ x: 10, y: 20, left: 10, top: 20, right: 110, bottom: 50, width: 100, height: 30, toJSON: () => ({}) }) as DOMRect;
+    }
+    return doc;
+  };
+  const listing = () => {
+    const rows = Array.from(
+      { length: 40 },
+      (_, i) =>
+        `<article><h3>Notebook ${i}</h3><a href="/p/${i}">Notebook ${i} details</a>` +
+        `<input aria-label="Qty ${i}" type="text"><button type="button">Add ${i}</button></article>`,
+    );
+    const dom = new JSDOM(`<!doctype html><body><h1>Shop</h1>${rows.join("")}</body>`, { url: "https://shop.example/" });
+    return withLayout(dom.window.document);
+  };
+
+  it.each([
+    ["search.html fixture", () => withLayout(loadFixture("search")), "Origin"],
+    ["40-product listing", listing, "Qty 7"],
+  ])("compact default and a one-field diff are much smaller than the original output: %s", async (label, load, field) => {
+    const doc = load();
+    const actor = createLiveActor(doc, { animationMs: 0 });
+
+    // Original default: every candidate (headings too), bbox, every field, page text.
+    const original = actor.snapshot({ mode: "full" });
+    const compact = actor.snapshot();
+    const base = actor.snapshot({ includeText: false });
+    const ref = base.elements.find((e) => e.name === field)!.ref;
+    const result = await actor.runBatch([{ op: "fill", ref, value: "MAD" }], {
+      snapshotBase: { documentId: base.documentId!, revision: base.revision },
+      snapshotOptions: { includeText: false },
+    });
+    const diff = (result as { snapshot: SnapshotDiff }).snapshot;
+    expect(diff.kind).toBe("diff");
+
+    console.info(
+      `[measure] ${label}: original default ${bytes(original)} B, compact default ${bytes(compact)} B ` +
+        `(${((1 - bytes(compact) / bytes(original)) * 100).toFixed(0)}% smaller); ` +
+        `full snapshot without text ${bytes(base)} B vs diff after one fill ${bytes(diff)} B ` +
+        `(${((1 - bytes(diff) / bytes(base)) * 100).toFixed(0)}% smaller)`,
+    );
+    expect(bytes(compact)).toBeLessThan(bytes(original) * 0.7);
+    expect(bytes(diff)).toBeLessThan(bytes(base) * 0.25);
   });
 });

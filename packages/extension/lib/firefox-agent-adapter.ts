@@ -2,6 +2,7 @@ import { LIVE_PROGRESS_MESSAGE_TYPE, LiveProgressMessageSchema, type Step } from
 import type { AgentBrowserAdapter, AgentTabInfo, LiveContentMessage } from "./agent-space.js";
 import type { BatchResult, LiveActionInput } from "./live-actor.js";
 import type { PageSnapshot } from "./live-snapshot.js";
+import { pickSnapshotOptions } from "./snapshot-diff.js";
 import { installPermissionHook } from "./permission-watcher.js";
 
 const LOAD_TIMEOUT_MS = 30_000;
@@ -302,7 +303,12 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
 
         const freshSnapshot = async () => {
           await browser.scripting.executeScript({ target: { tabId }, files: [LIVE_SCRIPT] });
-          return (await browser.tabs.sendMessage(tabId, { type: "tabpilot:live", action: "snapshot" })) as PageSnapshot;
+          // After a navigation the page is a new document, so this is always a full snapshot.
+          return (await browser.tabs.sendMessage(tabId, {
+            type: "tabpilot:live",
+            action: "snapshot",
+            ...pickSnapshotOptions(message),
+          })) as PageSnapshot;
         };
 
         const interrupted = (completedSteps: number, reason: string): BatchResult => ({

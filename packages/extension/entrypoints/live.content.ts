@@ -4,6 +4,7 @@ import { normalizeLocale } from "@/lib/i18n";
 import { createLiveActor } from "@/lib/live-actor";
 import { normalizePillCorner } from "@/lib/live-overlay";
 import { createPermissionBridge, type PermissionBridge } from "@/lib/permission-watcher";
+import { pickSnapshotOptions } from "@/lib/snapshot-diff";
 
 /**
  * Runtime-injected live agent content script (S2, S3, S4).
@@ -48,18 +49,15 @@ export default defineContentScript({
           return Promise.resolve({ ok: true });
 
         case "snapshot":
-          return Promise.resolve(
-            actor.snapshot({
-              ...(msg.maxElements !== undefined ? { maxElements: msg.maxElements } : {}),
-              ...(msg.includeText !== undefined ? { includeText: msg.includeText } : {}),
-            }),
-          );
+          return Promise.resolve(actor.snapshot(pickSnapshotOptions(msg)));
 
         case "act":
           if (msg.locale !== undefined) actor.setLocale(normalizeLocale(msg.locale));
           return actor.runBatch(msg.actions, {
             ...(msg.visual !== undefined ? { visual: msg.visual } : {}),
             ...(msg.snapshotAfter !== undefined ? { snapshotAfter: msg.snapshotAfter } : {}),
+            snapshotOptions: pickSnapshotOptions(msg),
+            ...(msg.snapshotBase !== undefined ? { snapshotBase: msg.snapshotBase } : {}),
             ...(msg.progressId !== undefined
               ? {
                   // A click/key press may navigate and unload this script before the batch replies.

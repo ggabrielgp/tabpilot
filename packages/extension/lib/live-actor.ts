@@ -2,6 +2,7 @@ import {
   httpUrlProblem,
   type BridgeErrorCode,
   type LiveAction,
+  type SnapshotAfter,
   type Locator,
   type Step,
   type Target,
@@ -19,11 +20,14 @@ import {
   createRefRegistry,
   isPasswordInput,
   isTabPilotUi,
+  snapshotPageText,
+  snapshotShapeKey,
   takeSnapshot,
   visiblePageText,
   type PageSnapshot,
   type SnapshotOptions,
 } from "./live-snapshot.js";
+import { diffSnapshots, isDiffWorthSending, type SnapshotBaseRef, type SnapshotDiff } from "./snapshot-diff.js";
 
 /**
  * Live page batch actor (S1, S2, S3, S4).
@@ -52,7 +56,8 @@ export interface BatchSuccess {
    * ran and `remainingActions` still have to run on the new page.
    */
   navigated?: true;
-  snapshot?: PageSnapshot;
+  /** A diff against `snapshotBase` when one applies, otherwise a full snapshot. */
+  snapshot?: PageSnapshot | SnapshotDiff;
   recordedSteps?: Step[];
 }
 
@@ -97,7 +102,15 @@ export interface BatchProgress {
 
 export interface RunBatchOptions {
   visual?: boolean;
-  snapshotAfter?: boolean;
+  snapshotAfter?: SnapshotAfter;
+  /** Shapes the snapshot taken after the batch (compact by default). */
+  snapshotOptions?: SnapshotOptions;
+  /**
+   * The snapshot the agent already holds. A diff is only produced when it is exactly the last
+   * snapshot this actor made, for this document and with the same options; otherwise the reply
+   * is a full snapshot.
+   */
+  snapshotBase?: SnapshotBaseRef;
   onGoto?: (url: string) => Promise<void>;
   /**
    * Called synchronously right after a click or key press ran, before the page settles.
@@ -282,6 +295,8 @@ export function createLiveActor(doc: Document, options: LiveActorOptions = {}): 
 
   let locale: Locale = normalizeLocale(options.locale);
   const registry = createRefRegistry();
+  /** The last snapshot made in this document: the only valid base for a diff. */
+  let lastSnapshot: { snapshot: PageSnapshot; shape: string } | null = null;
   const activeSettleCancels = new Set<() => void>();
   let paused = false;
   let bannerHandoffActive = false;
@@ -348,6 +363,45 @@ export function createLiveActor(doc: Document, options: LiveActorOptions = {}): 
     recordedSteps,
   });
 
+  /** Full snapshot; becomes the new diff base. */
+  const captureFull = (opts?: SnapshotOptions): PageSnapshot => {
+    const snapshot = takeSnapshot(doc, registry, opts);
+    lastSnapshot = { snapshot, shape: snapshotShapeKey(opts) };
+    return snapshot;
+  };
+
+  /**
+   * Snapshot after a batch. Returns a diff when the agent's base is exactly the last snapshot of
+   * this document with the same shape and the change is small; otherwise a full snapshot.
+   */
+  const captureAfterBatch = (
+    delivery: "diff" | "full",
+    opts: SnapshotOptions = {},
+    base?: SnapshotBaseRef,
+  ): PageSnapshot | SnapshotDiff => {
+    const previous = lastSnapshot;
+    const shape = snapshotShapeKey(opts);
+    const diffable =
+      delivery === "diff" &&
+      previous !== null &&
+      base !== undefined &&
+      previous.shape === shape &&
+      base.documentId === registry.documentId() &&
+      base.revision === previous.snapshot.revision;
+    if (!diffable) return captureFull(opts);
+
+    // Diffs carry no page text unless asked for; full snapshots keep it (read it via browser_snapshot).
+    const next = takeSnapshot(doc, registry, { ...opts, includeText: opts.includeText === true });
+    lastSnapshot = { snapshot: next, shape };
+    const diff = diffSnapshots(previous.snapshot, next);
+    if (isDiffWorthSending(diff, previous.snapshot, next)) {
+      if (next.text !== undefined) diff.text = next.text;
+      return diff;
+    }
+    if (opts.includeText !== false && next.text === undefined) next.text = snapshotPageText(doc);
+    return next;
+  };
+
   type ResolveResult =
     | { ok: true; element: Element; locatorsTried: Locator[] }
     | { ok: false; failure: BatchFailure };
@@ -405,7 +459,7 @@ export function createLiveActor(doc: Document, options: LiveActorOptions = {}): 
   return {
     snapshot(opts?: SnapshotOptions): PageSnapshot {
       dismissBannerHandoff();
-      return takeSnapshot(doc, registry, opts);
+      return captureFull(opts);
     },
 
     setLocale(nextLocale: Locale): void {
@@ -904,7 +958,11 @@ export function createLiveActor(doc: Document, options: LiveActorOptions = {}): 
 
         const result: BatchSuccess = { ok: true, completedSteps, recordedSteps };
         if (snapshotAfter) {
-          result.snapshot = takeSnapshot(doc, registry);
+          result.snapshot = captureAfterBatch(
+            runOptions.snapshotAfter === "full" ? "full" : "diff",
+            runOptions.snapshotOptions,
+            runOptions.snapshotBase,
+          );
         }
         return result;
       } finally {
@@ -919,6 +977,7 @@ export function createLiveActor(doc: Document, options: LiveActorOptions = {}): 
       cancelActiveSettles();
       overlay.destroy();
       registry.clear();
+      lastSnapshot = null;
     },
   };
 }

@@ -365,3 +365,29 @@ describe("LocaleSchema and UserConfigSchema", () => {
     expect(LiveProgressMessageSchema.safeParse({ ...ok, type: "tabpilot:live-event" }).success).toBe(false);
   });
 });
+
+describe("snapshot options and snapshotAfter (S6, S7)", () => {
+  const actions = [{ op: "click", ref: "e1" }];
+
+  it("accepts true, false, 'diff' and 'full' for snapshotAfter and rejects anything else", () => {
+    for (const snapshotAfter of [true, false, "diff", "full"]) {
+      expect(BrowserCommandSchema.safeParse({ action: "act", actions, snapshotAfter }).success).toBe(true);
+    }
+    for (const snapshotAfter of ["none", "FULL", 1, null]) {
+      expect(BrowserCommandSchema.safeParse({ action: "act", actions, snapshotAfter }).success).toBe(false);
+    }
+  });
+
+  it("accepts the snapshot shaping options on snapshot and act", () => {
+    const shape = { maxElements: 300, includeText: true, includeBbox: true, interactiveOnly: false, mode: "full" };
+    expect(BrowserCommandSchema.parse({ action: "snapshot", ...shape })).toEqual({ action: "snapshot", ...shape });
+    expect(BrowserCommandSchema.parse({ action: "act", actions, ...shape })).toEqual({ action: "act", actions, ...shape });
+  });
+
+  it("rejects an unknown mode, out-of-range maxElements on act and non-boolean flags", () => {
+    expect(BrowserCommandSchema.safeParse({ action: "snapshot", mode: "verbose" }).success).toBe(false);
+    expect(BrowserCommandSchema.safeParse({ action: "act", actions, maxElements: 301 }).success).toBe(false);
+    expect(BrowserCommandSchema.safeParse({ action: "snapshot", includeBbox: "yes" }).success).toBe(false);
+    expect(BrowserCommandSchema.safeParse({ action: "snapshot", interactiveOnly: 0 }).success).toBe(false);
+  });
+});

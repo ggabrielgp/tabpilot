@@ -32,6 +32,7 @@ function installFakeBrowser(options: FakeBrowserOptions = {}) {
   const messages = new Set<Listener>();
   const executed: Executed[] = [];
   const actMessages: LiveAction[][] = [];
+  const snapshotMessages: Array<Record<string, unknown>> = [];
   let docId = 0;
   let scriptDocId = -1;
 
@@ -57,6 +58,7 @@ function installFakeBrowser(options: FakeBrowserOptions = {}) {
     }
     if (msg.action === "snapshot") {
       if (scriptDocId !== docId) throw new Error(DISCONNECT);
+      snapshotMessages.push(msg);
       return { untrustedPageData: true, url: tab.url, title: tab.title, elements: [], elementCount: 0, truncated: false };
     }
     if (msg.action !== "act") return { ok: true };
@@ -122,7 +124,7 @@ function installFakeBrowser(options: FakeBrowserOptions = {}) {
     },
   };
   vi.stubGlobal("browser", fake);
-  return { tab, executed, actMessages, listenerCount: () => messages.size + updated.size };
+  return { tab, executed, actMessages, snapshotMessages, listenerCount: () => messages.size + updated.size };
 }
 
 async function openShop() {
@@ -171,6 +173,22 @@ describe("firefox adapter + agent space: navigation inside a browser_act batch (
 
     expect(fake.executed).toEqual([{ op: "click", url: START_URL }]);
     expect(res).toMatchObject({ ok: true, result: { url: NEXT_URL, completedSteps: 1, snapshot: { url: NEXT_URL } } });
+  });
+
+  it("snapshots the new page in full with the requested snapshot options after a navigating click (S6, S7)", async () => {
+    const fake = installFakeBrowser();
+    const space = await openShop();
+
+    await space.execute({
+      action: "act",
+      actions: [{ op: "click", ref: "go" }],
+      includeBbox: true,
+      interactiveOnly: false,
+    });
+
+    expect(fake.snapshotMessages).toEqual([
+      { type: "tabpilot:live", action: "snapshot", includeBbox: true, interactiveOnly: false },
+    ]);
   });
 
   it("does not claim the trailing actions ran when the new page never finishes loading", async () => {

@@ -4,6 +4,7 @@ import {
   type BridgeError,
   type BrowserCommand,
   type LiveAction,
+  type SnapshotAfter,
   type Step,
   type UserConfig,
   type UserConfigInput,
@@ -13,6 +14,8 @@ import type { BatchResult, HumanWaitResult } from "./live-actor.js";
 import { DEFAULT_PILL_CORNER, normalizePillCorner, type PillCorner } from "./live-overlay.js";
 import type { PendingBrowserPrompt, PermissionBridgeEvent } from "./permission-watcher.js";
 import type { RunOutcome } from "./run.js";
+import type { SnapshotOptions } from "./live-snapshot.js";
+import { pickSnapshotOptions, type SnapshotBaseRef } from "./snapshot-diff.js";
 
 /**
  * Pure Agent Space tab/window coordinator (S1, S3, S4).
@@ -36,17 +39,19 @@ export interface AgentTabInfo {
 
 export type LiveContentMessage =
   | { type: "tabpilot:live"; action: "ping" }
-  | { type: "tabpilot:live"; action: "snapshot"; maxElements?: number; includeText?: boolean }
-  | {
+  | ({ type: "tabpilot:live"; action: "snapshot" } & SnapshotOptions)
+  | ({
       type: "tabpilot:live";
       action: "act";
       actions: LiveAction[];
       visual?: boolean;
-      snapshotAfter?: boolean;
+      snapshotAfter?: SnapshotAfter;
+      /** The last snapshot delivered to the agent for this tab; lets the page answer with a diff (S6). */
+      snapshotBase?: SnapshotBaseRef;
       locale?: Locale;
       /** Set by the browser adapter so the content script can report progress before a navigation unloads it. */
       progressId?: string;
-    }
+    } & SnapshotOptions)
   | { type: "tabpilot:live"; action: "pause" }
   | { type: "tabpilot:live"; action: "set_standby"; text?: string; locale?: Locale }
   | { type: "tabpilot:live"; action: "hide_overlay" }
@@ -193,7 +198,27 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
     return last;
   };
 
+  /**
+   * The snapshot revision the agent last received per tab (S6). Lets `act` ask the page for a diff
+   * against it; the page falls back to a full snapshot when it no longer matches (new document,
+   * different options, an intermediate snapshot).
+   */
+  const deliveredSnapshots = new Map<number, SnapshotBaseRef>();
+
+  /** Records which snapshot the agent now holds and strips the internal document id from it. */
+  const deliverSnapshot = (tabId: number, snapshot: unknown): unknown => {
+    if (!snapshot || typeof snapshot !== "object") return snapshot;
+    const { documentId, ...visible } = snapshot as Record<string, unknown>;
+    if (typeof documentId === "string" && typeof visible.revision === "number") {
+      deliveredSnapshots.set(tabId, { documentId, revision: visible.revision });
+    } else {
+      deliveredSnapshots.delete(tabId);
+    }
+    return documentId === undefined ? snapshot : visible;
+  };
+
   const removeOwnedTab = (tabId: number) => {
+    deliveredSnapshots.delete(tabId);
     if (!ownedTabs.delete(tabId)) return;
     runningTabIds.delete(tabId);
     traces.delete(tabId);
@@ -376,6 +401,7 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
             tab = await adapter.openTab(command.url);
           }
 
+          deliveredSnapshots.delete(tab.tabId);
           ownedTabs.add(tab.tabId);
           activeTabId = tab.tabId;
           if (tab.windowId !== undefined) windowId = tab.windowId;
@@ -493,14 +519,13 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
           const msg: LiveContentMessage = {
             type: "tabpilot:live",
             action: "snapshot",
-            ...(command.maxElements !== undefined ? { maxElements: command.maxElements } : {}),
-            ...(command.includeText !== undefined ? { includeText: command.includeText } : {}),
+            ...pickSnapshotOptions(command),
           };
           const snapshot = await adapter.sendLiveMessage(resolved.tabId, msg);
           if (snapshot === undefined) {
             return failure("step_failed", "The page did not respond to snapshot request.");
           }
-          return { ok: true, result: snapshot };
+          return { ok: true, result: deliverSnapshot(resolved.tabId, snapshot) };
         } catch (err) {
           return failure("step_failed", `Failed to capture snapshot: ${errorMessage(err)}`);
         }
@@ -553,16 +578,19 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
 
             if (remaining.length === 0) {
               if (command.snapshotAfter !== false) {
+                // Reached after navigation: a new document has no base, so this is always a full snapshot.
                 await adapter.injectLiveScript(resolved.tabId);
                 lastSnapshot = await adapter.sendLiveMessage(resolved.tabId, {
                   type: "tabpilot:live",
                   action: "snapshot",
+                  ...pickSnapshotOptions(command),
                 });
               }
               break;
             }
 
             await adapter.injectLiveScript(resolved.tabId);
+            const base = command.snapshotAfter === "full" ? undefined : deliveredSnapshots.get(resolved.tabId);
             const reply = (await adapter.sendLiveMessage(resolved.tabId, {
               type: "tabpilot:live",
               action: "act",
@@ -570,6 +598,8 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
               locale: config.locale,
               ...(effectiveVisual !== undefined ? { visual: effectiveVisual } : {}),
               ...(command.snapshotAfter !== undefined ? { snapshotAfter: command.snapshotAfter } : {}),
+              ...pickSnapshotOptions(command),
+              ...(base !== undefined ? { snapshotBase: base } : {}),
             })) as BatchResult | undefined;
 
             if (!reply || typeof reply !== "object") {
@@ -647,7 +677,7 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
             completedSteps: completedOffset,
           };
           if (lastSnapshot !== undefined) {
-            result.snapshot = lastSnapshot;
+            result.snapshot = deliverSnapshot(resolved.tabId, lastSnapshot);
           }
           return { ok: true, result };
         } catch (err) {

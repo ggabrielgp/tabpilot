@@ -283,6 +283,7 @@ describe("createAgentSpace", () => {
             completedSteps: msg.actions.length,
             snapshot: {
               untrustedPageData: true,
+              revision: 1,
               url: tabs.get(10)!.url,
               title: tabs.get(10)!.title,
               elements: [],
@@ -317,6 +318,7 @@ describe("createAgentSpace", () => {
         completedSteps: 3,
         snapshot: {
           untrustedPageData: true,
+          revision: 1,
           url: "https://example.com/step2",
           title: "Title for https://example.com/step2",
           elements: [],
@@ -1400,5 +1402,136 @@ describe("createAgentSpace", () => {
           "A click or key press navigated the page but the remaining actions could not be resumed: timeout. Confirmed completed: 1 of 2 actions; the rest did not run.",
       },
     });
+  });
+});
+
+describe("snapshot revisions in the Agent Space (S6, S7)", () => {
+  const fullSnap = (revision: number, documentId = "docA") => ({
+    untrustedPageData: true,
+    revision,
+    documentId,
+    url: "https://example.com/",
+    title: "T",
+    elementCount: 1,
+    elements: [{ ref: "e1", role: "button", name: "Go" }],
+  });
+  const diffSnap = (baseRevision: number, revision: number, documentId = "docA") => ({
+    untrustedPageData: true,
+    kind: "diff",
+    documentId,
+    baseRevision,
+    revision,
+    elementCount: 1,
+    changed: [{ ref: "e1", name: "Done" }],
+  });
+
+  function setup() {
+    let revision = 0;
+    const actMessages: Array<Extract<LiveContentMessage, { action: "act" }>> = [];
+    const harness = createFakeAdapter({
+      onLiveMessage(_tabId, msg) {
+        if (msg.action === "snapshot") return fullSnap(++revision);
+        if (msg.action === "act") {
+          actMessages.push(msg);
+          const base = msg.snapshotBase;
+          const reply =
+            msg.snapshotAfter === "full" || !base || base.revision !== revision
+              ? fullSnap(++revision)
+              : diffSnap(revision, ++revision);
+          return { ok: true, completedSteps: msg.actions.length, snapshot: reply };
+        }
+        return { ok: true };
+      },
+    });
+    return { ...harness, actMessages };
+  }
+
+  it("sends the last delivered revision as the base of the next act and hides the document id from the agent", async () => {
+    const { adapter, actMessages } = setup();
+    const space = createAgentSpace(adapter);
+    await space.execute({ action: "open", url: "https://example.com/" });
+
+    const act: BrowserCommand = { action: "act", actions: [{ op: "click", ref: "e1" }] };
+    const first = await space.execute(act);
+    expect(actMessages[0]).not.toHaveProperty("snapshotBase");
+    expect(first).toMatchObject({ ok: true, result: { snapshot: { revision: 1, elements: [{ ref: "e1" }] } } });
+    expect(JSON.stringify(first)).not.toContain("documentId");
+
+    const second = await space.execute(act);
+    expect(actMessages[1]!.snapshotBase).toEqual({ documentId: "docA", revision: 1 });
+    expect(second).toMatchObject({
+      ok: true,
+      result: { snapshot: { kind: "diff", baseRevision: 1, revision: 2, changed: [{ ref: "e1", name: "Done" }] } },
+    });
+    expect(JSON.stringify(second)).not.toContain("documentId");
+
+    // The diff became the new base.
+    await space.execute(act);
+    expect(actMessages[2]!.snapshotBase).toEqual({ documentId: "docA", revision: 2 });
+  });
+
+  it("uses an explicit browser_snapshot as the new base", async () => {
+    const { adapter, actMessages } = setup();
+    const space = createAgentSpace(adapter);
+    await space.execute({ action: "open", url: "https://example.com/" });
+
+    const snap = await space.execute({ action: "snapshot" });
+    expect(snap).toMatchObject({ ok: true, result: { revision: 1 } });
+    expect(JSON.stringify(snap)).not.toContain("documentId");
+
+    await space.execute({ action: "act", actions: [{ op: "click", ref: "e1" }] });
+    expect(actMessages[0]!.snapshotBase).toEqual({ documentId: "docA", revision: 1 });
+  });
+
+  it("sends no base for snapshotAfter 'full' and forwards snapshot options", async () => {
+    const { adapter, actMessages } = setup();
+    const space = createAgentSpace(adapter);
+    await space.execute({ action: "open", url: "https://example.com/" });
+    await space.execute({ action: "snapshot", mode: "full" });
+
+    await space.execute({
+      action: "act",
+      actions: [{ op: "click", ref: "e1" }],
+      snapshotAfter: "full",
+      includeBbox: true,
+      interactiveOnly: false,
+      includeText: false,
+    });
+    expect(actMessages[0]).toMatchObject({
+      snapshotAfter: "full",
+      includeBbox: true,
+      interactiveOnly: false,
+      includeText: false,
+    });
+    expect(actMessages[0]).not.toHaveProperty("snapshotBase");
+  });
+
+  it("forgets the base when the tab is reopened or closed", async () => {
+    const { adapter, actMessages } = setup();
+    const space = createAgentSpace(adapter);
+    await space.execute({ action: "open", url: "https://example.com/" });
+    await space.execute({ action: "snapshot" });
+
+    await space.execute({ action: "open", url: "https://example.com/other", newTab: false });
+    await space.execute({ action: "act", actions: [{ op: "click", ref: "e1" }] });
+    expect(actMessages[0]).not.toHaveProperty("snapshotBase");
+  });
+
+  it("does not record a base when the page snapshot carries no revision", async () => {
+    const actMessages: Array<Extract<LiveContentMessage, { action: "act" }>> = [];
+    const { adapter } = createFakeAdapter({
+      onLiveMessage(_tabId, msg) {
+        if (msg.action === "act") {
+          actMessages.push(msg);
+          return { ok: true, completedSteps: 1, snapshot: { untrustedPageData: true, elements: [] } };
+        }
+        return { ok: true };
+      },
+    });
+    const space = createAgentSpace(adapter);
+    await space.execute({ action: "open", url: "https://example.com/" });
+    await space.execute({ action: "act", actions: [{ op: "click", ref: "e1" }] });
+    await space.execute({ action: "act", actions: [{ op: "click", ref: "e1" }] });
+    expect(actMessages[1]).not.toHaveProperty("snapshotBase");
   });
 });

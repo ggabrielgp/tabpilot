@@ -107,6 +107,26 @@ export const LiveActionSchema = z
     }
   });
 
+/**
+ * Options that shape a snapshot (browser_snapshot, and the snapshot browser_act returns).
+ * Compact is the default: interactive elements only, no bbox, empty fields omitted.
+ * `mode: "full"` (or `includeBbox: true` with `interactiveOnly: false`) restores the verbose output.
+ */
+const SnapshotShapeFields = {
+  maxElements: z.int().min(1).max(300).optional(),
+  includeText: z.boolean().optional(),
+  includeBbox: z.boolean().optional(),
+  interactiveOnly: z.boolean().optional(),
+  mode: z.enum(["compact", "full"]).optional(),
+};
+
+/**
+ * What browser_act returns after the batch: `true`/`"diff"` (default) a diff against the last
+ * snapshot the agent received when one applies (full otherwise), `"full"` always a full
+ * snapshot, `false` no snapshot.
+ */
+export const SnapshotAfterSchema = z.union([z.boolean(), z.enum(["diff", "full"])]);
+
 export const BrowserCommandSchema = z.discriminatedUnion("action", [
   z.strictObject({
     action: z.literal("open"),
@@ -128,15 +148,15 @@ export const BrowserCommandSchema = z.discriminatedUnion("action", [
   z.strictObject({
     action: z.literal("snapshot"),
     tabId: z.int().positive().optional(),
-    maxElements: z.int().min(1).max(300).optional(),
-    includeText: z.boolean().optional(),
+    ...SnapshotShapeFields,
   }),
   z.strictObject({
     action: z.literal("act"),
     tabId: z.int().positive().optional(),
     actions: z.array(LiveActionSchema).min(1).max(20),
     visual: z.boolean().optional(),
-    snapshotAfter: z.boolean().optional(),
+    snapshotAfter: SnapshotAfterSchema.optional(),
+    ...SnapshotShapeFields,
   }),
   z.strictObject({
     action: z.literal("screenshot"),
@@ -196,6 +216,7 @@ export const UserConfigSchema = z.strictObject({
   autoLearnRecipes: z.boolean().default(true),
 });
 
+export type SnapshotAfter = z.infer<typeof SnapshotAfterSchema>;
 export type LiveRef = z.infer<typeof LiveRefSchema>;
 export type LiveAction = z.infer<typeof LiveActionSchema>;
 export type LiveProgressMessage = z.infer<typeof LiveProgressMessageSchema>;
