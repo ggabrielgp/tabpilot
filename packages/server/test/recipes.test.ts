@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { chmod, lstat, mkdir, readdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import path from "node:path";
 import {
   COLD_AUTO_TTL_MS,
@@ -17,7 +17,16 @@ import {
   recordRecipeSuccess,
   saveRecipe,
 } from "../src/recipes.js";
-import { checkPrivateDir, dataHome, isPipePath, recipesDir, socketPath, UnsafeSocketDirError } from "../src/paths.js";
+import {
+  checkPrivateDir,
+  dataHome,
+  isPipePath,
+  isTabPilotPipeName,
+  newPipeName,
+  recipesDir,
+  socketPath,
+  UnsafeSocketDirError,
+} from "../src/paths.js";
 import { echoRecipe, isWindows, symlinksAvailable, tempDirs, writeRecipe } from "./helpers.js";
 
 let dirs: Awaited<ReturnType<typeof tempDirs>>;
@@ -58,9 +67,17 @@ describe("paths (Windows flavor, platform injected so it runs everywhere)", () =
     expect(recipesDir({ LOCALAPPDATA: local }, "win32")).toBe(String.raw`C:\Users\Ana\AppData\Local\tabpilot\recipes`);
   });
 
-  it("lets XDG_DATA_HOME override and falls back to %USERPROFILE%\\AppData\\Local", () => {
-    expect(recipesDir({ LOCALAPPDATA: local, XDG_DATA_HOME: String.raw`D:\data` }, "win32")).toBe(String.raw`D:\data\tabpilot\recipes`);
+  it("falls back to %USERPROFILE%\\AppData\\Local", () => {
     expect(dataHome({ USERPROFILE: String.raw`C:\Users\Ana` }, "win32")).toBe(local);
+  });
+
+  // The Firefox-launched host never sees a shell's XDG_DATA_HOME, so honouring it for an MCP server
+  // started from Git Bash would make the two processes disagree about where the data lives.
+  it("ignores XDG_DATA_HOME so every process of one user agrees on the data dir", () => {
+    const env = { LOCALAPPDATA: local, XDG_DATA_HOME: String.raw`D:\data` };
+    expect(dataHome(env, "win32")).toBe(local);
+    expect(recipesDir(env, "win32")).toBe(String.raw`C:\Users\Ana\AppData\Local\tabpilot\recipes`);
+    expect(dataHome({ USERPROFILE: String.raw`C:\Users\Ana`, XDG_DATA_HOME: String.raw`D:\data` }, "win32")).toBe(local);
   });
 
   it("refuses a missing or relative LOCALAPPDATA", () => {
@@ -68,25 +85,33 @@ describe("paths (Windows flavor, platform injected so it runs everywhere)", () =
     expect(() => dataHome({ LOCALAPPDATA: String.raw`AppData\Local` }, "win32")).toThrow("must be an absolute path");
   });
 
-  it("uses a per-user named pipe that is never a filesystem path", () => {
-    const pipe = socketPath({}, "win32", { username: "Ana" });
-    expect(pipe).toBe(String.raw`\\.\pipe\tabpilot-ana`);
-    expect(isPipePath(pipe)).toBe(true);
+  it("locates the bridge through an endpoint file in the per-user data dir, not a predictable pipe name", () => {
+    const endpoint = socketPath({ LOCALAPPDATA: local }, "win32");
+    expect(endpoint).toBe(String.raw`C:\Users\Ana\AppData\Local\tabpilot\run\endpoint`);
+    expect(isPipePath(endpoint)).toBe(false);
+    expect(isPipePath(String.raw`\\.\pipe\tabpilot-x`)).toBe(true);
     expect(isPipePath("/run/user/1000/tabpilot/host.sock")).toBe(false);
+    expect(() => socketPath({}, "win32")).toThrow("LOCALAPPDATA is not set");
   });
 
-  it("restricts the pipe name to safe characters and keeps distinct users distinct", () => {
-    const safe = /^\\\\\.\\pipe\\tabpilot-[a-z0-9._-]+$/;
-    const a = socketPath({}, "win32", { username: "Ana Pérez" });
-    const b = socketPath({}, "win32", { username: "Ana_P_rez" }); // sanitizes to the same stem as `a`
-    expect(a).toMatch(safe);
-    expect(b).toBe(String.raw`\\.\pipe\tabpilot-ana_p_rez`);
+  it("generates an unpredictable named pipe per host start", () => {
+    const a = newPipeName();
+    const b = newPipeName();
+    expect(a).toMatch(/^\\\\\.\\pipe\\tabpilot-[0-9a-f]{32}$/);
+    expect(isPipePath(a)).toBe(true);
+    expect(isTabPilotPipeName(a)).toBe(true);
     expect(a).not.toBe(b);
-    expect(socketPath({}, "win32", { username: String.raw`x\..\y` })).toMatch(safe);
   });
 
-  it("derives the pipe from the real account name by default", () => {
-    expect(isPipePath(socketPath({}, "win32"))).toBe(true);
+  it.each([
+    String.raw`\\.\pipe\tabpilot-ana`, // the old predictable per-user name
+    String.raw`\\.\pipe\other-0123456789abcdef0123456789abcdef`,
+    String.raw`\\.\pipe\tabpilot-0123456789abcdef0123456789abcdef\..\x`,
+    String.raw`\\server\pipe\tabpilot-0123456789abcdef0123456789abcdef`,
+    "C:\\tabpilot-0123456789abcdef0123456789abcdef",
+    "",
+  ])("only accepts TabPilot's own random pipe names (%j)", (candidate) => {
+    expect(isTabPilotPipeName(candidate)).toBe(false);
   });
 });
 
@@ -202,6 +227,22 @@ describe("openRegularFile", () => {
   it.skipIf(!symlinksAvailable)("refuses a dangling symlink through the lstat-based (win32) path", async () => {
     await symlink(path.join(dirs.root, "nowhere.json"), path.join(dirs.root, "dangling.json"));
     await expect(openRegularFile(path.join(dirs.root, "dangling.json"), "win32")).rejects.toBeInstanceOf(NotRegularFileError);
+  });
+
+  // Directory junctions need no privileges (unlike symlinks), so this runs on every Windows machine.
+  it.skipIf(!isWindows)("refuses a directory junction named like a file", async () => {
+    const target = path.join(dirs.root, "junction-target");
+    const junction = path.join(dirs.root, "j.json");
+    await mkdir(target);
+    await writeFile(path.join(target, "inside.txt"), "secret");
+    const made = spawnSync("cmd.exe", ["/d", "/s", "/c", `"mklink /J "${junction}" "${target}""`], {
+      windowsVerbatimArguments: true,
+      encoding: "utf8",
+    });
+    expect(made.status, made.stdout + made.stderr).toBe(0);
+    expect((await lstat(junction)).isDirectory() || (await lstat(junction)).isSymbolicLink()).toBe(true);
+    await expect(openRegularFile(junction)).rejects.toBeInstanceOf(NotRegularFileError);
+    await expect(openRegularFile(junction, "win32")).rejects.toBeInstanceOf(NotRegularFileError);
   });
 
   it("opens a regular file through the lstat-based (win32) path", async () => {

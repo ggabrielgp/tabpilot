@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { dataHome } from "../src/paths.js";
 import {
   createRegExeClient,
   installHost,
@@ -102,7 +104,9 @@ describe("installHost on Windows", () => {
       registryKey: "HKCU\\Software\\Mozilla\\NativeMessagingHosts\\tabpilot",
     });
     expect(mem.text(WIN_LIB)).toBe("// host bundle v1\n");
-    expect(mem.text(WIN_LAUNCHER)).toBe(`@echo off\r\n"${WIN_NODE}" "${WIN_LIB}" %*\r\n`);
+    // The host is referenced relative to the launcher (bin\ -> ..\lib\), so the launcher never embeds
+    // the data directory, which may contain characters cmd.exe cannot read from a UTF-8 file.
+    expect(mem.text(WIN_LAUNCHER)).toBe(`@echo off\r\n"${WIN_NODE}" "%~dp0..\\lib\\tabpilot-host.mjs" %*\r\n`);
     expect(mem.files.get(WIN_LAUNCHER)?.mode).toBeUndefined();
     expect(JSON.parse(mem.text(manifest)!)).toEqual({
       name: "tabpilot",
@@ -164,11 +168,53 @@ describe("installHost on Windows", () => {
     expect(reg.calls).toEqual([]);
   });
 
+  it("keeps a non-ASCII profile path out of the launcher and leaves an ASCII launcher pure ASCII", async () => {
+    const localAppData = "C:\\Users\\José\\AppData\\Local";
+    const { mem, base } = winSetup();
+    const result = await installHost({
+      ...base,
+      env: { LOCALAPPDATA: localAppData },
+      nodePath: WIN_NODE,
+      hostScript: WIN_HOST_SRC,
+    });
+    expect(result.launcher).toBe(`${localAppData}\\tabpilot\\bin\\tabpilot-host.cmd`);
+    const launcher = mem.text(result.launcher)!;
+    expect(launcher).not.toContain("Jos");
+    expect(launcher).toMatch(/^[\x00-\x7f]*$/);
+    expect(launcher).not.toContain("chcp");
+  });
+
+  it("switches cmd to UTF-8 before a Node path that is not ASCII", async () => {
+    const nodePath = "C:\\Users\\José\\nvm\\node.exe";
+    const { mem, base } = winSetup();
+    const result = await installHost({ ...base, nodePath, hostScript: WIN_HOST_SRC });
+    expect(mem.text(result.launcher)).toBe(
+      `@echo off\r\nchcp 65001 >nul 2>nul\r\n"${nodePath}" "%~dp0..\\lib\\tabpilot-host.mjs" %*\r\n`,
+    );
+  });
+
   it("refuses a data directory containing cmd metacharacters", async () => {
     const { base } = winSetup();
     await expect(
       installHost({ ...base, env: { LOCALAPPDATA: "C:\\100%\\Local" }, nodePath: WIN_NODE, hostScript: WIN_HOST_SRC }),
     ).rejects.toThrow("unsupported character");
+  });
+
+  // paths.ts dataHome ignores XDG_DATA_HOME on Windows, and the installer must agree with it: the
+  // server (launched by the agent, maybe from a shell with XDG set) and the Firefox-launched host
+  // read the same recipes and config the installer prepared.
+  it.each<[string, Record<string, string>]>([
+    ["LOCALAPPDATA", { LOCALAPPDATA: "C:\\Users\\Ana\\AppData\\Local" }],
+    ["LOCALAPPDATA with XDG_DATA_HOME set", { LOCALAPPDATA: "C:\\Users\\Ana\\AppData\\Local", XDG_DATA_HOME: "D:\\xdg" }],
+    ["USERPROFILE fallback with XDG_DATA_HOME set", { USERPROFILE: "C:\\Users\\Ana", XDG_DATA_HOME: "D:\\xdg" }],
+  ])("installs into the same data dir as the server's dataHome (%s)", async (_label, env) => {
+    const { mem, base } = winSetup();
+    const result = await installHost({ ...base, env, nodePath: WIN_NODE, hostScript: WIN_HOST_SRC });
+    const expected = `${dataHome(env, "win32")}\\tabpilot`;
+    expect(expected).toBe(`${WIN_DATA}`);
+    expect(result.hostScript).toBe(`${expected}\\lib\\tabpilot-host.mjs`);
+    expect(mem.files.has(result.launcher)).toBe(true);
+    expect(result.launcher).toBe(`${expected}\\bin\\tabpilot-host.cmd`);
   });
 
   it("requires LOCALAPPDATA to be set and absolute", async () => {
@@ -300,18 +346,127 @@ describe("reg.exe registry client", () => {
     await expect(createRegExeClient({ env, run }).setDefault("Software\\X", "v")).rejects.toThrow(/Access is denied/);
   });
 
-  it("reads the default value from reg query output", async () => {
-    const stdout = "\r\nHKEY_CURRENT_USER\\Software\\X\\tabpilot\r\n    (Default)    REG_SZ    C:\\Users\\A B\\m.json\r\n\r\n";
-    const { calls, run } = recorder([{ code: 0, stdout }]);
-    await expect(createRegExeClient({ env, run }).getDefault("Software\\X\\tabpilot")).resolves.toBe(
-      "C:\\Users\\A B\\m.json",
-    );
-    expect(calls[0]).toEqual({ file: reg, args: ["query", "HKCU\\Software\\X\\tabpilot", "/ve"] });
+  // reg.exe query prints in the OEM codepage and localizes "(value not set)", so the client reads the
+  // default through `reg export`, whose output file is UTF-16LE .reg text in every locale.
+  const KEY = "Software\\X\\tabpilot";
+  const regFile = (...sections: Array<[string, string[]]>) =>
+    [
+      "Windows Registry Editor Version 5.00",
+      "",
+      ...sections.flatMap(([key, lines]) => [`[HKEY_CURRENT_USER\\${key}]`, ...lines, ""]),
+    ].join("\r\n");
+  /** A reg.exe stand-in: `export` writes `contents` (as UTF-16LE with BOM) to the requested file. */
+  function exporter(contents: string | undefined, other: { code: number; stdout?: string } = { code: 0 }) {
+    const calls: Array<{ file: string; args: string[] }> = [];
+    const run: RegRunner = async (file, args) => {
+      calls.push({ file, args });
+      if (args[0] !== "export") return { code: other.code, stdout: other.stdout ?? "", stderr: "" };
+      if (contents === undefined) return { code: 1, stdout: "", stderr: "ERROR" };
+      await writeFile(args[2]!, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(contents, "utf16le")]));
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    return { calls, run };
+  }
+  const read = (contents: string | undefined, other?: { code: number; stdout?: string }) => {
+    const { calls, run } = exporter(contents, other);
+    return createRegExeClient({ env, run }).getDefault(KEY).then((value) => ({ value, calls }));
+  };
+
+  it("reads the default value through reg export, never through the localized reg query output", async () => {
+    const { value, calls } = await read(regFile([KEY, ['@="C:\\\\Users\\\\A B\\\\m.json"']]));
+    expect(value).toBe("C:\\Users\\A B\\m.json");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.file).toBe(reg);
+    expect(calls[0]!.args.slice(0, 2)).toEqual(["export", `HKCU\\${KEY}`]);
+    expect(calls[0]!.args[2]).toMatch(/\.reg$/);
+    expect(calls[0]!.args[3]).toBe("/y");
+    expect(calls[0]!.args).toHaveLength(4);
+  });
+
+  it("reads a non-ASCII manifest path exactly", async () => {
+    const { value } = await read(regFile([KEY, ['@="C:\\\\Users\\\\José\\\\Locál Ünï\\\\tabpilot\\\\manifests\\\\firefox.json"']]));
+    expect(value).toBe("C:\\Users\\José\\Locál Ünï\\tabpilot\\manifests\\firefox.json");
+  });
+
+  it("unescapes quotes in the value", async () => {
+    expect((await read(regFile([KEY, ['@="say \\"hi\\" \\\\ done"']]))).value).toBe('say "hi" \\ done');
+  });
+
+  // A key whose default was never set: the old query parser returned the localized placeholder text
+  // ("(valor no establecido)" / "(value not set)") as if it were a path.
+  it.each([
+    ["no values at all", []],
+    ["only named values", ['"other"="C:\\\\x"']],
+    ["a non-string default", ["@=hex(2):43,00,3a,00,00,00"]],
+    ["a dword default", ["@=dword:00000001"]],
+  ])("reads an unset default (%s) as undefined", async (_label, lines) => {
+    expect((await read(regFile([KEY, lines]))).value).toBeUndefined();
+  });
+
+  it("ignores a default value that belongs to a subkey", async () => {
+    const contents = regFile([KEY, ['"other"="x"']], [`${KEY}\\sub`, ['@="C:\\\\sub.json"']]);
+    expect((await read(contents)).value).toBeUndefined();
+  });
+
+  it("does not depend on the console locale: reg query text is never consulted", async () => {
+    for (const stdout of [
+      "\r\nHKEY_CURRENT_USER\\Software\\X\\tabpilot\r\n    (Predeterminado)    REG_SZ    (valor no establecido)\r\n",
+      "\r\nHKEY_CURRENT_USER\\Software\\X\\tabpilot\r\n    (Default)    REG_SZ    (value not set)\r\n",
+    ]) {
+      expect((await read(regFile([KEY, []]), { code: 0, stdout })).value).toBeUndefined();
+    }
   });
 
   it("treats a missing key as absent", async () => {
-    const missing = recorder([{ code: 1, stderr: "ERROR: The system was unable to find the specified registry key" }]);
-    await expect(createRegExeClient({ env, run: missing.run }).getDefault("Software\\X")).resolves.toBeUndefined();
+    expect((await read(undefined)).value).toBeUndefined();
+  });
+
+  it("does not leave the export file behind", async () => {
+    const { calls, run } = exporter(regFile([KEY, ['@="C:\\\\m.json"']]));
+    await createRegExeClient({ env, run }).getDefault(KEY);
+    await expect(stat(calls[0]!.args[2]!)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(stat(path.dirname(calls[0]!.args[2]!))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("uninstall deletes the key only when it points at our (non-ASCII) manifest", async () => {
+    const localAppData = "C:\\Users\\José\\AppData\\Local";
+    const manifest = `${localAppData}\\tabpilot\\manifests\\firefox.json`;
+    const store = new Map<string, string>();
+    const deletes: string[] = [];
+    const run: RegRunner = async (_file, args) => {
+      const key = args[1]!.replace(/^HKCU\\/, "");
+      if (args[0] === "add") {
+        store.set(key, args[args.indexOf("/d") + 1]!);
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (args[0] === "export") {
+        if (!store.has(key)) return { code: 1, stdout: "", stderr: "" };
+        const escaped = store.get(key)!.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+        await writeFile(args[2]!, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(regFile([key, [`@="${escaped}"`]]), "utf16le")]));
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (args[0] === "delete") {
+        deletes.push(key);
+        store.delete(key);
+      }
+      return { code: store.has(key) || args[0] === "delete" ? 0 : 1, stdout: "", stderr: "" };
+    };
+    const registry = createRegExeClient({ env, run });
+    const mem = memoryFs("\\", { [WIN_HOST_SRC]: "// host\n" });
+    const base = { platform: "win32" as const, env: { LOCALAPPDATA: localAppData }, fs: mem.fs, registry };
+    await installHost({ ...base, nodePath: WIN_NODE, hostScript: WIN_HOST_SRC });
+    expect(store.get("Software\\Mozilla\\NativeMessagingHosts\\tabpilot")).toBe(manifest);
+
+    const result = await uninstallHost(base);
+    expect(result.removed).toContain("HKCU\\Software\\Mozilla\\NativeMessagingHosts\\tabpilot");
+    expect(store.size).toBe(0);
+
+    // Somebody else's key stays.
+    store.set("Software\\Mozilla\\NativeMessagingHosts\\tabpilot", "C:\\other\\tabpilot.json");
+    deletes.length = 0;
+    const second = await uninstallHost(base);
+    expect(deletes).toEqual([]);
+    expect(second.kept.join("\n")).toContain("C:\\other\\tabpilot.json");
   });
 
   it("deletes only an existing key", async () => {
@@ -641,7 +796,12 @@ describe("installHost with the real filesystem", () => {
 
     expect(await readFile(result.hostScript, "utf8")).toBe("// host bundle v1\n");
     const launcher = await readFile(result.launcher, "utf8");
-    expect(launcher).toContain(`"${nodePath}" "${result.hostScript}"`);
+    if (process.platform === "win32") {
+      expect(launcher).toContain(String.raw`"%~dp0..\lib\tabpilot-host.mjs"`);
+      expect(launcher).toContain(`"${nodePath}" `);
+    } else {
+      expect(launcher).toContain(`"${nodePath}" "${result.hostScript}"`);
+    }
     expect(JSON.parse(await readFile(result.manifest, "utf8")).path).toBe(result.launcher);
     if (process.platform !== "win32") expect((await stat(result.launcher)).mode & 0o777).toBe(0o755);
     expect(reg.values.size).toBe(process.platform === "win32" ? 1 : 0);
@@ -653,4 +813,76 @@ describe("installHost with the real filesystem", () => {
     }
     expect(reg.values.size).toBe(0);
   });
+});
+
+// --- Windows launcher executed by the real cmd.exe ----------------------------
+
+/** Runs `launcher args...` the way a browser's CreateProcess of cmd.exe would: no shell quoting layer of ours. */
+function runLauncher(launcher: string, args: string[]): Promise<{ args: string[]; script: string }> {
+  const line = `"${launcher}" ${args.map((arg) => `"${arg}"`).join(" ")}`;
+  return new Promise((resolve, reject) => {
+    execFile(
+      "cmd.exe",
+      ["/d", "/s", "/c", `"${line}"`],
+      { windowsVerbatimArguments: true, encoding: "utf8", windowsHide: true },
+      (error, stdout, stderr) => {
+        if (error) return reject(new Error(`launcher failed: ${error.message} | stdout: ${stdout} | stderr: ${stderr}`));
+        try {
+          resolve(JSON.parse(stdout));
+        } catch {
+          reject(new Error(`launcher printed something unexpected: ${JSON.stringify(stdout)} / ${JSON.stringify(stderr)}`));
+        }
+      },
+    );
+  });
+}
+
+// A profile such as C:\Users\José must work: the launcher is a UTF-8 file that cmd.exe reads in the OEM
+// codepage, so it must not embed the data directory, and a non-ASCII Node path needs chcp 65001.
+describe.skipIf(process.platform !== "win32")("the Windows launcher run by the real cmd.exe", () => {
+  let root: string;
+  let localAppData: string;
+  let hostScript: string;
+  beforeEach(async () => {
+    root = await mkdtemp(path.join(tmpdir(), "rmcp-cmd-"));
+    localAppData = path.join(root, "Locál Ünï");
+    await mkdir(localAppData, { recursive: true });
+    hostScript = path.join(root, "stub-host.mjs");
+    await writeFile(hostScript, "console.log(JSON.stringify({ args: process.argv.slice(2), script: process.argv[1] }));\n");
+  });
+  afterEach(() => rm(root, { recursive: true, force: true }));
+
+  it("starts the host from a profile path with non-ASCII characters and forwards the arguments", async () => {
+    const result = await installHost({
+      env: { LOCALAPPDATA: localAppData },
+      registry: fakeRegistry().registry,
+      nodePath: process.execPath,
+      hostScript,
+    });
+    expect(result.launcher).toContain("Locál Ünï");
+
+    const out = await runLauncher(result.launcher, ["chrome-extension://abc/", "x y"]);
+    expect(out.args).toEqual(["chrome-extension://abc/", "x y"]);
+    expect(path.normalize(out.script)).toBe(result.hostScript);
+    expect(JSON.parse(await readFile(result.manifest, "utf8")).path).toBe(result.launcher);
+  });
+
+  it("also works when the Node binary itself lives under a non-ASCII path", async () => {
+    const nodeDir = path.join(localAppData, "nódé");
+    await mkdir(nodeDir);
+    const nodePath = path.join(nodeDir, "node.exe");
+    await copyFile(process.execPath, nodePath);
+
+    const result = await installHost({
+      env: { LOCALAPPDATA: localAppData },
+      registry: fakeRegistry().registry,
+      nodePath,
+      hostScript,
+    });
+    expect(await readFile(result.launcher, "utf8")).toContain("chcp 65001");
+
+    const out = await runLauncher(result.launcher, ["a b"]);
+    expect(out.args).toEqual(["a b"]);
+    expect(path.normalize(out.script)).toBe(result.hostScript);
+  }, 30_000);
 });

@@ -1,6 +1,8 @@
 import { execFile } from "node:child_process";
-import { chmod, copyFile, mkdir, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
+import { dataHome } from "./paths.js";
 
 type Env = Record<string, string | undefined>;
 
@@ -145,17 +147,48 @@ export const execFileRegRunner: RegRunner = (file, args) =>
     });
   });
 
-/** Registry client backed by `%SystemRoot%\System32\reg.exe` (absolute path, never resolved through PATH). */
+/**
+ * The `(Default)` string of the first key in a `reg export` file (UTF-16LE text with a BOM), or undefined
+ * when that key has no string default. Locale-independent: only the `.reg` file syntax is read. Values
+ * of subkeys exported after it are ignored; `\\` and `\"` inside the value are unescaped.
+ */
+function parseRegDefault(file: Buffer, hiveKey: string): string | undefined {
+  const text = (file[0] === 0xff && file[1] === 0xfe ? file.subarray(2) : file).toString("utf16le");
+  let inKey = false;
+  for (const line of text.split(/\r?\n/)) {
+    if (line.startsWith("[")) {
+      if (inKey) return undefined;
+      inKey = line.slice(1, line.lastIndexOf("]")).toLowerCase() === hiveKey.toLowerCase();
+      continue;
+    }
+    if (!inKey) continue;
+    const value = /^@="((?:[^"\\]|\\.)*)"$/.exec(line.trimEnd())?.[1];
+    if (value !== undefined) return value.replace(/\\(.)/g, "$1");
+  }
+  return undefined;
+}
+
+/**
+ * Registry client backed by `%SystemRoot%\System32\reg.exe` (absolute path, never resolved through PATH).
+ * The default value is read with `reg export` into a private temporary directory rather than parsed from
+ * `reg query`, whose output is in the OEM codepage and whose "value not set" text is localized.
+ */
 export function createRegExeClient(
-  { env = process.env, run = execFileRegRunner }: { env?: Env; run?: RegRunner } = {},
+  { env = process.env, run = execFileRegRunner, tempDir = tmpdir() }: { env?: Env; run?: RegRunner; tempDir?: string } = {},
 ): RegistryClient {
   const regExe = path.win32.join(env.SystemRoot || env.windir || "C:\\Windows", "System32", "reg.exe");
   const full = (key: string) => `HKCU\\${key}`;
   return {
     async getDefault(key) {
-      const result = await run(regExe, ["query", full(key), "/ve"]);
-      if (result.code !== 0) return undefined;
-      return /\sREG_SZ\s+(.+?)\r?$/m.exec(result.stdout)?.[1];
+      const directory = await mkdtemp(path.join(tempDir, "tabpilot-reg-"));
+      try {
+        const file = path.join(directory, "key.reg");
+        const result = await run(regExe, ["export", full(key), file, "/y"]);
+        if (result.code !== 0) return undefined;
+        return parseRegDefault(await readFile(file), `HKEY_CURRENT_USER\\${key}`);
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
     },
     async setDefault(key, value) {
       const result = await run(regExe, ["add", full(key), "/ve", "/t", "REG_SZ", "/d", value, "/f"]);
@@ -307,12 +340,7 @@ function assertBrowser(browser: string, platform: InstallPlatform): asserts brow
 function resolveLayout(browser: BrowserTarget, platform: InstallPlatform, env: Env, homeOption: string | undefined): Layout {
   if (platform === "win32") {
     const p = path.win32;
-    const localAppData = env.LOCALAPPDATA;
-    if (!localAppData) throw new Error("LOCALAPPDATA is not set");
-    if (!p.isAbsolute(localAppData)) {
-      throw new Error(`LOCALAPPDATA must be an absolute path, got ${JSON.stringify(localAppData)}`);
-    }
-    const dataDir = p.join(localAppData, "tabpilot");
+    const dataDir = p.join(dataHome(env, platform), "tabpilot");
     return {
       platform,
       p,
@@ -327,9 +355,9 @@ function resolveLayout(browser: BrowserTarget, platform: InstallPlatform, env: E
   const p = path.posix;
   const home = homeOption ?? env.HOME;
   if (!home) throw new Error("HOME is not set");
-  // The data dir stays XDG-style on macOS too: it matches the server's data home (paths.ts), which
-  // keeps recipes and config under `$XDG_DATA_HOME` or `~/.local/share` on every non-Windows OS.
-  const dataDir = p.join(env.XDG_DATA_HOME || p.join(home, ".local", "share"), "tabpilot");
+  // The data dir stays XDG-style on macOS too: it is the server's data home (paths.ts dataHome, shared
+  // so they cannot drift), which keeps recipes and config under `$XDG_DATA_HOME` or `~/.local/share`.
+  const dataDir = p.join(dataHome({ ...env, HOME: home }, platform), "tabpilot");
   const lib = p.join(dataDir, "lib", "tabpilot-host.mjs");
   const launcher = p.join(dataDir, "bin", "tabpilot-host");
   const file = `${HOST_NAME}.json`;
@@ -353,6 +381,23 @@ function assertLauncherSafePath(value: string, layout: Layout): void {
   // Windows: inside "..." cmd still expands %VAR% (and !VAR! when delayed expansion is on).
   const unsafe = layout.platform === "win32" ? /["%!\x00-\x1f]/ : /["$`\\\x00-\x1f]/;
   if (unsafe.test(value)) throw new Error(`unsupported character in path ${JSON.stringify(value)}`);
+}
+
+/**
+ * The Windows `.cmd` launcher. It is a UTF-8 file but cmd.exe reads batch files in the OEM codepage, so
+ * every non-ASCII byte it contains would turn into mojibake. Two consequences:
+ * - The host is referenced relative to the launcher (`%~dp0` is the launcher's own directory, expanded
+ *   by cmd from its Unicode path), so a profile such as `C:\Users\José` never appears in the file.
+ * - The Node path has to appear in the file; when it is not ASCII, `chcp 65001` makes cmd read the rest of
+ *   the file as UTF-8 (verified with the real cmd.exe in install.test.ts). Its output is discarded because
+ *   stdout carries native messages.
+ */
+function windowsLauncher(nodePath: string, layout: Layout): string {
+  const host = layout.p.relative(layout.p.dirname(layout.launcher), layout.lib);
+  const lines = ["@echo off"];
+  if (/[^\x00-\x7f]/.test(nodePath)) lines.push("chcp 65001 >nul 2>nul");
+  lines.push(`"${nodePath}" "%~dp0${host}" %*`, "");
+  return lines.join("\r\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -398,14 +443,14 @@ export async function installHost({
   }
 
   const layout = resolveLayout(browser, os, env, home);
-  for (const p of [nodePath, layout.lib]) assertLauncherSafePath(p, layout);
+  for (const p of [nodePath, layout.lib, layout.launcher]) assertLauncherSafePath(p, layout);
 
   await fs.mkdir(layout.p.dirname(layout.lib));
   await fs.copyFile(hostScript, layout.lib);
 
   await fs.mkdir(layout.p.dirname(layout.launcher));
   if (os === "win32") {
-    await fs.writeFile(layout.launcher, `@echo off\r\n"${nodePath}" "${layout.lib}" %*\r\n`);
+    await fs.writeFile(layout.launcher, windowsLauncher(nodePath, layout));
   } else {
     await fs.writeFile(layout.launcher, `#!/bin/sh\nexec "${nodePath}" "${layout.lib}" "$@"\n`);
     await fs.chmod(layout.launcher, 0o755);

@@ -10,7 +10,8 @@ import {
   type BrowserCommand,
   type RunResponse,
 } from "@tabpilot/shared";
-import { UnsafeSocketDirError, checkPrivateDir } from "./paths.js";
+import { UnsafeSocketDirError, checkPrivateDir, isTabPilotPipeName } from "./paths.js";
+import { openRegularFile } from "./recipes.js";
 
 export const DEFAULT_TIMEOUT_MS = 60_000;
 export const BRIDGE_UNAVAILABLE_MESSAGE = "TabPilot is not running: open Firefox with the TabPilot extension enabled";
@@ -32,6 +33,47 @@ async function unsafeSocketDirProblem(socketPath: string): Promise<string | unde
   return undefined;
 }
 
+/** A pipe name is 41 characters; anything much bigger is not an endpoint file. */
+const MAX_ENDPOINT_FILE_BYTES = 256;
+
+/**
+ * Reads the endpoint file the Windows host publishes: the host's random named pipe name, optionally
+ * followed by one newline. Returns undefined, never throws, when the file is missing, is a symlink or
+ * not a regular file (see `openRegularFile`), or does not hold exactly a TabPilot pipe name, so a
+ * tampered file can never redirect the client to some other pipe.
+ */
+export async function readEndpointFile(file: string): Promise<string | undefined> {
+  let handle;
+  try {
+    handle = await openRegularFile(file);
+  } catch {
+    return undefined;
+  }
+  try {
+    const buffer = Buffer.alloc(MAX_ENDPOINT_FILE_BYTES + 1);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    if (bytesRead > MAX_ENDPOINT_FILE_BYTES) return undefined;
+    const name = buffer.toString("utf8", 0, bytesRead).replace(/\r?\n$/, "");
+    return isTabPilotPipeName(name) ? name : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
+/**
+ * Turns the bridge endpoint locator from `socketPath()` into something to connect to: the socket path
+ * itself on POSIX, the named pipe published in the endpoint file on Windows. Undefined means no host
+ * has published an endpoint, i.e. TabPilot is not running.
+ */
+export async function resolveBridgeEndpoint(
+  endpoint: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<string | undefined> {
+  return platform === "win32" ? readEndpointFile(endpoint) : endpoint;
+}
+
 async function sendBridgeRequest(
   socketPath: string,
   payload: (id: string) => Record<string, unknown>,
@@ -41,9 +83,11 @@ async function sendBridgeRequest(
   const id = randomUUID();
   const problem = await unsafeSocketDirProblem(socketPath);
   if (problem) return { id, ok: false, error: { code: "bridge_unavailable", message: problem } };
+  const target = await resolveBridgeEndpoint(socketPath);
+  if (!target) return { id, ok: false, error: { code: "bridge_unavailable", message: BRIDGE_UNAVAILABLE_MESSAGE } };
   return new Promise((resolve) => {
     let settled = false;
-    const socket = net.connect(socketPath);
+    const socket = net.connect(target);
     const finish = (response: RunResponse) => {
       if (settled) return;
       settled = true;
@@ -81,7 +125,7 @@ async function sendBridgeRequest(
 }
 
 /**
- * Sends one run request to the native host over its local endpoint (Unix socket or Windows named pipe) and waits for
+ * Sends one run request to the native host over its local endpoint (Unix socket, or the Windows named pipe published in the endpoint file) and waits for
  * the matching response. Never throws: failures come back as error responses.
  */
 export function runRecipe(

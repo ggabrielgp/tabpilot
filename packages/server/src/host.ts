@@ -1,4 +1,5 @@
-import { chmod, lstat, mkdir, stat, unlink } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { chmod, lstat, mkdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
@@ -18,22 +19,28 @@ import {
   type NativeRun,
   type RunResponse,
 } from "@tabpilot/shared";
+import { readEndpointFile } from "./bridge-client.js";
 import { ConfigError, loadConfig, saveConfig } from "./config.js";
-import { checkPrivateDir } from "./paths.js";
+import { checkPrivateDir, newPipeName } from "./paths.js";
 import { RecipeLoadError, deleteRecipe, listRecipes, loadRecipe, saveRecipe } from "./recipes.js";
 
 /**
  * The native messaging host. Firefox launches it when the extension calls
  * `connectNative`; it talks to the extension over stdin/stdout and serves MCP
- * servers on a local-only endpoint: a per-user named pipe on Windows, a private
- * Unix socket elsewhere (see odd/tasks/t1-scaffold.md L2 and paths.ts `socketPath`).
+ * servers on a local-only endpoint: a named pipe with a random name on Windows (published in an
+ * endpoint file in the per-user data dir), a private Unix socket elsewhere (see
+ * odd/tasks/t1-scaffold.md L2 and paths.ts `socketPath`).
  */
 export interface HostOptions {
   /** Browser -> host native messages (process.stdin). */
   input: Readable;
   /** Host -> browser native messages (process.stdout). Nothing else may write here. */
   output: Writable;
-  /** Bridge endpoint from `socketPath()`: a Unix socket path, or a `\\\\.\\pipe\\...` name on Windows. */
+  /**
+   * Bridge endpoint locator from `socketPath()`. POSIX: the Unix socket path the host listens on.
+   * Windows: the endpoint file; the host listens on a fresh random named pipe and publishes its name
+   * there (atomically), and removes the file again on close if it still names that pipe.
+   */
   socketPath: string;
   recipesDir: string;
   /** Optional path to user config JSON; defaults to `<dirname(recipesDir)>/config.json`. */
@@ -52,9 +59,16 @@ export async function startHost(options: HostOptions): Promise<Host> {
   const configPath = options.configPath ?? path.join(path.dirname(recipesDir), "config.json");
   const log = options.log ?? ((message: string) => process.stderr.write(`tabpilot-host: ${message}\n`));
 
-  // Named pipes have no file: no directory, mode, stale-file or inode handling on Windows.
+  // Windows: no socket file, directory mode or inode; the host listens on a random pipe and the
+  // endpoint file (`socketPath`) tells clients its name. Elsewhere `socketPath` is the socket itself.
   const isPipe = process.platform === "win32";
-  if (!isPipe) await prepareSocketPath(socketPath);
+  let listenAddress = socketPath;
+  if (isPipe) {
+    await prepareEndpointFile(socketPath);
+    listenAddress = newPipeName();
+  } else {
+    await prepareSocketPath(socketPath);
+  }
 
   let nextId = 0;
   const pending = new Map<string, { socket: net.Socket; clientId: string }>();
@@ -157,21 +171,29 @@ export async function startHost(options: HostOptions): Promise<Host> {
     const onError = (error: NodeJS.ErrnoException) => {
       // On Windows a second listener on a live pipe name fails with EADDRINUSE (the first-instance
       // flag makes the name exclusive); on POSIX this only happens if another host won the race.
-      reject(error.code === "EADDRINUSE" ? new Error(`another TabPilot host is already listening on ${socketPath}`) : error);
+      reject(error.code === "EADDRINUSE" ? new Error(`another TabPilot host is already listening on ${listenAddress}`) : error);
     };
     server.once("error", onError);
-    server.listen(socketPath, () => {
+    server.listen(listenAddress, () => {
       server.off("error", onError);
       resolve();
     });
   });
   let ourInode = 0;
   let ourDevice = 0;
-  if (!isPipe) {
+  if (isPipe) {
+    // Clients find the pipe only through this file, so publish it once the pipe is accepting.
+    try {
+      await publishEndpointFile(socketPath, listenAddress);
+    } catch (error) {
+      server.close();
+      throw error;
+    }
+  } else {
     await chmod(socketPath, 0o600);
     ({ ino: ourInode, dev: ourDevice } = await stat(socketPath));
   }
-  log(`listening on ${socketPath}`);
+  log(isPipe ? `listening on ${listenAddress} (published in ${socketPath})` : `listening on ${socketPath}`);
 
   const HOST_REQUEST_TYPES = new Set(["save_recipe", "list_recipes", "delete_recipe", "get_config", "set_config"]);
 
@@ -334,6 +356,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
   function close(): Promise<void> {
     closing ??= (async () => {
       input.off("data", onNativeData);
+      // Stop advertising the pipe first so new clients see "not running" rather than a closing host.
+      if (isPipe) await removeEndpointFileIfOurs(socketPath, listenAddress);
       for (const [, entry] of pending) {
         send(entry.socket, { id: entry.clientId, ok: false, error: { code: "extension_unavailable", message: "the browser closed the TabPilot native host" } });
       }
@@ -361,6 +385,59 @@ export async function startHost(options: HostOptions): Promise<Host> {
   output.on("error", () => void close());
 
   return { close, closed };
+}
+
+/**
+ * Windows only. Creates the endpoint file's directory (inside the per-user profile, so it inherits
+ * the user-only ACL) and refuses to start when the endpoint file names a live host. A missing,
+ * stale (nothing listens on the named pipe) or unrecognisable file is replaced by `publishEndpointFile`;
+ * anything that is not a regular file (directory, junction, symlink) is never replaced.
+ */
+async function prepareEndpointFile(file: string): Promise<void> {
+  await mkdir(path.dirname(file), { recursive: true });
+  let existing;
+  try {
+    existing = await lstat(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  if (!existing.isFile()) throw new Error(`${file} exists and is not a regular file`);
+
+  const pipe = await readEndpointFile(file);
+  if (pipe && (await isPipeAlive(pipe))) throw new Error(`another TabPilot host is already listening on ${pipe}`);
+}
+
+/** Connects to `pipe` once: true when a host accepts, false when no pipe of that name exists. */
+function isPipeAlive(pipe: string): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    const probe = net.connect(pipe);
+    probe.once("connect", () => {
+      probe.destroy();
+      resolve(true);
+    });
+    probe.once("error", (error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT" || error.code === "ECONNREFUSED") resolve(false);
+      else reject(error);
+    });
+  });
+}
+
+/** Writes `<pipe>\n` to a temporary file next to `file` and renames it into place, so readers never see a partial name. */
+async function publishEndpointFile(file: string, pipe: string): Promise<void> {
+  const temporary = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    await writeFile(temporary, `${pipe}\n`, { flag: "wx" });
+    await rename(temporary, file);
+  } catch (error) {
+    await unlink(temporary).catch(() => {});
+    throw error;
+  }
+}
+
+/** Removes the endpoint file only while it still names our own pipe (a newer host may have replaced it). */
+async function removeEndpointFileIfOurs(file: string, pipe: string): Promise<void> {
+  if ((await readEndpointFile(file)) === pipe) await unlink(file).catch(() => {});
 }
 
 /**

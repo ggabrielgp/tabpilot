@@ -41,7 +41,7 @@ The sidebar stays clean and user-first: **Agent** (live status, 4 persistent set
 | **Transparency & takeover** | Black-box or no live stop | Living aura, persistent cursor, honest **Active / Standby / Waiting** pill, instant **Pause** & **Continue** |
 | **Native permission prompts** | Ignored or timed out | Read-only `world: "MAIN"` observer detects geolocation & notification prompts without spoofing or bypassing them |
 | **Repeated tasks speed** | 15–30 s & 5–10 LLM turns every time | **JIT Auto-Learned Workflows**: `Auto · Query` replays in ~2 s (~0 tokens); `Auto · Form` returns a guided Agent Space playbook |
-| **Security & privacy** | Cloud relays or raw DOM leaks | 100% local (`0600` Unix socket), password refusal, prompt-injection visibility firewall, zero hardcoded PII in auto-learned flows |
+| **Security & privacy** | Cloud relays or raw DOM leaks | 100% local (private per-user Unix socket, or an unguessably named pipe on Windows), password refusal, prompt-injection visibility firewall, zero hardcoded PII in auto-learned flows |
 
 ---
 
@@ -68,7 +68,7 @@ The sidebar stays clean and user-first: **Agent** (live status, 4 persistent set
 ```mermaid
 flowchart LR
   AI["AI Agent (Claude / Pi / Cursor)"] -->|MCP over stdio| MCP["MCP Server (tabpilot-mcp)"]
-  MCP -->|Unix socket 0600| HOST["Native Host (tabpilot-host)"]
+  MCP -->|"Private Unix socket or Windows named pipe"| HOST["Native Host (tabpilot-host)"]
   MCP -->|Reads learned flows| STORE[("~/.local/share/tabpilot\nconfig.json & recipes/")]
   HOST -->|Saves config & recipes| STORE
   HOST <-->|Native Messaging JSON| BG["Extension Background (MV3)"]
@@ -82,7 +82,9 @@ flowchart LR
 
 All state stays strictly on your machine:
 - Config & learned workflows: `~/.local/share/tabpilot/` (`0700` dir, `0600` files, atomic writes, symlinks refused).
-- IPC bridge: `$XDG_RUNTIME_DIR/tabpilot/host.sock` (`0600` private per-user Unix socket, no TCP port opened).
+- IPC bridge between the MCP server and the native host (local only, no TCP port opened):
+  - **Linux / macOS:** a Unix socket, `$XDG_RUNTIME_DIR/tabpilot/host.sock` when `XDG_RUNTIME_DIR` is set (typical on Linux). Without it (macOS, minimal Linux) the host falls back to a private per-user directory, `$TMPDIR/tabpilot-<uid>/host.sock` (`os.tmpdir()` when `TMPDIR` is unset). The directory is created `0700` and the socket `0600`; both the host and the MCP server verify that the directory is a real directory owned by you (the host tightens it, the client refuses one writable by others) before using it, so there is never a bare shared path such as `/tmp/host.sock`.
+  - **Windows:** a named pipe with an unpredictable name, `\\.\pipe\tabpilot-<32 random hex digits>`, created fresh every time the host starts (Node creates it with the default pipe ACL, which gives other users at most read access, and refuses remote clients). The host publishes the name in an endpoint file, `%LOCALAPPDATA%\tabpilot\run\endpoint`, which lives in your user profile and so inherits its user-only ACL (you, SYSTEM and administrators). The MCP server reads that file (refusing symlinks, junctions and anything that is not a TabPilot pipe name) and connects to the pipe it names. A predictable pipe name would let another local process start first and receive your agent's commands; with a random name and a private endpoint file it cannot. A missing or stale endpoint file means TabPilot is not running, and a second host refuses to start while the endpoint names a live one. The host removes the file on exit only if it still names its own pipe.
 
 ---
 
@@ -90,7 +92,7 @@ All state stays strictly on your machine:
 
 ### Prerequisites
 
-- **OS:** Windows 10/11, macOS or Linux. The installer registers the native messaging host on each OS (see [What the installer writes](#what-the-installer-writes)). Linux (Ubuntu/Debian) is the most tested platform; the MCP server transport is being ported to Windows/macOS separately.
+- **OS:** Windows 10/11, macOS or Linux. The installer registers the native messaging host on each OS (see [What the installer writes](#what-the-installer-writes)). Linux (Ubuntu/Debian) is the most tested platform; the MCP server and native host run on Windows (named pipe), macOS and Linux (Unix socket), see [Architecture](#architecture).
 - **Runtime:** Node.js `>= 24` and `pnpm` `11`.
 - **Browser:** Firefox `>= 140` (primary target), or a Chromium-based browser (Google Chrome, Brave, Microsoft Edge, Chromium, Opera, Vivaldi, and Arc on macOS).
 
@@ -188,7 +190,7 @@ node packages/server/dist/tabpilot-install.mjs --browser arc --extension-id <32-
 
 ### What the installer writes
 
-The launcher pins the absolute path of the Node binary that ran the installer; a copy of the bundled host is stored next to it so the install survives rebuilds. The data directory is `%LOCALAPPDATA%\tabpilot` on Windows and `$XDG_DATA_HOME/tabpilot` (default `~/.local/share/tabpilot`) on macOS and Linux. Paths with quotes, newlines, `$`, backticks or backslashes (POSIX), or quotes, `%`, `!` or control characters (Windows), are refused because they would break the launcher.
+The launcher pins the absolute path of the Node binary that ran the installer; a copy of the bundled host is stored next to it so the install survives rebuilds. The data directory is `%LOCALAPPDATA%\tabpilot` on Windows (`XDG_DATA_HOME` is ignored there, so the host Firefox starts and an MCP server started from any shell always agree) and `$XDG_DATA_HOME/tabpilot` (default `~/.local/share/tabpilot`) on macOS and Linux; the installer and the server compute it with the same code. On Windows the `.cmd` launcher refers to the host relative to itself (`%~dp0..\lib\tabpilot-host.mjs`), so a profile path with accents such as `C:\Users\José` works; a Node binary whose own path is not ASCII makes the launcher run `chcp 65001` first. Paths with quotes, newlines, `$`, backticks or backslashes (POSIX), or quotes, `%`, `!` or control characters (Windows), are refused because they would break the launcher.
 
 | Browser | Linux manifest dir (under `~/.config` or `$XDG_CONFIG_HOME`) | macOS manifest dir (under `~/Library/Application Support`) | Windows registry key (HKCU; value = manifest path) |
 |---------|------|------|------|
@@ -212,7 +214,7 @@ node packages/server/dist/tabpilot-install.mjs --uninstall --browser chrome   # 
 
 This removes that browser's manifest and, on Windows, its registry key (only when it still points at TabPilot's manifest). The launcher and the copied host are shared by all browsers, so they are removed only once no other browser is installed. Recipes and config in the data directory are never touched.
 
-> **Note:** Currently one browser owns `$XDG_RUNTIME_DIR/tabpilot/host.sock` at a time. If you install TabPilot in multiple browsers, keep only the active browser connected while running MCP sessions.
+> **Note:** Currently one browser owns the bridge endpoint (the Unix socket, or the Windows endpoint file and its pipe) at a time. If you install TabPilot in multiple browsers, keep only the active browser connected while running MCP sessions.
 
 ---
 

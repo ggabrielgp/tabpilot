@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { spawn } from "node:child_process";
 import net from "node:net";
-import { mkdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { startHost, type Host } from "../src/host.js";
 import { defaultConfigPath, loadConfig, saveConfig } from "../src/config.js";
-import { isPipePath } from "../src/paths.js";
+import { isPipePath, isTabPilotPipeName } from "../src/paths.js";
 import { echoRecipe, fakeExtension, isWindows, socketClient, symlinksAvailable, tempDirs, tick, waitUntil, writeRecipe } from "./helpers.js";
 
 let dirs: Awaited<ReturnType<typeof tempDirs>>;
@@ -124,9 +124,10 @@ describe("native host relay", () => {
 });
 
 describe("native host endpoint lifecycle (all platforms)", () => {
-  it("listens on the platform endpoint: a named pipe on Windows, a socket file elsewhere", async () => {
+  it("listens on the platform endpoint: a named pipe named by the endpoint file on Windows, a socket file elsewhere", async () => {
     await start();
-    expect(isPipePath(dirs.socket)).toBe(isWindows);
+    if (isWindows) expect(isPipePath((await readFile(dirs.socket, "utf8")).trim())).toBe(true);
+    else expect(isPipePath(dirs.socket)).toBe(false);
     const client = await socketClient(dirs.socket);
     client.send({ id: "c1", type: "run", name: "missing", args: {} });
     expect(await client.next()).toMatchObject({ error: { code: "recipe_not_found" } });
@@ -145,8 +146,78 @@ describe("native host endpoint lifecycle (all platforms)", () => {
     ext.input.end();
     await h.closed;
     await expect(socketClient(dirs.socket)).rejects.toMatchObject({ code: expect.stringMatching(/^(ENOENT|ECONNREFUSED)$/) });
-    // POSIX only: the socket file itself is removed (a Windows named pipe has no file).
-    if (!isWindows) await expect(stat(dirs.socket)).rejects.toMatchObject({ code: "ENOENT" });
+    // The socket file (POSIX) or the endpoint file (Windows) is removed with the host.
+    await expect(stat(dirs.socket)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+});
+
+// Windows only: the pipe name is random and published through an endpoint file, so a local process
+// cannot squat a predictable name and receive agent commands (paths.ts socketPath).
+describe.skipIf(!isWindows)("native host endpoint file (Windows)", () => {
+  const published = async () => (await readFile(dirs.socket, "utf8")).trim();
+  const deadPipe = String.raw`\\.\pipe\tabpilot-0123456789abcdef0123456789abcdef`;
+
+  it("publishes a random TabPilot pipe name, different for every host", async () => {
+    const first = await start();
+    const a = await published();
+    expect(isTabPilotPipeName(a)).toBe(true);
+    expect(await readFile(dirs.socket, "utf8")).toBe(`${a}\n`);
+    await first.close();
+    await start();
+    const b = await published();
+    expect(isTabPilotPipeName(b)).toBe(true);
+    expect(b).not.toBe(a);
+  });
+
+  it("writes the endpoint file atomically, leaving no temporary files", async () => {
+    await start();
+    expect(await readdir(path.dirname(dirs.socket))).toEqual(["endpoint"]);
+  });
+
+  it("removes its endpoint file on close", async () => {
+    const h = await start();
+    await h.close();
+    await expect(stat(dirs.socket)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("leaves an endpoint file that no longer names its own pipe", async () => {
+    const h = await start();
+    await writeFile(dirs.socket, `${deadPipe}\n`);
+    await h.close();
+    expect(await readFile(dirs.socket, "utf8")).toBe(`${deadPipe}\n`);
+  });
+
+  it("replaces a stale endpoint file left by a dead host", async () => {
+    await mkdir(path.dirname(dirs.socket), { recursive: true });
+    await writeFile(dirs.socket, `${deadPipe}\n`);
+    await start();
+    expect(await published()).not.toBe(deadPipe);
+    const client = await socketClient(dirs.socket);
+    client.send({ id: "c1", type: "run", name: "missing", args: {} });
+    expect(await client.next()).toMatchObject({ error: { code: "recipe_not_found" } });
+  });
+
+  it("replaces an endpoint file with unrecognisable content", async () => {
+    await mkdir(path.dirname(dirs.socket), { recursive: true });
+    await writeFile(dirs.socket, "garbage");
+    await start();
+    expect(isTabPilotPipeName(await published())).toBe(true);
+  });
+
+  it("refuses to start while the host named by the endpoint file is alive, and keeps its endpoint", async () => {
+    await start();
+    const before = await readFile(dirs.socket, "utf8");
+    const other = fakeExtension();
+    await expect(
+      startHost({ input: other.input, output: other.output, socketPath: dirs.socket, recipesDir: dirs.recipes, log: () => {} }),
+    ).rejects.toThrow("another TabPilot host is already listening");
+    expect(await readFile(dirs.socket, "utf8")).toBe(before);
+  });
+
+  it("refuses to replace an endpoint path that is not a regular file", async () => {
+    await mkdir(dirs.socket, { recursive: true });
+    await expect(start()).rejects.toThrow("is not a regular file");
+    expect((await stat(dirs.socket)).isDirectory()).toBe(true);
   });
 });
 
@@ -445,8 +516,9 @@ describe("user config storage and host get_config / set_config", () => {
   it("puts the config under %LOCALAPPDATA%\\tabpilot on Windows", () => {
     const local = String.raw`C:\Users\Ana\AppData\Local`;
     expect(defaultConfigPath({ LOCALAPPDATA: local }, "win32")).toBe(String.raw`C:\Users\Ana\AppData\Local\tabpilot\config.json`);
+    // XDG_DATA_HOME is ignored on Windows (paths.ts dataHome) so the host and the MCP server always agree.
     expect(defaultConfigPath({ LOCALAPPDATA: local, XDG_DATA_HOME: String.raw`D:\data` }, "win32")).toBe(
-      String.raw`D:\data\tabpilot\config.json`,
+      String.raw`C:\Users\Ana\AppData\Local\tabpilot\config.json`,
     );
   });
 

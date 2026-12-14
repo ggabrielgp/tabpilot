@@ -1,9 +1,9 @@
 import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import net from "node:net";
-import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
+import { resolveBridgeEndpoint } from "../src/bridge-client.js";
 import { LineDecoder, NativeMessageDecoder, encodeLine, encodeNativeMessage } from "@tabpilot/shared";
 
 export const echoRecipe = {
@@ -44,10 +44,9 @@ export async function tempDirs() {
   return {
     root,
     recipes,
-    // Windows has no socket files: the bridge endpoint is a uniquely named pipe.
-    socket: isWindows
-      ? `\\\\.\\pipe\\tabpilot-test-${randomBytes(6).toString("hex")}`
-      : path.join(root, "run", "host.sock"),
+    // The bridge endpoint locator: a socket path on POSIX, the endpoint file naming the host's
+    // random named pipe on Windows (see paths.ts socketPath).
+    socket: path.join(root, "run", isWindows ? "endpoint" : "host.sock"),
     cleanup: () => rm(root, { recursive: true, force: true }),
   };
 }
@@ -82,8 +81,10 @@ export function fakeExtension() {
 }
 
 /** A minimal NDJSON socket client like the MCP server's bridge client. */
-export async function socketClient(socketPath: string) {
-  const socket = net.connect(socketPath);
+export async function socketClient(endpoint: string) {
+  const target = await resolveBridgeEndpoint(endpoint);
+  if (!target) throw Object.assign(new Error(`no TabPilot host is published at ${endpoint}`), { code: "ENOENT" });
+  const socket = net.connect(target);
   await new Promise<void>((resolve, reject) => socket.once("connect", resolve).once("error", reject));
   const decoder = new LineDecoder();
   const received: any[] = [];
