@@ -1,37 +1,227 @@
-import { chmod, copyFile, mkdir, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { chmod, copyFile, mkdir, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 type Env = Record<string, string | undefined>;
 
 export const HOST_NAME = "tabpilot";
 export const EXTENSION_ID = "tabpilot@tabpilot.local";
-export const BROWSER_TARGETS = ["firefox", "chrome", "chromium", "brave", "edge"] as const;
+export const BROWSER_TARGETS = ["firefox", "chrome", "chromium", "brave", "edge", "opera", "vivaldi", "arc"] as const;
 export type BrowserTarget = (typeof BROWSER_TARGETS)[number];
+export type InstallPlatform = "win32" | "darwin" | "linux";
 
 const CHROMIUM_EXTENSION_ID_PATTERN = /^[a-p]{32}$/;
 
-const CHROMIUM_CONFIG_DIRS: Record<Exclude<BrowserTarget, "firefox">, string[]> = {
-  chrome: ["google-chrome", "NativeMessagingHosts"],
-  chromium: ["chromium", "NativeMessagingHosts"],
-  brave: ["BraveSoftware", "Brave-Browser", "NativeMessagingHosts"],
-  edge: ["microsoft-edge", "NativeMessagingHosts"],
+/** Chromium-family user data directories relative to `~/.config` (or `$XDG_CONFIG_HOME`) on Linux. */
+const LINUX_CHROMIUM_DIRS: Partial<Record<BrowserTarget, string[]>> = {
+  chrome: ["google-chrome"],
+  chromium: ["chromium"],
+  brave: ["BraveSoftware", "Brave-Browser"],
+  edge: ["microsoft-edge"],
+  opera: ["opera"],
+  vivaldi: ["vivaldi"],
 };
 
-export interface InstallOptions {
+/** Browser user data directories relative to `~/Library/Application Support` on macOS. */
+const DARWIN_DIRS: Record<BrowserTarget, string[]> = {
+  firefox: ["Mozilla"],
+  chrome: ["Google", "Chrome"],
+  chromium: ["Chromium"],
+  brave: ["BraveSoftware", "Brave-Browser"],
+  edge: ["Microsoft Edge"],
+  opera: ["com.operasoftware.Opera"],
+  vivaldi: ["Vivaldi"],
+  arc: ["Arc", "User Data"],
+};
+
+/**
+ * HKCU subkeys (parent of the `tabpilot` key) per browser on Windows. Firefox, Chrome, Chromium
+ * and Edge are documented (MDN, developer.chrome.com, Microsoft Learn). Upstream Chromium's
+ * launch_context_win.cc reads `Software\Google\Chrome\NativeMessagingHosts` (and, in Chromium
+ * branding builds, `Software\Chromium\...` first), so Brave, Opera and Vivaldi share the Chrome key.
+ * Arc has no Windows build we can justify; it is macOS-only here.
+ */
+const WINDOWS_REGISTRY_PARENTS: Partial<Record<BrowserTarget, string>> = {
+  firefox: "Software\\Mozilla\\NativeMessagingHosts",
+  chrome: "Software\\Google\\Chrome\\NativeMessagingHosts",
+  chromium: "Software\\Chromium\\NativeMessagingHosts",
+  edge: "Software\\Microsoft\\Edge\\NativeMessagingHosts",
+  brave: "Software\\Google\\Chrome\\NativeMessagingHosts",
+  opera: "Software\\Google\\Chrome\\NativeMessagingHosts",
+  vivaldi: "Software\\Google\\Chrome\\NativeMessagingHosts",
+};
+
+/** Browsers sharing one registry key share one manifest file on Windows; this names that file. */
+const WINDOWS_MANIFEST_GROUP: Partial<Record<BrowserTarget, string>> = {
+  firefox: "firefox",
+  chrome: "chrome",
+  brave: "chrome",
+  opera: "chrome",
+  vivaldi: "chrome",
+  chromium: "chromium",
+  edge: "edge",
+};
+
+// ---------------------------------------------------------------------------
+// Injectable dependencies
+// ---------------------------------------------------------------------------
+
+/** The filesystem operations the installer needs; injectable so every platform is testable anywhere. */
+export interface InstallFs {
+  mkdir(dir: string): Promise<void>;
+  copyFile(source: string, destination: string): Promise<void>;
+  writeFile(file: string, data: string): Promise<void>;
+  chmod(file: string, mode: number): Promise<void>;
+  /** Removes a single file; returns false when it did not exist. Never removes directories. */
+  remove(file: string): Promise<boolean>;
+  exists(file: string): Promise<boolean>;
+  /** Removes a directory only when it is empty; silently keeps it otherwise. */
+  removeDirIfEmpty(dir: string): Promise<void>;
+}
+
+function isErrno(error: unknown, ...codes: string[]): boolean {
+  return codes.includes((error as NodeJS.ErrnoException | undefined)?.code ?? "");
+}
+
+export const nodeInstallFs: InstallFs = {
+  async mkdir(dir) {
+    await mkdir(dir, { recursive: true });
+  },
+  copyFile,
+  writeFile: (file, data) => writeFile(file, data),
+  chmod,
+  async remove(file) {
+    try {
+      await unlink(file);
+      return true;
+    } catch (error) {
+      if (isErrno(error, "ENOENT")) return false;
+      throw error;
+    }
+  },
+  async exists(file) {
+    try {
+      await stat(file);
+      return true;
+    } catch (error) {
+      if (isErrno(error, "ENOENT")) return false;
+      throw error;
+    }
+  },
+  async removeDirIfEmpty(dir) {
+    try {
+      await rmdir(dir);
+    } catch (error) {
+      if (!isErrno(error, "ENOENT", "ENOTEMPTY", "EEXIST")) throw error;
+    }
+  },
+};
+
+/** Per-user (HKCU) registry access limited to what native messaging registration needs. */
+export interface RegistryClient {
+  /** Reads the `(Default)` value of `HKCU\<key>`; undefined when the key or value is absent. */
+  getDefault(key: string): Promise<string | undefined>;
+  /** Creates `HKCU\<key>` if needed and sets its `(Default)` value. */
+  setDefault(key: string, value: string): Promise<void>;
+  /** Deletes `HKCU\<key>`; a no-op when absent. */
+  deleteKey(key: string): Promise<void>;
+}
+
+export interface RegRunResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+export type RegRunner = (file: string, args: string[]) => Promise<RegRunResult>;
+
+/** Runs reg.exe without a shell: arguments are passed as an array. Non-zero exits resolve, spawn failures reject. */
+export const execFileRegRunner: RegRunner = (file, args) =>
+  new Promise((resolve, reject) => {
+    execFile(file, args, { windowsHide: true, encoding: "utf8" }, (error, stdout, stderr) => {
+      if (!error) return resolve({ code: 0, stdout, stderr });
+      const code = (error as NodeJS.ErrnoException).code;
+      if (typeof code === "number") return resolve({ code, stdout, stderr });
+      reject(error);
+    });
+  });
+
+/** Registry client backed by `%SystemRoot%\System32\reg.exe` (absolute path, never resolved through PATH). */
+export function createRegExeClient(
+  { env = process.env, run = execFileRegRunner }: { env?: Env; run?: RegRunner } = {},
+): RegistryClient {
+  const regExe = path.win32.join(env.SystemRoot || env.windir || "C:\\Windows", "System32", "reg.exe");
+  const full = (key: string) => `HKCU\\${key}`;
+  return {
+    async getDefault(key) {
+      const result = await run(regExe, ["query", full(key), "/ve"]);
+      if (result.code !== 0) return undefined;
+      return /\sREG_SZ\s+(.+?)\r?$/m.exec(result.stdout)?.[1];
+    },
+    async setDefault(key, value) {
+      const result = await run(regExe, ["add", full(key), "/ve", "/t", "REG_SZ", "/d", value, "/f"]);
+      if (result.code !== 0) {
+        throw new Error(`reg add ${full(key)} failed (exit ${result.code}): ${result.stderr.trim()}`);
+      }
+    },
+    async deleteKey(key) {
+      if ((await run(regExe, ["query", full(key)])).code !== 0) return;
+      const result = await run(regExe, ["delete", full(key), "/f"]);
+      if (result.code !== 0) {
+        throw new Error(`reg delete ${full(key)} failed (exit ${result.code}): ${result.stderr.trim()}`);
+      }
+    },
+  };
+}
+
+interface PlatformDeps {
+  /** Defaults to `process.env`. */
   env?: Env;
+  /** Defaults to `process.platform` (anything but win32/darwin is treated as Linux). */
+  platform?: NodeJS.Platform;
+  /** User home directory; defaults to `env.HOME`. Not needed on Windows. */
+  home?: string;
+  /** Filesystem; defaults to node:fs/promises. */
+  fs?: InstallFs;
+  /** Windows only; defaults to a reg.exe client. */
+  registry?: RegistryClient;
+  /** Browser native messaging target. Defaults to "firefox". */
+  browser?: BrowserTarget;
+}
+
+export interface InstallOptions extends PlatformDeps {
   /** Absolute path of the Node binary that will run the host (process.execPath). */
   nodePath: string;
   /** The bundled host (dist/tabpilot-host.mjs); copied so the install survives rebuilds. */
   hostScript: string;
-  /** Browser native messaging target. Defaults to "firefox". */
-  browser?: BrowserTarget;
   /** 32-character Chromium extension ID (a-p). Required for Chromium-family browsers. */
   extensionId?: string;
 }
 
+export type UninstallOptions = PlatformDeps;
+
+export interface InstallResult {
+  manifest: string;
+  launcher: string;
+  hostScript: string;
+  /** Windows only: the HKCU key (including the `HKCU\` prefix) that points at the manifest. */
+  registryKey?: string;
+}
+
+export interface UninstallResult {
+  /** Files and registry keys that were removed. */
+  removed: string[];
+  /** Things deliberately left in place, each with the reason. */
+  kept: string[];
+}
+
+// ---------------------------------------------------------------------------
+// CLI argument parsing
+// ---------------------------------------------------------------------------
+
 export interface ParsedInstallArgs {
   browser: BrowserTarget;
   extensionId?: string;
+  uninstall: boolean;
   help: boolean;
 }
 
@@ -39,16 +229,21 @@ function isBrowserTarget(value: string): value is BrowserTarget {
   return (BROWSER_TARGETS as readonly string[]).includes(value);
 }
 
-/** Parses CLI flags for `tabpilot-install` (`--browser`, `--extension-id`, `--help`). */
+/** Parses CLI flags for `tabpilot-install` (`--browser`, `--extension-id`, `--uninstall`, `--help`). */
 export function parseInstallArgs(argv: string[]): ParsedInstallArgs {
   let browser: BrowserTarget = "firefox";
   let extensionId: string | undefined;
+  let uninstall = false;
   let help = false;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     if (arg === "--help" || arg === "-h") {
       help = true;
+      continue;
+    }
+    if (arg === "--uninstall") {
+      uninstall = true;
       continue;
     }
     if (arg === "--browser" || arg.startsWith("--browser=")) {
@@ -69,38 +264,131 @@ export function parseInstallArgs(argv: string[]): ParsedInstallArgs {
     throw new Error(`unknown argument: ${arg}`);
   }
 
-  return { browser, extensionId, help };
+  if (uninstall && extensionId !== undefined) {
+    throw new Error("--extension-id cannot be combined with --uninstall");
+  }
+  return { browser, extensionId, uninstall, help };
 }
 
-function resolveManifestPath(home: string, env: Env, browser: BrowserTarget): string {
-  if (browser === "firefox") {
-    return path.join(home, ".mozilla", "native-messaging-hosts", `${HOST_NAME}.json`);
-  }
-  const configHome = env.XDG_CONFIG_HOME || path.join(home, ".config");
-  return path.join(configHome, ...CHROMIUM_CONFIG_DIRS[browser], `${HOST_NAME}.json`);
+// ---------------------------------------------------------------------------
+// Layout
+// ---------------------------------------------------------------------------
+
+interface Layout {
+  platform: InstallPlatform;
+  p: path.PlatformPath;
+  /** `<data home>/tabpilot`: where the host copy, launcher and (on Windows) manifests live. */
+  dataDir: string;
+  lib: string;
+  launcher: string;
+  manifest: string;
+  /** Windows only: subkey under HKCU whose default value is the manifest path. */
+  registryKey?: string;
 }
+
+function normalizePlatform(platform: NodeJS.Platform): InstallPlatform {
+  return platform === "win32" || platform === "darwin" ? platform : "linux";
+}
+
+/** Browsers this installer can register on `platform` (Arc is macOS-only). */
+export function supportedBrowsers(platform: NodeJS.Platform): readonly BrowserTarget[] {
+  return normalizePlatform(platform) === "darwin" ? BROWSER_TARGETS : BROWSER_TARGETS.filter((b) => b !== "arc");
+}
+
+function assertBrowser(browser: string, platform: InstallPlatform): asserts browser is BrowserTarget {
+  if (!isBrowserTarget(browser)) {
+    throw new Error(`unsupported browser ${JSON.stringify(browser)}; expected one of: ${BROWSER_TARGETS.join(", ")}`);
+  }
+  if (!supportedBrowsers(platform).includes(browser)) {
+    throw new Error(`browser ${JSON.stringify(browser)} is not supported on ${platform}; it is only supported on macOS`);
+  }
+}
+
+function resolveLayout(browser: BrowserTarget, platform: InstallPlatform, env: Env, homeOption: string | undefined): Layout {
+  if (platform === "win32") {
+    const p = path.win32;
+    const localAppData = env.LOCALAPPDATA;
+    if (!localAppData) throw new Error("LOCALAPPDATA is not set");
+    if (!p.isAbsolute(localAppData)) {
+      throw new Error(`LOCALAPPDATA must be an absolute path, got ${JSON.stringify(localAppData)}`);
+    }
+    const dataDir = p.join(localAppData, "tabpilot");
+    return {
+      platform,
+      p,
+      dataDir,
+      lib: p.join(dataDir, "lib", "tabpilot-host.mjs"),
+      launcher: p.join(dataDir, "bin", "tabpilot-host.cmd"),
+      manifest: p.join(dataDir, "manifests", `${WINDOWS_MANIFEST_GROUP[browser]}.json`),
+      registryKey: `${WINDOWS_REGISTRY_PARENTS[browser]}\\${HOST_NAME}`,
+    };
+  }
+
+  const p = path.posix;
+  const home = homeOption ?? env.HOME;
+  if (!home) throw new Error("HOME is not set");
+  // The data dir stays XDG-style on macOS too: it matches the server's data home (paths.ts), which
+  // keeps recipes and config under `$XDG_DATA_HOME` or `~/.local/share` on every non-Windows OS.
+  const dataDir = p.join(env.XDG_DATA_HOME || p.join(home, ".local", "share"), "tabpilot");
+  const lib = p.join(dataDir, "lib", "tabpilot-host.mjs");
+  const launcher = p.join(dataDir, "bin", "tabpilot-host");
+  const file = `${HOST_NAME}.json`;
+
+  let manifest: string;
+  if (platform === "darwin") {
+    manifest = p.join(home, "Library", "Application Support", ...DARWIN_DIRS[browser], "NativeMessagingHosts", file);
+  } else if (browser === "firefox") {
+    manifest = p.join(home, ".mozilla", "native-messaging-hosts", file);
+  } else {
+    const configHome = env.XDG_CONFIG_HOME || p.join(home, ".config");
+    manifest = p.join(configHome, ...LINUX_CHROMIUM_DIRS[browser]!, "NativeMessagingHosts", file);
+  }
+  return { platform, p, dataDir, lib, launcher, manifest };
+}
+
+/** Rejects paths that would break the launcher script (and, on Windows, cmd.exe quoting). */
+function assertLauncherSafePath(value: string, layout: Layout): void {
+  if (!layout.p.isAbsolute(value)) throw new Error(`path must be absolute: ${JSON.stringify(value)}`);
+  // POSIX: inside "..." the shell still expands $ ` \ and ends the string at ".
+  // Windows: inside "..." cmd still expands %VAR% (and !VAR! when delayed expansion is on).
+  const unsafe = layout.platform === "win32" ? /["%!\x00-\x1f]/ : /["$`\\\x00-\x1f]/;
+  if (unsafe.test(value)) throw new Error(`unsupported character in path ${JSON.stringify(value)}`);
+}
+
+// ---------------------------------------------------------------------------
+// Install
+// ---------------------------------------------------------------------------
 
 /**
- * Installs the native messaging host for Firefox (default) or Chromium-family
- * browsers (`chrome`, `chromium`, `brave`, `edge`) on Linux:
+ * Installs the native messaging host.
+ *
+ * Linux / macOS:
  *   <data>/tabpilot/lib/tabpilot-host.mjs   copy of the bundled host
- *   <data>/tabpilot/bin/tabpilot-host       launcher pinning the Node binary
- *   <browser-native-messaging-dir>/tabpilot.json
+ *   <data>/tabpilot/bin/tabpilot-host       /bin/sh launcher pinning the Node binary
+ *   <browser NativeMessagingHosts dir>/tabpilot.json
+ * Windows (`<data>` = `%LOCALAPPDATA%\tabpilot`):
+ *   <data>\lib\tabpilot-host.mjs            copy of the bundled host
+ *   <data>\bin\tabpilot-host.cmd            launcher pinning the Node binary
+ *   <data>\manifests\<firefox|chrome|chromium|edge>.json
+ *   HKCU\Software\<vendor>\NativeMessagingHosts\tabpilot  (Default) = manifest path
  */
 export async function installHost({
   env = process.env,
+  platform = process.platform,
+  home,
+  fs = nodeInstallFs,
+  registry,
   nodePath,
   hostScript,
   browser = "firefox",
   extensionId,
-}: InstallOptions) {
-  if (!isBrowserTarget(browser)) {
-    throw new Error(`unsupported browser ${JSON.stringify(browser)}; expected one of: ${BROWSER_TARGETS.join(", ")}`);
-  }
+}: InstallOptions): Promise<InstallResult> {
+  const os = normalizePlatform(platform);
+  assertBrowser(browser, os);
   if (browser === "firefox") {
     if (extensionId !== undefined) {
       throw new Error(
-        `extensionId is only supported for Chromium-family browsers (chrome, chromium, brave, edge), not "firefox"`,
+        `extensionId is only supported for Chromium-family browsers (chrome, chromium, brave, edge, opera, vivaldi, arc), not "firefox"`,
       );
     }
   } else if (!extensionId || !CHROMIUM_EXTENSION_ID_PATTERN.test(extensionId)) {
@@ -109,42 +397,102 @@ export async function installHost({
     );
   }
 
-  const home = env.HOME;
-  if (!home) throw new Error("HOME is not set");
-  const dataDir = path.join(env.XDG_DATA_HOME || path.join(home, ".local", "share"), "tabpilot");
-  const lib = path.join(dataDir, "lib", "tabpilot-host.mjs");
-  const launcher = path.join(dataDir, "bin", "tabpilot-host");
-  const manifest = resolveManifestPath(home, env, browser);
+  const layout = resolveLayout(browser, os, env, home);
+  for (const p of [nodePath, layout.lib]) assertLauncherSafePath(p, layout);
 
-  for (const p of [nodePath, lib]) {
-    if (/["$`\\\n]/.test(p)) throw new Error(`unsupported character in path ${JSON.stringify(p)}`);
+  await fs.mkdir(layout.p.dirname(layout.lib));
+  await fs.copyFile(hostScript, layout.lib);
+
+  await fs.mkdir(layout.p.dirname(layout.launcher));
+  if (os === "win32") {
+    await fs.writeFile(layout.launcher, `@echo off\r\n"${nodePath}" "${layout.lib}" %*\r\n`);
+  } else {
+    await fs.writeFile(layout.launcher, `#!/bin/sh\nexec "${nodePath}" "${layout.lib}" "$@"\n`);
+    await fs.chmod(layout.launcher, 0o755);
   }
 
-  await mkdir(path.dirname(lib), { recursive: true });
-  await copyFile(hostScript, lib);
-
-  await mkdir(path.dirname(launcher), { recursive: true });
-  await writeFile(launcher, `#!/bin/sh\nexec "${nodePath}" "${lib}" "$@"\n`);
-  await chmod(launcher, 0o755);
-
-  await mkdir(path.dirname(manifest), { recursive: true });
+  await fs.mkdir(layout.p.dirname(layout.manifest));
   const body =
     browser === "firefox"
       ? {
           name: HOST_NAME,
           description: "TabPilot native messaging host",
-          path: launcher,
+          path: layout.launcher,
           type: "stdio",
           allowed_extensions: [EXTENSION_ID],
         }
       : {
           name: HOST_NAME,
           description: "TabPilot native messaging host",
-          path: launcher,
+          path: layout.launcher,
           type: "stdio",
           allowed_origins: [`chrome-extension://${extensionId}/`],
         };
-  await writeFile(manifest, `${JSON.stringify(body, null, 2)}\n`);
+  await fs.writeFile(layout.manifest, `${JSON.stringify(body, null, 2)}\n`);
 
-  return { manifest, launcher, hostScript: lib };
+  const result: InstallResult = { manifest: layout.manifest, launcher: layout.launcher, hostScript: layout.lib };
+  if (layout.registryKey) {
+    await (registry ?? createRegExeClient({ env })).setDefault(layout.registryKey, layout.manifest);
+    result.registryKey = `HKCU\\${layout.registryKey}`;
+  }
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// Uninstall
+// ---------------------------------------------------------------------------
+
+/**
+ * Removes what `installHost` wrote for `browser`: its manifest file and (Windows) its registry key.
+ * The launcher and the copied host are shared by every browser, so they are removed only when no
+ * other browser's manifest remains; then the directories this installer created (`lib`, `bin`,
+ * `manifests`) are removed if empty. The data dir itself (recipes, config) and the browsers'
+ * NativeMessagingHosts directories are never removed. A registry key whose value points somewhere
+ * other than our manifest is not ours and is left alone.
+ */
+export async function uninstallHost({
+  env = process.env,
+  platform = process.platform,
+  home,
+  fs = nodeInstallFs,
+  registry,
+  browser = "firefox",
+}: UninstallOptions = {}): Promise<UninstallResult> {
+  const os = normalizePlatform(platform);
+  assertBrowser(browser, os);
+  const layout = resolveLayout(browser, os, env, home);
+  const removed: string[] = [];
+  const kept: string[] = [];
+
+  if (layout.registryKey) {
+    const client = registry ?? createRegExeClient({ env });
+    const display = `HKCU\\${layout.registryKey}`;
+    const current = await client.getDefault(layout.registryKey);
+    if (current === undefined) {
+      // Nothing registered.
+    } else if (current.toLowerCase() === layout.manifest.toLowerCase()) {
+      await client.deleteKey(layout.registryKey);
+      removed.push(display);
+    } else {
+      kept.push(`${display} (points to ${current}, not to the TabPilot manifest)`);
+    }
+  }
+
+  if (await fs.remove(layout.manifest)) removed.push(layout.manifest);
+
+  for (const other of supportedBrowsers(os)) {
+    if (other === browser) continue;
+    const otherManifest = resolveLayout(other, os, env, home).manifest;
+    if (otherManifest !== layout.manifest && (await fs.exists(otherManifest))) {
+      kept.push(`${layout.launcher} and ${layout.lib} (still used by the ${other} install)`);
+      return { removed, kept };
+    }
+  }
+
+  if (await fs.remove(layout.launcher)) removed.push(layout.launcher);
+  if (await fs.remove(layout.lib)) removed.push(layout.lib);
+  const dirs = [layout.p.dirname(layout.launcher), layout.p.dirname(layout.lib)];
+  if (os === "win32") dirs.push(layout.p.dirname(layout.manifest));
+  for (const dir of dirs) await fs.removeDirIfEmpty(dir);
+  return { removed, kept };
 }

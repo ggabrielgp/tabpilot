@@ -90,9 +90,9 @@ All state stays strictly on your machine:
 
 ### Prerequisites
 
-- **OS:** Linux (tested on Ubuntu/Debian; macOS/Windows native host paths are planned before `1.0.0`).
+- **OS:** Windows 10/11, macOS or Linux. The installer registers the native messaging host on each OS (see [What the installer writes](#what-the-installer-writes)). Linux (Ubuntu/Debian) is the most tested platform; the MCP server transport is being ported to Windows/macOS separately.
 - **Runtime:** Node.js `>= 24` and `pnpm` `11`.
-- **Browser:** Firefox `>= 140` (primary target), or a Chromium-based browser (Google Chrome, Brave, Microsoft Edge, Chromium).
+- **Browser:** Firefox `>= 140` (primary target), or a Chromium-based browser (Google Chrome, Brave, Microsoft Edge, Chromium, Opera, Vivaldi, and Arc on macOS).
 
 ### Step 1 — Clone and build
 
@@ -103,7 +103,7 @@ pnpm install
 pnpm build
 ```
 
-If you are installing on **Chrome, Brave, Edge, or Chromium**, also build the Chromium MV3 bundle:
+If you are installing on a **Chromium-based browser** (Chrome, Brave, Edge, Chromium, Opera, Vivaldi, Arc), also build the Chromium MV3 bundle:
 
 ```bash
 pnpm --filter @tabpilot/extension build:chrome
@@ -117,8 +117,10 @@ pnpm --filter @tabpilot/extension build:chrome
    ```bash
    node packages/server/dist/tabpilot-install.mjs
    ```
-   This installs `~/.local/share/tabpilot/bin/tabpilot-host` and registers `~/.mozilla/native-messaging-hosts/tabpilot.json` for `tabpilot@tabpilot.local`.
-   *(Works with both native Firefox and Ubuntu's **Firefox Snap**, which bridges native messaging via `xdg-desktop-portal`.)*
+   The command is the same on Windows (PowerShell or cmd), macOS and Linux. It pins the Node binary that runs it, so run it with the Node you want TabPilot to use.
+   - **Linux:** installs `~/.local/share/tabpilot/bin/tabpilot-host` and registers `~/.mozilla/native-messaging-hosts/tabpilot.json` for `tabpilot@tabpilot.local`. *(Works with both native Firefox and Ubuntu's **Firefox Snap**, which bridges native messaging via `xdg-desktop-portal`.)*
+   - **macOS:** same launcher location; manifest in `~/Library/Application Support/Mozilla/NativeMessagingHosts/tabpilot.json`.
+   - **Windows:** installs `%LOCALAPPDATA%\tabpilot\bin\tabpilot-host.cmd`, writes `%LOCALAPPDATA%\tabpilot\manifests\firefox.json` and registers it under `HKCU\Software\Mozilla\NativeMessagingHosts\tabpilot` (no administrator rights needed).
 
 2. **Load the extension in Firefox:**
    - Open `about:debugging#/runtime/this-firefox`.
@@ -142,7 +144,7 @@ pnpm --filter @tabpilot/extension build:chrome
    ```bash
    node packages/server/dist/tabpilot-install.mjs --browser chrome --extension-id <32-char-id>
    ```
-   This writes `~/.config/google-chrome/NativeMessagingHosts/tabpilot.json`.
+   This writes the Chrome manifest (see the table in [What the installer writes](#what-the-installer-writes)).
 
 3. Reload the extension in `chrome://extensions` and click the **TabPilot** toolbar icon to open the side panel (**Connected**).
 
@@ -158,14 +160,14 @@ pnpm --filter @tabpilot/extension build:chrome
    ```bash
    node packages/server/dist/tabpilot-install.mjs --browser brave --extension-id <32-char-id>
    ```
-   This writes `~/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts/tabpilot.json`.
+   This writes the Brave manifest (see the table in [What the installer writes](#what-the-installer-writes)).
 4. Reload the extension in `brave://extensions` and verify the side panel shows **Connected**.
 
 ---
 
-### Option D — Microsoft Edge or Chromium
+### Option D — Microsoft Edge, Chromium, Opera, Vivaldi or Arc
 
-Follow the same unpacked load steps in `edge://extensions` (or `chrome://extensions` for Chromium), copy the 32-character extension ID, and run:
+Follow the same unpacked load steps in `edge://extensions` (`chrome://extensions` for Chromium, `opera://extensions`, `vivaldi://extensions`, `arc://extensions`), copy the 32-character extension ID, and run:
 
 ```bash
 # Microsoft Edge
@@ -173,7 +175,42 @@ node packages/server/dist/tabpilot-install.mjs --browser edge --extension-id <32
 
 # Chromium
 node packages/server/dist/tabpilot-install.mjs --browser chromium --extension-id <32-char-id>
+
+# Opera / Vivaldi
+node packages/server/dist/tabpilot-install.mjs --browser opera --extension-id <32-char-id>
+node packages/server/dist/tabpilot-install.mjs --browser vivaldi --extension-id <32-char-id>
+
+# Arc (macOS only)
+node packages/server/dist/tabpilot-install.mjs --browser arc --extension-id <32-char-id>
 ```
+
+---
+
+### What the installer writes
+
+The launcher pins the absolute path of the Node binary that ran the installer; a copy of the bundled host is stored next to it so the install survives rebuilds. The data directory is `%LOCALAPPDATA%\tabpilot` on Windows and `$XDG_DATA_HOME/tabpilot` (default `~/.local/share/tabpilot`) on macOS and Linux. Paths with quotes, newlines, `$`, backticks or backslashes (POSIX), or quotes, `%`, `!` or control characters (Windows), are refused because they would break the launcher.
+
+| Browser | Linux manifest dir (under `~/.config` or `$XDG_CONFIG_HOME`) | macOS manifest dir (under `~/Library/Application Support`) | Windows registry key (HKCU; value = manifest path) |
+|---------|------|------|------|
+| Firefox | `~/.mozilla/native-messaging-hosts/` | `Mozilla/NativeMessagingHosts/` | `Software\Mozilla\NativeMessagingHosts\tabpilot` |
+| Chrome | `google-chrome/NativeMessagingHosts/` | `Google/Chrome/NativeMessagingHosts/` | `Software\Google\Chrome\NativeMessagingHosts\tabpilot` |
+| Chromium | `chromium/NativeMessagingHosts/` | `Chromium/NativeMessagingHosts/` | `Software\Chromium\NativeMessagingHosts\tabpilot` |
+| Edge | `microsoft-edge/NativeMessagingHosts/` | `Microsoft Edge/NativeMessagingHosts/` | `Software\Microsoft\Edge\NativeMessagingHosts\tabpilot` |
+| Brave | `BraveSoftware/Brave-Browser/NativeMessagingHosts/` | `BraveSoftware/Brave-Browser/NativeMessagingHosts/` | Chrome key (shared) |
+| Opera | `opera/NativeMessagingHosts/` | `com.operasoftware.Opera/NativeMessagingHosts/` | Chrome key (shared) |
+| Vivaldi | `vivaldi/NativeMessagingHosts/` | `Vivaldi/NativeMessagingHosts/` | Chrome key (shared) |
+| Arc | not available | `Arc/User Data/NativeMessagingHosts/` | not available |
+
+On Windows the manifests live in `%LOCALAPPDATA%\tabpilot\manifests\` (`firefox.json`, `chrome.json`, `chromium.json`, `edge.json`). Brave, Opera and Vivaldi read the Chrome key, so they share the Chrome manifest: installing one of Chrome/Brave/Opera/Vivaldi replaces the extension ID allowed by the others. Use one browser from that group, or load the extension so it gets the same ID in each.
+
+### Uninstall
+
+```bash
+node packages/server/dist/tabpilot-install.mjs --uninstall                    # Firefox (default)
+node packages/server/dist/tabpilot-install.mjs --uninstall --browser chrome   # any other target
+```
+
+This removes that browser's manifest and, on Windows, its registry key (only when it still points at TabPilot's manifest). The launcher and the copied host are shared by all browsers, so they are removed only once no other browser is installed. Recipes and config in the data directory are never touched.
 
 > **Note:** Currently one browser owns `$XDG_RUNTIME_DIR/tabpilot/host.sock` at a time. If you install TabPilot in multiple browsers, keep only the active browser connected while running MCP sessions.
 
