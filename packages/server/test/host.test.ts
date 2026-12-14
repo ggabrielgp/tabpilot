@@ -58,6 +58,47 @@ describe("native host relay", () => {
     expect(await b.next()).toEqual({ id: "same", ok: true, result: "B" });
   });
 
+  it("multiplexes many requests on ONE connection and routes out-of-order replies by id", async () => {
+    await start();
+    const client = await socketClient(dirs.socket);
+    client.send({ id: "r1", type: "run", name: "spike_echo", args: { q: "1" } });
+    client.send({ id: "b2", type: "browser", command: { action: "tabs" } });
+    client.send({ id: "r3", type: "run", name: "spike_echo", args: { q: "3" } });
+    const nativeByClientId = new Map<string, any>();
+    for (let i = 0; i < 3; i++) {
+      const message = await ext.next();
+      nativeByClientId.set(message.type === "browser" ? "b2" : `r${message.args.q}`, message);
+    }
+    expect(new Set([...nativeByClientId.values()].map((m) => m.id)).size).toBe(3);
+
+    // A bad request in the middle of the traffic is answered on its own and disturbs nothing.
+    client.send({ id: "bad", type: "browser", command: { action: "open", url: "file:///etc/passwd" } });
+    expect(await client.next()).toMatchObject({ id: "bad", ok: false, error: { code: "invalid_request" } });
+
+    ext.reply({ id: nativeByClientId.get("r3").id, ok: true, result: "three" });
+    ext.reply({ id: nativeByClientId.get("b2").id, ok: true, result: "two" });
+    ext.reply({ id: nativeByClientId.get("r1").id, ok: true, result: "one" });
+    expect([await client.next(), await client.next(), await client.next()]).toEqual([
+      { id: "r3", ok: true, result: "three" },
+      { id: "b2", ok: true, result: "two" },
+      { id: "r1", ok: true, result: "one" },
+    ]);
+    expect(client.closed).toBe(false);
+  });
+
+  it("keeps routing on a connection after one request was answered before an earlier one", async () => {
+    await start();
+    const client = await socketClient(dirs.socket);
+    client.send({ id: "t1", type: "browser", command: { action: "tabs" } });
+    const first = await ext.next();
+    client.send({ id: "t2", type: "browser", command: { action: "tabs" } });
+    const second = await ext.next();
+    ext.reply({ id: second.id, ok: true, result: "second" });
+    expect(await client.next()).toEqual({ id: "t2", ok: true, result: "second" });
+    ext.reply({ id: first.id, ok: true, result: "first" });
+    expect(await client.next()).toEqual({ id: "t1", ok: true, result: "first" });
+  });
+
   it.each([
     ["missing", "recipe_not_found"],
     ["../recipes/spike_echo", "recipe_not_found"],

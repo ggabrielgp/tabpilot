@@ -68,7 +68,7 @@ The sidebar stays clean and user-first: **Agent** (live status, 4 persistent set
 ```mermaid
 flowchart LR
   AI["AI Agent (Claude / Pi / Cursor)"] -->|MCP over stdio| MCP["MCP Server (tabpilot-mcp)"]
-  MCP -->|"Private Unix socket or Windows named pipe"| HOST["Native Host (tabpilot-host)"]
+  MCP -->|"One persistent connection: private Unix socket or Windows named pipe"| HOST["Native Host (tabpilot-host)"]
   MCP -->|Reads learned flows| STORE[("~/.local/share/tabpilot\nconfig.json & recipes/")]
   HOST -->|Saves config & recipes| STORE
   HOST <-->|Native Messaging JSON| BG["Extension Background (MV3)"]
@@ -85,6 +85,7 @@ All state stays strictly on your machine:
 - IPC bridge between the MCP server and the native host (local only, no TCP port opened):
   - **Linux / macOS:** a Unix socket, `$XDG_RUNTIME_DIR/tabpilot/host.sock` when `XDG_RUNTIME_DIR` is set (typical on Linux). Without it (macOS, minimal Linux) the host falls back to a private per-user directory, `$TMPDIR/tabpilot-<uid>/host.sock` (`os.tmpdir()` when `TMPDIR` is unset). The directory is created `0700` and the socket `0600`; both the host and the MCP server verify that the directory is a real directory owned by you (the host tightens it, the client refuses one writable by others) before using it, so there is never a bare shared path such as `/tmp/host.sock`.
   - **Windows:** a named pipe with an unpredictable name, `\\.\pipe\tabpilot-<32 random hex digits>`, created fresh every time the host starts (Node creates it with the default pipe ACL, which gives other users at most read access, and refuses remote clients). The host publishes the name in an endpoint file, `%LOCALAPPDATA%\tabpilot\run\endpoint`, which lives in your user profile and so inherits its user-only ACL (you, SYSTEM and administrators). The MCP server reads that file (refusing symlinks, junctions and anything that is not a TabPilot pipe name) and connects to the pipe it names. A predictable pipe name would let another local process start first and receive your agent's commands; with a random name and a private endpoint file it cannot. A missing or stale endpoint file means TabPilot is not running, and a second host refuses to start while the endpoint names a live one. The host removes the file on exit only if it still names its own pipe.
+  - **One persistent connection:** the MCP server does not open a socket per call. It connects lazily on the first call and keeps that single connection for the whole session, multiplexing calls on it by request id (replies are matched by id, so concurrent calls may be in flight and answered out of order; messages stay newline-delimited JSON). Every (re)connect resolves the endpoint again and repeats the checks above (private-directory ownership on Unix; endpoint file validation on Windows), so a host that restarted, on Windows with a new random pipe name, is picked up automatically. If the connection drops (browser closed, host restarted), the calls in flight fail with `extension_unavailable` or `bridge_unavailable` and the next call reconnects. Each call keeps its own timeout (60 s by default, longer for `browser_wait_for_human`), and a reply that arrives after its call timed out is discarded without affecting other calls. The idle connection never keeps the MCP server process alive, and closing the MCP server closes it.
 
 ---
 
@@ -249,12 +250,22 @@ Add `tabpilot` as a `stdio` MCP server in **Claude Code**, **Cursor**, **Claude 
 | `browser_tabs` | List tabs owned by Agent Space | — |
 | `browser_close` | Close an owned tab (or release it cleanly if **Keep agent tabs open** is enabled unless `force: true`) | `tabId`, `force?` |
 | `browser_release` | Release an owned tab back to the user WITHOUT closing it (removes overlay and drops agent ownership when a task is done) | `tabId?` |
-| `browser_snapshot` | Capture visible interactive refs (`e1..eN`) and detected `selectionFields` through the visibility firewall | `tabId?`, `maxElements?`, `includeText?` |
-| `browser_act` | Execute 1–20 batched actions (`goto`, `click`, `fill`, `select`, `press`, `scroll`, `waitFor`) with reactive SPA settle | `actions`, `tabId?`, `visual?`, `snapshotAfter?` |
+| `browser_snapshot` | Capture a full, compact snapshot (visible interactive elements with stable refs `e1..eN`, a `revision`, and detected `selectionFields`) through the visibility firewall; it becomes the base for the diffs `browser_act` returns | `tabId?`, `maxElements?`, `includeText?`, `includeBbox?`, `interactiveOnly?`, `mode?` (`"compact"` \| `"full"`) |
+| `browser_act` | Execute 1–20 batched actions (`goto`, `click`, `fill`, `select`, `press`, `scroll`, `waitFor`) with reactive SPA settle; replies with a snapshot **diff** by default | `actions`, `tabId?`, `visual?`, `snapshotAfter?` (`true` \| `"diff"` \| `"full"` \| `false`), plus the snapshot options above |
 | `browser_screenshot` | Capture a JPEG screenshot of an owned tab | `tabId?`, `quality?` |
 | `browser_wait_for_human` | Raise the browser window and switch the aura/badge to amber for login, 2FA, CAPTCHA, or confirmation | `reason`, `mode?` (`"notify"` \| `"block"`), `tabId?`, `timeoutMs?` |
 | `browser_get_trace` | Retrieve recorded multi-locator steps and `hasSelections` from an Agent Space tab | `tabId?` |
 | `browser_save_recipe` | Validate and save a parameterized JIT workflow (`read-only` or `side-effects`), enforcing LRU & emitting `tools/list_changed` | `recipe` |
+
+### Snapshots: compact, stable refs, diffs by default
+
+To keep each agent turn small, snapshots are **compact** by default and `browser_act` does not resend the whole page after every batch.
+
+- **Compact by default:** only interactive elements (links, buttons, fields, selects, contenteditable, ARIA widgets), no `bbox`, empty fields omitted. Pass `mode: "full"` to get headings, `bbox` and every field (same as `includeBbox: true` + `interactiveOnly: false`), or pick one option at a time: `includeBbox` (adds each element's `{x,y,w,h}`), `interactiveOnly: false` (also lists headings), `includeText` (visible page text, capped at about 4000 characters; on by default for full snapshots, off for diffs), `maxElements` (1–300, default 150).
+- **Stable refs and revisions:** refs (`e1..eN`) stay the same across snapshots of the same document, so a ref from an earlier snapshot is still valid after a diff. Every snapshot carries a `revision` number.
+- **`snapshotAfter` on `browser_act`:** `true` or `"diff"` (the default) returns a diff against the last snapshot you received for that tab; `"full"` always returns a full snapshot; `false` returns no snapshot.
+- **Diff shape:** `kind: "diff"`, `baseRevision` (the snapshot it applies to), `revision`, and `added` (full elements), `removed` (refs) and `changed` (ref plus only the changed fields; `null` means the field is gone). Refs not mentioned are unchanged. A diff carries no page text unless you pass `includeText: true`, and it does not repeat `selectionFields` (selects appear as elements).
+- **Full snapshot fallback:** when the page navigated, your base revision is unknown or stale, or the change is large, `browser_act` returns a full snapshot instead (no `kind`, with `elements`). Call `browser_snapshot` any time you need the whole page again.
 
 ---
 

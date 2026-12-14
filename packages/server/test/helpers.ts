@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { resolveBridgeEndpoint } from "../src/bridge-client.js";
+import { newPipeName } from "../src/paths.js";
 import { LineDecoder, NativeMessageDecoder, encodeLine, encodeNativeMessage } from "@tabpilot/shared";
 
 export const echoRecipe = {
@@ -123,4 +124,87 @@ export const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
 export async function waitUntil(condition: () => boolean, timeoutMs = 2000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!condition() && Date.now() < deadline) await tick(10);
+}
+
+/**
+ * A scriptable stand-in for the native host's bridge endpoint, for testing the MCP-side client.
+ * It publishes itself the way the real host does (random pipe name in the endpoint file on Windows,
+ * a socket in a private directory elsewhere), records every connection and every request line, and
+ * lets a test answer, delay, reorder or drop at will. `stop()` + `start()` simulates a host restart
+ * (on Windows the restarted host listens on a NEW random pipe name).
+ */
+export function fakeBridgeHost(endpoint: string) {
+  interface FakeConnection {
+    socket: net.Socket;
+    /** Parsed request lines, in arrival order. */
+    requests: any[];
+    /** Resolves with the next request not yet taken. */
+    next(): Promise<any>;
+    /** Writes one reply line (or the exact text, when a string is given). */
+    reply(message: unknown): void;
+    readonly closed: boolean;
+  }
+  const connections: FakeConnection[] = [];
+  const sockets = new Set<net.Socket>();
+  let server: net.Server | undefined;
+  let address = "";
+
+  async function start(): Promise<void> {
+    await mkdir(path.dirname(endpoint), { recursive: true, mode: 0o700 });
+    server = net.createServer((socket) => {
+      sockets.add(socket);
+      const decoder = new LineDecoder();
+      const queue: any[] = [];
+      const waiters: Array<() => void> = [];
+      const connection: FakeConnection = {
+        socket,
+        requests: [],
+        async next() {
+          while (queue.length === 0) await new Promise<void>((r) => waiters.push(r));
+          return queue.shift();
+        },
+        reply: (message) => socket.write(typeof message === "string" ? message : encodeLine(message)),
+        get closed() {
+          return socket.destroyed;
+        },
+      };
+      connections.push(connection);
+      socket.on("data", (chunk) => {
+        for (const message of decoder.push(chunk)) {
+          connection.requests.push(message);
+          queue.push(message);
+        }
+        waiters.splice(0).forEach((w) => w());
+      });
+      socket.on("error", () => {});
+      socket.on("close", () => sockets.delete(socket));
+    });
+    if (isWindows) {
+      address = newPipeName();
+      await new Promise<void>((resolve, reject) => server!.once("error", reject).listen(address, resolve));
+      await writeFile(endpoint, `${address}\n`);
+    } else {
+      address = endpoint;
+      await rm(endpoint, { force: true });
+      await new Promise<void>((resolve, reject) => server!.once("error", reject).listen(endpoint, resolve));
+    }
+  }
+
+  async function stop(): Promise<void> {
+    const closing = server;
+    server = undefined;
+    if (!closing) return;
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>((resolve) => closing.close(() => resolve()));
+  }
+
+  return {
+    start,
+    stop,
+    connections,
+    /** The pipe name (Windows) or socket path the host currently listens on. */
+    get address() {
+      return address;
+    },
+  };
 }
