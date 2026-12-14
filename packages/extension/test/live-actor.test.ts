@@ -767,4 +767,39 @@ describe("createLiveActor", () => {
 
     actor.destroy();
   });
+
+  it("reports onProgress right after each click or key press so a navigation that unloads the page can be resumed (S4)", async () => {
+    const dom = new JSDOM(
+      `<!doctype html><body>
+        <label for="q">Query</label><input id="q" type="text" />
+        <button id="go">Go</button>
+      </body>`,
+      { url: "https://shop.example/" },
+    );
+    const doc = dom.window.document;
+    const actor = createLiveActor(doc, { animationMs: 0, settleQuietMs: 10, settleMaxMs: 50 });
+    const snap = actor.snapshot();
+    const qRef = snap.elements.find((e) => e.name === "Query")!.ref;
+    const goRef = snap.elements.find((e) => e.name === "Go")!.ref;
+
+    const progress: Array<{ completedSteps: number; ops: string[] }> = [];
+    const res = await actor.runBatch(
+      [
+        { op: "fill", ref: qRef, value: "boots" },
+        { op: "click", ref: goRef },
+        { op: "press", ref: qRef, key: "Tab" },
+      ],
+      {
+        snapshotAfter: false,
+        onProgress: (p) => progress.push({ completedSteps: p.completedSteps, ops: p.recordedSteps.map((s) => s.op) }),
+      },
+    );
+
+    expect(res).toMatchObject({ ok: true, completedSteps: 3 });
+    expect(progress).toEqual([
+      { completedSteps: 2, ops: ["fill", "click"] },
+      { completedSteps: 3, ops: ["fill", "click"] },
+    ]);
+    actor.destroy();
+  });
 });

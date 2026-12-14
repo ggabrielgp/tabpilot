@@ -1,4 +1,7 @@
+import { LIVE_PROGRESS_MESSAGE_TYPE, LiveProgressMessageSchema, type Step } from "@tabpilot/shared";
 import type { AgentBrowserAdapter, AgentTabInfo, LiveContentMessage } from "./agent-space.js";
+import type { BatchResult, LiveActionInput } from "./live-actor.js";
+import type { PageSnapshot } from "./live-snapshot.js";
 import { installPermissionHook } from "./permission-watcher.js";
 
 const LOAD_TIMEOUT_MS = 30_000;
@@ -74,6 +77,34 @@ async function settleNavigation(tabId: number): Promise<boolean> {
     return true;
   }
   return false;
+}
+
+/**
+ * Collects the progress a content script reports while it runs an `act` batch (S4).
+ * A click or key press can start a full-page navigation that unloads the script before
+ * it can reply, so the progress message is the only proof of how many actions ran.
+ */
+function trackBatchProgress(tabId: number) {
+  const progressId = crypto.randomUUID();
+  let completedSteps: number | undefined;
+  let recordedSteps: Step[] = [];
+  const listener = (raw: unknown, sender?: { tab?: { id?: number } }) => {
+    if (sender?.tab?.id !== tabId) return undefined;
+    const parsed = LiveProgressMessageSchema.safeParse(raw);
+    if (!parsed.success || parsed.data.progressId !== progressId) return undefined;
+    if (completedSteps === undefined || parsed.data.completedSteps >= completedSteps) {
+      completedSteps = parsed.data.completedSteps;
+      recordedSteps = parsed.data.recordedSteps ?? recordedSteps;
+    }
+    return undefined;
+  };
+  browser.runtime.onMessage.addListener(listener);
+  return {
+    progressId,
+    completedSteps: () => completedSteps,
+    recordedSteps: () => recordedSteps,
+    dispose: () => browser.runtime.onMessage.removeListener(listener),
+  };
 }
 
 function toTabInfo(tab: { id?: number; url?: string; title?: string; windowId?: number }, fallbackUrl = ""): AgentTabInfo {
@@ -265,14 +296,64 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
         const mayNavigate = message.actions.some((a) => a.op === "click" || a.op === "press");
         const onlyReadOrWait = message.actions.every((a) => a.op === "waitFor" || a.op === "scroll");
 
-        const settleAfterNav = async () => {
-          await waitForReady(tabId);
-          if (message.snapshotAfter !== false) {
-            await browser.scripting.executeScript({ target: { tabId }, files: [LIVE_SCRIPT] });
-            const freshSnap = await browser.tabs.sendMessage(tabId, { type: "tabpilot:live", action: "snapshot" });
-            return { ok: true, completedSteps: message.actions.length, snapshot: freshSnap };
+        // Clicks and key presses can unload the content script mid-batch; track how far it got.
+        const progress = mayNavigate ? trackBatchProgress(tabId) : null;
+        const outgoing: LiveContentMessage = progress ? { ...message, progressId: progress.progressId } : message;
+
+        const freshSnapshot = async () => {
+          await browser.scripting.executeScript({ target: { tabId }, files: [LIVE_SCRIPT] });
+          return (await browser.tabs.sendMessage(tabId, { type: "tabpilot:live", action: "snapshot" })) as PageSnapshot;
+        };
+
+        const interrupted = (completedSteps: number, reason: string): BatchResult => ({
+          ok: false,
+          code: "step_failed",
+          message: `A click or key press navigated the page but the remaining actions could not be resumed: ${reason}.`,
+          completedSteps,
+          navigationInterrupted: true,
+        });
+
+        // The content script was unloaded by a navigation it started: wait for the new page and
+        // resume what did not run there. Never report an action done that was not confirmed.
+        // `ifStillRunning` handles a navigation that did not unload the script (e.g. it was aborted).
+        const resumeAfterNav = async (ifStillRunning?: () => Promise<unknown>): Promise<unknown> => {
+          try {
+            await waitForReady(tabId);
+          } catch (err) {
+            return interrupted(progress?.completedSteps() ?? 0, err instanceof Error ? err.message : String(err));
           }
-          return { ok: true, completedSteps: message.actions.length };
+          if (ifStillRunning) {
+            const alive = await browser.tabs
+              .sendMessage(tabId, { type: "tabpilot:live", action: "ping" })
+              .then((pong) => Boolean((pong as { ok?: boolean } | undefined)?.ok))
+              .catch(() => false);
+            if (alive) return ifStillRunning();
+          }
+          const done = progress?.completedSteps();
+          if (done === undefined) {
+            return interrupted(0, "the page did not report how many actions ran before it unloaded");
+          }
+          const recordedSteps = progress!.recordedSteps();
+          const rest: LiveActionInput[] = message.actions.slice(done);
+          if (rest.length > 0) {
+            return { ok: true, completedSteps: done, navigated: true, remainingActions: rest, recordedSteps };
+          }
+          if (message.snapshotAfter === false) return { ok: true, completedSteps: done, recordedSteps };
+          return { ok: true, completedSteps: done, recordedSteps, snapshot: await freshSnapshot() };
+        };
+
+        // Normal reply from a content script that survived the whole batch.
+        const settleReply = async (raw: unknown) => {
+          const reply = raw as
+            | { ok?: boolean; completedSteps?: number; navigateTo?: string; snapshot?: unknown }
+            | undefined;
+          if (reply?.ok && !reply.navigateTo && mayNavigate) {
+            const navigated = await settleNavigation(tabId);
+            if (navigated && message.snapshotAfter !== false) {
+              return { ...reply, snapshot: await freshSnapshot() };
+            }
+          }
+          return reply;
         };
 
         // Race sendMessage against full-page navigation start so Firefox never hangs
@@ -291,33 +372,20 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
           : null;
 
         try {
-          const msgPromise = browser.tabs.sendMessage(tabId, message);
+          const msgPromise = browser.tabs.sendMessage(tabId, outgoing);
           if (navStarted) msgPromise.catch(() => {});
           const raced = navStarted ? await Promise.race([msgPromise, navStarted]) : await msgPromise;
           removeNavListener?.();
 
           if (raced && typeof raced === "object" && "__navStarted" in raced) {
-            return settleAfterNav();
+            return await resumeAfterNav(async () => settleReply(await msgPromise));
           }
-
-          const reply = raced as
-            | { ok?: boolean; completedSteps?: number; navigateTo?: string; snapshot?: unknown }
-            | undefined;
-
-          if (reply?.ok && !reply.navigateTo && mayNavigate) {
-            const navigated = await settleNavigation(tabId);
-            if (navigated && message.snapshotAfter !== false) {
-              await browser.scripting.executeScript({ target: { tabId }, files: [LIVE_SCRIPT] });
-              const freshSnap = await browser.tabs.sendMessage(tabId, { type: "tabpilot:live", action: "snapshot" });
-              return { ...reply, snapshot: freshSnap };
-            }
-          }
-          return reply;
+          return await settleReply(raced);
         } catch (err) {
           removeNavListener?.();
           if (DISCONNECT_RE.test(String(err))) {
             if (mayNavigate) {
-              return settleAfterNav();
+              return resumeAfterNav();
             }
             if (onlyReadOrWait) {
               await settleNavigation(tabId);
@@ -326,6 +394,8 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
             }
           }
           throw err;
+        } finally {
+          progress?.dispose();
         }
       }
 

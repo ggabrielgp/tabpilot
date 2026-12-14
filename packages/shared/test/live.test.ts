@@ -3,8 +3,10 @@ import {
   BrowserCommandSchema,
   BrowserPromptTypeSchema,
   HttpUrlSchema,
+  LIVE_PROGRESS_MESSAGE_TYPE,
   LIVE_TOOL_NAMES,
   LiveActionSchema,
+  LiveProgressMessageSchema,
   LiveRefSchema,
   LocaleSchema,
   UserConfigSchema,
@@ -348,5 +350,18 @@ describe("LocaleSchema and UserConfigSchema", () => {
     expect(notif).toBe("notifications");
     expect(BrowserPromptTypeSchema.safeParse("camera").success).toBe(false);
     expect(BrowserPromptTypeSchema.safeParse("").success).toBe(false);
+  });
+
+  it("validates live progress messages reported before a navigation unloads the page (S4)", () => {
+    const ok = { type: LIVE_PROGRESS_MESSAGE_TYPE, progressId: "abc", completedSteps: 1 };
+    expect(LiveProgressMessageSchema.parse(ok)).toEqual(ok);
+    expect(
+      LiveProgressMessageSchema.safeParse({ ...ok, recordedSteps: [{ op: "goto", url: "https://example.com/" }] }).success,
+    ).toBe(true);
+    expect(LiveProgressMessageSchema.safeParse({ ...ok, completedSteps: -1 }).success).toBe(false);
+    expect(LiveProgressMessageSchema.safeParse({ ...ok, completedSteps: 1.5 }).success).toBe(false);
+    expect(LiveProgressMessageSchema.safeParse({ ...ok, progressId: "" }).success).toBe(false);
+    expect(LiveProgressMessageSchema.safeParse({ ...ok, extra: true }).success).toBe(false);
+    expect(LiveProgressMessageSchema.safeParse({ ...ok, type: "tabpilot:live-event" }).success).toBe(false);
   });
 });

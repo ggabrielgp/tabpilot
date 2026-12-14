@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { TargetSchema } from "./recipe.js";
+import { StepSchema, TargetSchema } from "./recipe.js";
 
 /**
  * Live browser agent protocol schemas (V2 Milestone 1).
@@ -156,6 +156,21 @@ export const BrowserCommandSchema = z.discriminatedUnion("action", [
   }),
 ]);
 
+/**
+ * Progress a live content script reports (fire-and-forget) right after a click or
+ * key press, i.e. an action that may start a full-page navigation and unload the
+ * script before it can reply. It tells the background how many actions of the batch
+ * already ran so the rest can resume on the new page (S4).
+ */
+export const LIVE_PROGRESS_MESSAGE_TYPE = "tabpilot:live-progress";
+
+export const LiveProgressMessageSchema = z.strictObject({
+  type: z.literal(LIVE_PROGRESS_MESSAGE_TYPE),
+  progressId: z.string().min(1).max(100),
+  completedSteps: z.int().min(0).max(20),
+  recordedSteps: z.array(StepSchema).max(20).optional(),
+});
+
 export const LIVE_TOOL_NAMES = [
   "browser_open",
   "browser_tabs",
@@ -183,6 +198,7 @@ export const UserConfigSchema = z.strictObject({
 
 export type LiveRef = z.infer<typeof LiveRefSchema>;
 export type LiveAction = z.infer<typeof LiveActionSchema>;
+export type LiveProgressMessage = z.infer<typeof LiveProgressMessageSchema>;
 export type BrowserCommand = z.infer<typeof BrowserCommandSchema>;
 export type LiveToolName = (typeof LIVE_TOOL_NAMES)[number];
 export type Locale = z.infer<typeof LocaleSchema>;

@@ -44,6 +44,8 @@ export type LiveContentMessage =
       visual?: boolean;
       snapshotAfter?: boolean;
       locale?: Locale;
+      /** Set by the browser adapter so the content script can report progress before a navigation unloads it. */
+      progressId?: string;
     }
   | { type: "tabpilot:live"; action: "pause" }
   | { type: "tabpilot:live"; action: "set_standby"; text?: string; locale?: Locale }
@@ -593,10 +595,24 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
               const step = reply.step
                 ? { ...reply.step, index: reply.step.index + completedOffset }
                 : undefined;
+              if (reply.navigationInterrupted) {
+                return failure(
+                  reply.code,
+                  `${reply.message} Confirmed completed: ${completedOffset + reply.completedSteps} of ${command.actions.length} actions; the rest did not run.`,
+                  step,
+                );
+              }
               return failure(reply.code, reply.message, step);
             }
 
             completedOffset += reply.completedSteps;
+
+            if (reply.navigated) {
+              // A click/key press navigated the page and unloaded the content script mid-batch:
+              // the adapter already waited for the new page, so run the rest of the batch there.
+              remaining = reply.remainingActions ?? [];
+              continue;
+            }
 
             if (reply.navigateTo !== undefined) {
               const navPromptBlocked = await checkPendingBrowserPrompt(resolved.tabId);

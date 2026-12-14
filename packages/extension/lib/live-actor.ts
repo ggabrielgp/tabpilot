@@ -46,6 +46,12 @@ export interface BatchSuccess {
   navigateTo?: string;
   nextIndex?: number;
   remainingActions?: LiveActionInput[];
+  /**
+   * Set by the browser adapter (never by the content script) when a click or key press
+   * navigated the page and unloaded the content script mid-batch: `completedSteps` actions
+   * ran and `remainingActions` still have to run on the new page.
+   */
+  navigated?: true;
   snapshot?: PageSnapshot;
   recordedSteps?: Step[];
 }
@@ -56,6 +62,12 @@ export interface BatchFailure {
   message: string;
   completedSteps: number;
   paused?: true;
+  /**
+   * Set by the browser adapter when the page navigated mid-batch but the remaining actions
+   * could not be resumed on the new page (load timeout, unknown progress). `completedSteps`
+   * is the number of actions confirmed to have run; the rest did not.
+   */
+  navigationInterrupted?: true;
   step?: BatchStepInfo;
   recordedSteps?: Step[];
 }
@@ -78,10 +90,21 @@ export interface LiveActorOptions {
   onCornerChange?: (corner: PillCorner) => void;
 }
 
+export interface BatchProgress {
+  completedSteps: number;
+  recordedSteps: Step[];
+}
+
 export interface RunBatchOptions {
   visual?: boolean;
   snapshotAfter?: boolean;
   onGoto?: (url: string) => Promise<void>;
+  /**
+   * Called synchronously right after a click or key press ran, before the page settles.
+   * Such an action may start a full-page navigation that unloads the script before the
+   * batch can reply, so this is the only way to learn how many actions already ran.
+   */
+  onProgress?: (progress: BatchProgress) => void;
 }
 
 export interface LiveActor {
@@ -695,6 +718,7 @@ export function createLiveActor(doc: Document, options: LiveActorOptions = {}): 
               (el as HTMLElement).click();
               recordedSteps.push({ op: "click", target: recordedTarget });
               completedSteps++;
+              runOptions.onProgress?.({ completedSteps, recordedSteps: [...recordedSteps] });
 
               if (paused) {
                 settler.cancel();
@@ -767,6 +791,7 @@ export function createLiveActor(doc: Document, options: LiveActorOptions = {}): 
               }
 
               completedSteps++;
+              runOptions.onProgress?.({ completedSteps, recordedSteps: [...recordedSteps] });
               if (paused) {
                 settler.cancel();
                 return pausedFailure(completedSteps, recordedSteps);

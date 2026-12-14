@@ -1,3 +1,4 @@
+import { LIVE_PROGRESS_MESSAGE_TYPE } from "@tabpilot/shared";
 import type { LiveContentMessage } from "@/lib/agent-space";
 import { normalizeLocale } from "@/lib/i18n";
 import { createLiveActor } from "@/lib/live-actor";
@@ -59,6 +60,21 @@ export default defineContentScript({
           return actor.runBatch(msg.actions, {
             ...(msg.visual !== undefined ? { visual: msg.visual } : {}),
             ...(msg.snapshotAfter !== undefined ? { snapshotAfter: msg.snapshotAfter } : {}),
+            ...(msg.progressId !== undefined
+              ? {
+                  // A click/key press may navigate and unload this script before the batch replies.
+                  onProgress: (progress) => {
+                    void browser.runtime
+                      .sendMessage({
+                        type: LIVE_PROGRESS_MESSAGE_TYPE,
+                        progressId: msg.progressId,
+                        completedSteps: progress.completedSteps,
+                        recordedSteps: progress.recordedSteps,
+                      })
+                      .catch(() => {});
+                  },
+                }
+              : {}),
           });
 
         case "pause":

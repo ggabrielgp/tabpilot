@@ -1324,4 +1324,81 @@ describe("createAgentSpace", () => {
       args: [11, { type: "tabpilot:live", action: "set_corner", corner: "top-left" }],
     });
   });
+
+  it("runs the remaining actions after the adapter reports a click-triggered navigation and sums completedSteps (S4)", async () => {
+    const sent: unknown[][] = [];
+    let actCallCount = 0;
+    const { adapter, calls } = createFakeAdapter({
+      onLiveMessage(_tabId, msg) {
+        if (msg.action !== "act") return { ok: true };
+        sent.push(msg.actions);
+        actCallCount++;
+        if (actCallCount === 1) {
+          return {
+            ok: true,
+            completedSteps: 1,
+            navigated: true,
+            remainingActions: msg.actions.slice(1),
+            recordedSteps: [{ op: "click", target: { locators: [{ kind: "text", value: "Next" }] } }],
+          } as unknown as BatchResult;
+        }
+        return { ok: true, completedSteps: msg.actions.length } satisfies BatchResult;
+      },
+    });
+    const space = createAgentSpace(adapter);
+    await space.execute({ action: "open", url: "https://example.com/start" });
+
+    const res = await space.execute({
+      action: "act",
+      actions: [
+        { op: "click", ref: "e1" },
+        { op: "fill", ref: "e2", value: "hello" },
+      ],
+      snapshotAfter: false,
+    });
+
+    expect(sent).toEqual([
+      [
+        { op: "click", ref: "e1" },
+        { op: "fill", ref: "e2", value: "hello" },
+      ],
+      [{ op: "fill", ref: "e2", value: "hello" }],
+    ]);
+    expect(res).toMatchObject({ ok: true, result: { completedSteps: 2 } });
+    expect(calls.filter((c) => c.method === "navigate")).toHaveLength(0);
+  });
+
+  it("names the confirmed completed count when the adapter could not resume after a click-triggered navigation (S4)", async () => {
+    const { adapter } = createFakeAdapter({
+      onLiveMessage(_tabId, msg) {
+        if (msg.action !== "act") return { ok: true };
+        return {
+          ok: false,
+          code: "step_failed",
+          message: "A click or key press navigated the page but the remaining actions could not be resumed: timeout.",
+          completedSteps: 1,
+          navigationInterrupted: true,
+        } satisfies BatchResult;
+      },
+    });
+    const space = createAgentSpace(adapter);
+    await space.execute({ action: "open", url: "https://example.com/start" });
+
+    const res = await space.execute({
+      action: "act",
+      actions: [
+        { op: "click", ref: "e1" },
+        { op: "fill", ref: "e2", value: "hello" },
+      ],
+    });
+
+    expect(res).toEqual({
+      ok: false,
+      error: {
+        code: "step_failed",
+        message:
+          "A click or key press navigated the page but the remaining actions could not be resumed: timeout. Confirmed completed: 1 of 2 actions; the rest did not run.",
+      },
+    });
+  });
 });
