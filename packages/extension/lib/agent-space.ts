@@ -69,6 +69,11 @@ export interface AgentBrowserAdapter {
   navigate(tabId: number, url: string): Promise<AgentTabInfo>;
   getTab(tabId: number): Promise<AgentTabInfo | null>;
   closeTab(tabId: number): Promise<void>;
+  /**
+   * Makes sure the live content script runs in the tab's current document. Implementations track this
+   * per tab + document, so calling it before every action is free once the script is known alive:
+   * it must not send a probe message in that case.
+   */
   injectLiveScript(tabId: number): Promise<void>;
   injectPermissionHook?(tabId: number, channelToken: string): Promise<void>;
   sendLiveMessage(tabId: number, message: LiveContentMessage): Promise<unknown>;

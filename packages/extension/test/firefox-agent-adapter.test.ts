@@ -15,9 +15,16 @@ interface FakeBrowserOptions {
   reportProgress?: boolean;
   /** When true a navigation started by a click never finishes loading. */
   hangNavigation?: boolean;
+  /** When true the content script runs the batch but the reply is lost (page went away): post-delivery error. */
+  dropReplyAfterDelivery?: boolean;
+  /** When true `scripting.executeScript({ files })` never actually loads the content script. */
+  neverLoadScript?: boolean;
 }
 
+/** No listener in the tab at send time: the message was never delivered. */
 const DISCONNECT = "Could not establish connection. Receiving end does not exist.";
+/** The page went away after the message was delivered: it may have run (even partly). */
+const POST_DELIVERY = "Message manager disconnected";
 const START_URL = "https://shop.example/";
 const NEXT_URL = "https://shop.example/next";
 
@@ -33,6 +40,8 @@ function installFakeBrowser(options: FakeBrowserOptions = {}) {
   const executed: Executed[] = [];
   const actMessages: LiveAction[][] = [];
   const snapshotMessages: Array<Record<string, unknown>> = [];
+  const sent: string[] = [];
+  let injections = 0;
   let docId = 0;
   let scriptDocId = -1;
 
@@ -51,7 +60,10 @@ function installFakeBrowser(options: FakeBrowserOptions = {}) {
     }, 20);
   };
 
+  const removed = new Set<Listener>();
+
   const sendMessage = async (_tabId: number, msg: any) => {
+    sent.push(msg.action);
     if (msg.action === "ping") {
       if (scriptDocId !== docId) throw new Error(DISCONNECT);
       return { ok: true };
@@ -82,9 +94,21 @@ function installFakeBrowser(options: FakeBrowserOptions = {}) {
           }
         }
         startNavigation(NEXT_URL);
-        throw new Error(DISCONNECT);
+        throw new Error(POST_DELIVERY);
+      }
+      if (action.op === "click" && action.ref === "slow-go") {
+        // The navigation is already under way when the reply is sent, but its event has not reached the
+        // background yet: only the tab status says so.
+        docId++;
+        tab.status = "loading";
+        setTimeout(() => {
+          tab.url = NEXT_URL;
+          tab.status = "complete";
+          fireUpdated({ status: "complete" });
+        }, 20);
       }
     }
+    if (options.dropReplyAfterDelivery) throw new Error(POST_DELIVERY);
     return {
       ok: true,
       completedSteps: actions.length,
@@ -111,12 +135,14 @@ function installFakeBrowser(options: FakeBrowserOptions = {}) {
         return { ...tab };
       },
       sendMessage,
+      onRemoved: { addListener: (l: Listener) => removed.add(l), removeListener: (l: Listener) => removed.delete(l) },
       onUpdated: { addListener: (l: Listener) => updated.add(l), removeListener: (l: Listener) => updated.delete(l) },
     },
     scripting: {
       executeScript: async (details: { files?: string[]; func?: unknown }) => {
         if (details.files) {
-          scriptDocId = docId;
+          injections++;
+          if (!options.neverLoadScript) scriptDocId = docId;
           return [];
         }
         return [{ result: tab.status === "complete" ? "complete" : "loading" }];
@@ -124,7 +150,27 @@ function installFakeBrowser(options: FakeBrowserOptions = {}) {
     },
   };
   vi.stubGlobal("browser", fake);
-  return { tab, executed, actMessages, snapshotMessages, listenerCount: () => messages.size + updated.size };
+  return {
+    tab,
+    executed,
+    actMessages,
+    snapshotMessages,
+    sent,
+    injections: () => injections,
+    pings: () => sent.filter((a) => a === "ping").length,
+    /** Full reload of the same URL: new document, content script gone, `loading` event fired. */
+    reload: () => startNavigation(tab.url),
+    /** The document is replaced without any event reaching the extension (e.g. a missed or late event). */
+    dropScriptSilently: () => {
+      docId++;
+    },
+    /** The tab is closed. */
+    closeTab: () => {
+      docId++;
+      for (const listener of [...removed]) listener(tab.id, { windowId: tab.windowId, isWindowClosing: false });
+    },
+    listenerCount: () => messages.size + updated.size + removed.size,
+  };
 }
 
 async function openShop() {
@@ -146,6 +192,8 @@ describe("firefox adapter + agent space: navigation inside a browser_act batch (
   it("resumes the actions after a navigating click on the new page and reports completedSteps honestly", async () => {
     const fake = installFakeBrowser();
     const space = await openShop();
+    // The adapter keeps one tab-tracking listener for its lifetime; per-action listeners must not leak.
+    const baselineListeners = fake.listenerCount();
 
     const res = await space.execute({
       action: "act",
@@ -162,7 +210,7 @@ describe("firefox adapter + agent space: navigation inside a browser_act batch (
     ]);
     expect(res).toMatchObject({ ok: true, result: { url: NEXT_URL, completedSteps: 2 } });
     expect(fake.actMessages).toHaveLength(2);
-    expect(fake.listenerCount()).toBe(0);
+    expect(fake.listenerCount()).toBe(baselineListeners);
   });
 
   it("returns a fresh snapshot of the new page when the navigating click is the last action", async () => {
@@ -269,5 +317,164 @@ describe("firefox adapter + agent space: navigation inside a browser_act batch (
 
     expect(fake.executed).toEqual([{ op: "fill", url: NEXT_URL }]);
     expect(res).toMatchObject({ ok: true, result: { url: NEXT_URL, completedSteps: 2 } });
+  });
+});
+
+describe("firefox adapter: content script is injected once per document (S5)", () => {
+  beforeEach(() => {
+    vi.unstubAllGlobals();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  const fillBatch = { action: "act" as const, actions: [{ op: "fill" as const, ref: "e2", value: "x" }], snapshotAfter: false as const };
+
+  it("sends consecutive actions on the same tab without a ping or a new injection", async () => {
+    const fake = installFakeBrowser();
+    const space = await openShop();
+    const injectionsAfterOpen = fake.injections();
+    const pingsAfterOpen = fake.pings();
+
+    for (let i = 0; i < 3; i++) expect((await space.execute(fillBatch)).ok).toBe(true);
+    expect((await space.execute({ action: "snapshot" })).ok).toBe(true);
+
+    expect(fake.pings()).toBe(pingsAfterOpen);
+    expect(fake.injections()).toBe(injectionsAfterOpen);
+    // One message per action: nothing else travels to the tab between actions.
+    expect(fake.sent.slice(-4)).toEqual(["act", "act", "act", "snapshot"]);
+  });
+
+  it("re-injects without probing after a reload, then goes back to direct sends", async () => {
+    vi.useFakeTimers();
+    const fake = installFakeBrowser();
+    const space = createAgentSpace(createFirefoxAgentAdapter());
+    const opening = space.execute({ action: "open", url: START_URL });
+    await vi.advanceTimersByTimeAsync(100);
+    expect((await opening).ok).toBe(true);
+    expect((await space.execute(fillBatch)).ok).toBe(true);
+    const injectionsBefore = fake.injections();
+    const pingsBefore = fake.pings();
+
+    fake.reload();
+    await vi.advanceTimersByTimeAsync(100);
+    const acting = space.execute(fillBatch);
+    await vi.advanceTimersByTimeAsync(100);
+    expect((await acting).ok).toBe(true);
+    expect(fake.injections()).toBe(injectionsBefore + 1);
+    expect(fake.pings()).toBe(pingsBefore);
+    expect(fake.executed.at(-1)).toEqual({ op: "fill", url: START_URL });
+
+    expect((await space.execute(fillBatch)).ok).toBe(true);
+    expect(fake.injections()).toBe(injectionsBefore + 1);
+  });
+
+  it("re-injects on the next action after the tab was removed and its id reused", async () => {
+    const fake = installFakeBrowser();
+    const space = await openShop();
+    const injectionsBefore = fake.injections();
+
+    fake.closeTab();
+    expect((await space.execute(fillBatch)).ok).toBe(true);
+
+    expect(fake.injections()).toBe(injectionsBefore + 1);
+  });
+
+  it("injects and retries exactly once when the receiver is missing (the message was not delivered)", async () => {
+    const fake = installFakeBrowser();
+    const space = await openShop();
+    const injectionsBefore = fake.injections();
+    fake.dropScriptSilently();
+
+    const res = await space.execute(fillBatch);
+
+    expect(res).toMatchObject({ ok: true, result: { completedSteps: 1 } });
+    expect(fake.injections()).toBe(injectionsBefore + 1);
+    expect(fake.actMessages).toHaveLength(1);
+    expect(fake.executed.filter((e) => e.op === "fill")).toHaveLength(1);
+  });
+
+  it("injects and retries a missing-receiver batch with a click once, without running the click twice", async () => {
+    const fake = installFakeBrowser();
+    const space = await openShop();
+    const injectionsBefore = fake.injections();
+    fake.dropScriptSilently();
+
+    const res = await space.execute({ action: "act", actions: [{ op: "click", ref: "e1" }], snapshotAfter: false });
+
+    expect(res).toMatchObject({ ok: true, result: { completedSteps: 1 } });
+    expect(fake.injections()).toBe(injectionsBefore + 1);
+    expect(fake.executed.filter((e) => e.op === "click")).toHaveLength(1);
+  });
+
+  it("injects and retries a missing-receiver snapshot once", async () => {
+    const fake = installFakeBrowser();
+    const space = await openShop();
+    fake.dropScriptSilently();
+
+    const res = await space.execute({ action: "snapshot" });
+
+    expect(res.ok).toBe(true);
+    expect(fake.snapshotMessages).toHaveLength(1);
+  });
+
+  it("does not retry more than once when the receiver is still missing after the injection", async () => {
+    const fake = installFakeBrowser({ neverLoadScript: true });
+    const space = createAgentSpace(createFirefoxAgentAdapter());
+    await space.execute({ action: "open", url: START_URL });
+
+    const res = await space.execute(fillBatch);
+
+    expect(res.ok).toBe(false);
+    expect(fake.sent.filter((a) => a === "act")).toHaveLength(2);
+    expect(fake.executed).toEqual([]);
+  });
+
+  it("never re-runs a batch that was delivered and then lost its reply", async () => {
+    const fake = installFakeBrowser({ dropReplyAfterDelivery: true });
+    const space = await openShop();
+    const injectionsBefore = fake.injections();
+
+    const res = await space.execute(fillBatch);
+
+    expect(res.ok).toBe(false);
+    expect(fake.executed.filter((e) => e.op === "fill")).toHaveLength(1);
+    expect(fake.actMessages).toHaveLength(1);
+    expect(fake.injections()).toBe(injectionsBefore);
+  });
+
+  it("does not wait a fixed settle window after a click that did not navigate", async () => {
+    vi.useFakeTimers();
+    installFakeBrowser();
+    const space = createAgentSpace(createFirefoxAgentAdapter());
+    const opening = space.execute({ action: "open", url: START_URL });
+    await vi.advanceTimersByTimeAsync(100);
+    expect((await opening).ok).toBe(true);
+
+    let settled = false;
+    const acting = space.execute({ action: "act", actions: [{ op: "click", ref: "e1" }] }).then((res) => {
+      settled = true;
+      return res;
+    });
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(settled).toBe(true);
+    expect((await acting).ok).toBe(true);
+  });
+
+  it("still detects a navigation that is under way when the reply arrives and snapshots the new page", async () => {
+    vi.useFakeTimers();
+    installFakeBrowser();
+    const space = createAgentSpace(createFirefoxAgentAdapter());
+    const opening = space.execute({ action: "open", url: START_URL });
+    await vi.advanceTimersByTimeAsync(100);
+    expect((await opening).ok).toBe(true);
+
+    const acting = space.execute({ action: "act", actions: [{ op: "click", ref: "slow-go" }] });
+    await vi.advanceTimersByTimeAsync(500);
+    const res = await acting;
+
+    expect(res).toMatchObject({ ok: true, result: { url: NEXT_URL, snapshot: { url: NEXT_URL } } });
   });
 });

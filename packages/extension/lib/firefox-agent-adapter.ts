@@ -6,11 +6,16 @@ import { pickSnapshotOptions } from "./snapshot-diff.js";
 import { installPermissionHook } from "./permission-watcher.js";
 
 const LOAD_TIMEOUT_MS = 30_000;
-const SETTLE_MS = 150;
 const INTERACTIVE_PROBE_INTERVAL_MS = 150;
 const LIVE_SCRIPT = "/content-scripts/live.js";
 const DATA_URI_RE = /^data:([^;]+);base64,(.*)$/s;
 const DISCONNECT_RE = /Receiving end does not exist|Could not establish connection|Message manager disconnected|channel closed/i;
+/**
+ * The browser found no listener in the tab at send time, so the message was never delivered and
+ * sending it again cannot run anything twice. The other disconnect errors ("Message manager
+ * disconnected", "channel closed") happen after delivery, when the page went away mid-handler.
+ */
+const MISSING_RECEIVER_RE = /Receiving end does not exist|Could not establish connection/i;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -51,33 +56,22 @@ async function waitForReady(
 }
 
 /**
- * Briefly watches for a navigation triggered by a click/Enter action.
- * Returns true if the tab entered "loading" and then became interactive/complete.
+ * Waits for the page to become ready when the tab is already navigating; returns true if it was.
+ *
+ * There is deliberately no fixed "did a navigation start?" window after a click (it used to be a
+ * 150 ms SETTLE_MS paid by every non-navigating click). A click that returns a snapshot has already
+ * waited for the page's DOM to go quiet inside the content script (`createDomSettler`, at least
+ * DEFAULT_SETTLE_QUIET_MS), so a navigation the click started is under way by the time the reply
+ * arrives and shows up either as a `loading` event during the request (the race in `act`) or as
+ * `tab.status === "loading"` here. A click that is the last action of a `snapshotAfter: false` batch
+ * returns nothing to refresh; a navigation it starts later is picked up by the next action, because
+ * the tab-tracking listener marks the document dead on `loading`.
  */
-async function settleNavigation(tabId: number): Promise<boolean> {
+async function waitIfNavigating(tabId: number): Promise<boolean> {
   const current = await browser.tabs.get(tabId);
-  if (current.status === "loading") {
-    await waitForReady(tabId);
-    return true;
-  }
-  const started = await new Promise<boolean>((resolve) => {
-    const timer = setTimeout(() => {
-      browser.tabs.onUpdated.removeListener(listener);
-      resolve(false);
-    }, SETTLE_MS);
-    const listener = (id: number, info: { status?: string }) => {
-      if (id !== tabId || info.status !== "loading") return;
-      clearTimeout(timer);
-      browser.tabs.onUpdated.removeListener(listener);
-      resolve(true);
-    };
-    browser.tabs.onUpdated.addListener(listener);
-  });
-  if (started) {
-    await waitForReady(tabId);
-    return true;
-  }
-  return false;
+  if (current.status !== "loading") return false;
+  await waitForReady(tabId);
+  return true;
 }
 
 /**
@@ -124,6 +118,91 @@ function toTabInfo(tab: { id?: number; url?: string; title?: string; windowId?: 
 export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
   let agentWindowId: number | null = null;
 
+  // --- Live content script liveness, per tab + document (S5) ---------------------------------
+  // "alive": the script answered or was injected into the current document, so messages go out
+  //          directly. "dead": the document is known to be gone or going (loading, removed, a
+  //          missing receiver), so the next use injects without probing. Absent: never seen, probe
+  //          once with a ping. A tab's generation changes on every invalidation, so a probe or an
+  //          injection that raced with a navigation cannot mark the new document alive.
+  const liveState = new Map<number, "alive" | "dead">();
+  const generations = new Map<number, number>();
+  let tracking = false;
+
+  const generationOf = (tabId: number): number => generations.get(tabId) ?? 0;
+  const markAlive = (tabId: number, generation: number): void => {
+    if (generationOf(tabId) === generation) liveState.set(tabId, "alive");
+  };
+  const invalidate = (tabId: number): void => {
+    liveState.set(tabId, "dead");
+    generations.set(tabId, generationOf(tabId) + 1);
+  };
+  const forget = (tabId: number): void => {
+    liveState.delete(tabId);
+    generations.delete(tabId);
+  };
+
+  const ensureTracking = (): void => {
+    if (tracking) return;
+    const tabs = browser.tabs;
+    if (!tabs?.onUpdated?.addListener) return;
+    tracking = true;
+    // A new document (load, reload, navigation) or a URL change drops the content script.
+    tabs.onUpdated.addListener((tabId, info) => {
+      if (info.status === "loading" || info.url !== undefined) invalidate(tabId);
+    });
+    tabs.onRemoved?.addListener((tabId) => forget(tabId));
+    tabs.onReplaced?.addListener((addedTabId, removedTabId) => {
+      forget(removedTabId);
+      forget(addedTabId);
+    });
+  };
+
+  /** The only place that talks to the live script; keeps liveness in step with what the browser says. */
+  const send = async (tabId: number, message: unknown): Promise<unknown> => {
+    const generation = generationOf(tabId);
+    try {
+      const reply = await browser.tabs.sendMessage(tabId, message);
+      markAlive(tabId, generation);
+      return reply;
+    } catch (err) {
+      if (DISCONNECT_RE.test(String(err))) invalidate(tabId);
+      throw err;
+    }
+  };
+
+  /** Loads the live script into the current document (a no-op if it already runs there). */
+  const injectNow = async (tabId: number): Promise<void> => {
+    const generation = generationOf(tabId);
+    await browser.scripting.executeScript({ target: { tabId }, files: [LIVE_SCRIPT] });
+    markAlive(tabId, generation);
+  };
+
+  const reinject = async (tabId: number): Promise<void> => {
+    await waitForReady(tabId);
+    await injectNow(tabId);
+  };
+
+  const pingAlive = (tabId: number): Promise<boolean> =>
+    send(tabId, { type: "tabpilot:live", action: "ping" }).then(
+      (pong) => Boolean((pong as { ok?: boolean } | undefined)?.ok),
+      () => false,
+    );
+
+  /**
+   * Sends `message`; if the receiver is missing (so the message was not delivered) injects the
+   * script and sends it exactly once more. With `idempotent`, any disconnect is retried too.
+   */
+  const sendWithReinject = async (tabId: number, message: unknown, idempotent = false): Promise<unknown> => {
+    try {
+      return await send(tabId, message);
+    } catch (err) {
+      const text = String(err);
+      if (!MISSING_RECEIVER_RE.test(text) && !(idempotent && DISCONNECT_RE.test(text))) throw err;
+      await reinject(tabId);
+      return send(tabId, message);
+    }
+  };
+
   const hasValidAgentWindow = async (): Promise<boolean> => {
     if (agentWindowId === null) return false;
     try {
@@ -157,9 +236,11 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
     },
 
     async openTab(url: string): Promise<AgentTabInfo> {
+      ensureTracking();
       if (await hasValidAgentWindow()) {
         const tab = await browser.tabs.create({ windowId: agentWindowId!, url, active: true });
         if (tab.id === undefined) throw new Error("browser did not return a tab id");
+        invalidate(tab.id);
         try {
           await waitForReady(tab.id, { requireRealUrl: true });
         } catch (err) {
@@ -190,6 +271,7 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
       if (tabId === undefined) {
         throw new Error("browser did not return an initial Agent Space tab id");
       }
+      invalidate(tabId);
 
       try {
         await waitForReady(tabId, { requireRealUrl: true });
@@ -202,6 +284,8 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
     },
 
     async navigate(tabId: number, url: string): Promise<AgentTabInfo> {
+      ensureTracking();
+      invalidate(tabId);
       const started = new Promise<void>((resolve) => {
         const timer = setTimeout(() => {
           browser.tabs.onUpdated.removeListener(listener);
@@ -234,19 +318,17 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
 
     async closeTab(tabId: number): Promise<void> {
       await browser.tabs.remove(tabId);
+      forget(tabId);
     },
 
     async injectLiveScript(tabId: number): Promise<void> {
-      try {
-        const pong = (await browser.tabs.sendMessage(tabId, { type: "tabpilot:live", action: "ping" })) as
-          | { ok?: boolean }
-          | undefined;
-        if (pong?.ok) return;
-      } catch {
-        // Script not loaded on this page yet; wait for interactive readiness and inject.
-      }
-      await waitForReady(tabId);
-      await browser.scripting.executeScript({ target: { tabId }, files: [LIVE_SCRIPT] });
+      ensureTracking();
+      const state = liveState.get(tabId);
+      // Known alive in this document: nothing to probe or inject (the common case after the first action).
+      if (state === "alive") return;
+      // Never seen: probe once. A known-dead document is not probed; it is going away or already gone.
+      if (state === undefined && (await pingAlive(tabId))) return;
+      await reinject(tabId);
     },
 
     async injectPermissionHook(tabId: number, channelToken: string): Promise<void> {
@@ -264,6 +346,7 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
     },
 
     async sendLiveMessage(tabId: number, message: LiveContentMessage): Promise<unknown> {
+      ensureTracking();
       // Control signals must not block waiting for page loads.
       if (
         message.action === "ping" ||
@@ -275,36 +358,26 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
         message.action === "init_permission_bridge" ||
         message.action === "check_pending_prompt"
       ) {
-        return browser.tabs.sendMessage(tabId, message);
+        return send(tabId, message);
       }
 
-      if (message.action === "snapshot") {
-        for (let attempt = 0; attempt < 2; attempt++) {
-          try {
-            return await browser.tabs.sendMessage(tabId, message);
-          } catch (err) {
-            if (attempt === 0 && DISCONNECT_RE.test(String(err))) {
-              await waitForReady(tabId);
-              await browser.scripting.executeScript({ target: { tabId }, files: [LIVE_SCRIPT] });
-              continue;
-            }
-            throw err;
-          }
-        }
-      }
+      // A snapshot only reads the page, so any disconnect can be retried safely.
+      if (message.action === "snapshot") return sendWithReinject(tabId, message, true);
 
       if (message.action === "act") {
         const mayNavigate = message.actions.some((a) => a.op === "click" || a.op === "press");
-        const onlyReadOrWait = message.actions.every((a) => a.op === "waitFor" || a.op === "scroll");
+        // Only waitFor never changes the page, so only a batch of waitFors may be re-sent after a
+        // disconnect that happened once the message had been delivered.
+        const onlyWaits = message.actions.every((a) => a.op === "waitFor");
 
         // Clicks and key presses can unload the content script mid-batch; track how far it got.
         const progress = mayNavigate ? trackBatchProgress(tabId) : null;
         const outgoing: LiveContentMessage = progress ? { ...message, progressId: progress.progressId } : message;
 
         const freshSnapshot = async () => {
-          await browser.scripting.executeScript({ target: { tabId }, files: [LIVE_SCRIPT] });
+          await injectNow(tabId);
           // After a navigation the page is a new document, so this is always a full snapshot.
-          return (await browser.tabs.sendMessage(tabId, {
+          return (await send(tabId, {
             type: "tabpilot:live",
             action: "snapshot",
             ...pickSnapshotOptions(message),
@@ -322,21 +395,23 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
         // The content script was unloaded by a navigation it started: wait for the new page and
         // resume what did not run there. Never report an action done that was not confirmed.
         // `ifStillRunning` handles a navigation that did not unload the script (e.g. it was aborted).
-        const resumeAfterNav = async (ifStillRunning?: () => Promise<unknown>): Promise<unknown> => {
+        // `redeliver` re-sends a batch that provably never reached the page (missing receiver).
+        const resumeAfterNav = async (
+          ifStillRunning?: () => Promise<unknown>,
+          redeliver?: () => Promise<unknown> | undefined,
+        ): Promise<unknown> => {
+          // The document that ran the click is gone (or going): the next use must inject.
+          invalidate(tabId);
           try {
             await waitForReady(tabId);
           } catch (err) {
             return interrupted(progress?.completedSteps() ?? 0, err instanceof Error ? err.message : String(err));
           }
-          if (ifStillRunning) {
-            const alive = await browser.tabs
-              .sendMessage(tabId, { type: "tabpilot:live", action: "ping" })
-              .then((pong) => Boolean((pong as { ok?: boolean } | undefined)?.ok))
-              .catch(() => false);
-            if (alive) return ifStillRunning();
-          }
+          if (ifStillRunning && (await pingAlive(tabId))) return ifStillRunning();
           const done = progress?.completedSteps();
           if (done === undefined) {
+            const again = redeliver?.();
+            if (again) return again;
             return interrupted(0, "the page did not report how many actions ran before it unloaded");
           }
           const recordedSteps = progress!.recordedSteps();
@@ -354,7 +429,7 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
             | { ok?: boolean; completedSteps?: number; navigateTo?: string; snapshot?: unknown }
             | undefined;
           if (reply?.ok && !reply.navigateTo && mayNavigate) {
-            const navigated = await settleNavigation(tabId);
+            const navigated = await waitIfNavigating(tabId);
             if (navigated && message.snapshotAfter !== false) {
               return { ...reply, snapshot: await freshSnapshot() };
             }
@@ -362,59 +437,71 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
           return reply;
         };
 
-        // Race sendMessage against full-page navigation start so Firefox never hangs
-        // when a click/Enter unloads the content script before replying.
-        let removeNavListener: (() => void) | undefined;
-        const navStarted = mayNavigate
-          ? new Promise<{ __navStarted: true }>((resolve) => {
-              const listener = (id: number, info: { status?: string }) => {
-                if (id !== tabId || info.status !== "loading") return;
-                browser.tabs.onUpdated.removeListener(listener);
-                resolve({ __navStarted: true });
-              };
-              browser.tabs.onUpdated.addListener(listener);
-              removeNavListener = () => browser.tabs.onUpdated.removeListener(listener);
-            })
-          : null;
+        // One delivery attempt. `retried` is true on the single re-send after a missing receiver.
+        const attempt = async (retried: boolean): Promise<unknown> => {
+          // Race sendMessage against full-page navigation start so Firefox never hangs
+          // when a click/Enter unloads the content script before replying.
+          let removeNavListener: (() => void) | undefined;
+          const navStarted = mayNavigate
+            ? new Promise<{ __navStarted: true }>((resolve) => {
+                const listener = (id: number, info: { status?: string }) => {
+                  if (id !== tabId || info.status !== "loading") return;
+                  browser.tabs.onUpdated.removeListener(listener);
+                  resolve({ __navStarted: true });
+                };
+                browser.tabs.onUpdated.addListener(listener);
+                removeNavListener = () => browser.tabs.onUpdated.removeListener(listener);
+              })
+            : null;
+
+          // The message was never delivered: the browser found no receiver and no progress arrived.
+          const undelivered = (err: unknown) =>
+            MISSING_RECEIVER_RE.test(String(err)) && progress?.completedSteps() === undefined;
+          const redeliver = async (): Promise<unknown> => {
+            await reinject(tabId);
+            return attempt(true);
+          };
+
+          let sendFailure: unknown;
+          try {
+            const msgPromise = send(tabId, outgoing);
+            msgPromise.catch((err) => {
+              sendFailure = err;
+            });
+            const raced = navStarted ? await Promise.race([msgPromise, navStarted]) : await msgPromise;
+            removeNavListener?.();
+
+            if (raced && typeof raced === "object" && "__navStarted" in raced) {
+              return await resumeAfterNav(
+                async () => settleReply(await msgPromise),
+                () => (!retried && sendFailure !== undefined && undelivered(sendFailure) ? redeliver() : undefined),
+              );
+            }
+            return await settleReply(raced);
+          } catch (err) {
+            removeNavListener?.();
+            if (!retried && undelivered(err)) return redeliver();
+            if (DISCONNECT_RE.test(String(err))) {
+              if (mayNavigate) {
+                return resumeAfterNav();
+              }
+              if (onlyWaits && !retried) {
+                await reinject(tabId);
+                return send(tabId, message);
+              }
+            }
+            throw err;
+          }
+        };
 
         try {
-          const msgPromise = browser.tabs.sendMessage(tabId, outgoing);
-          if (navStarted) msgPromise.catch(() => {});
-          const raced = navStarted ? await Promise.race([msgPromise, navStarted]) : await msgPromise;
-          removeNavListener?.();
-
-          if (raced && typeof raced === "object" && "__navStarted" in raced) {
-            return await resumeAfterNav(async () => settleReply(await msgPromise));
-          }
-          return await settleReply(raced);
-        } catch (err) {
-          removeNavListener?.();
-          if (DISCONNECT_RE.test(String(err))) {
-            if (mayNavigate) {
-              return resumeAfterNav();
-            }
-            if (onlyReadOrWait) {
-              await settleNavigation(tabId);
-              await browser.scripting.executeScript({ target: { tabId }, files: [LIVE_SCRIPT] });
-              return browser.tabs.sendMessage(tabId, message);
-            }
-          }
-          throw err;
+          return await attempt(false);
         } finally {
           progress?.dispose();
         }
       }
 
-      try {
-        return await browser.tabs.sendMessage(tabId, message);
-      } catch (err) {
-        if (DISCONNECT_RE.test(String(err))) {
-          await waitForReady(tabId);
-          await browser.scripting.executeScript({ target: { tabId }, files: [LIVE_SCRIPT] });
-          return browser.tabs.sendMessage(tabId, message);
-        }
-        throw err;
-      }
+      return sendWithReinject(tabId, message);
     },
 
     async captureTab(tabId: number, quality = 80): Promise<{ data: string; mimeType?: string }> {
