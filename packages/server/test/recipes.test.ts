@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { lstat, mkdir, readdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 import {
@@ -10,13 +10,15 @@ import {
   deleteRecipe,
   listRecipes,
   loadRecipe,
+  NotRegularFileError,
+  openRegularFile,
   pruneAutoRecipes,
   recordRecipeFailure,
   recordRecipeSuccess,
   saveRecipe,
 } from "../src/recipes.js";
-import { recipesDir, socketPath } from "../src/paths.js";
-import { echoRecipe, tempDirs, writeRecipe } from "./helpers.js";
+import { checkPrivateDir, dataHome, isPipePath, recipesDir, socketPath, UnsafeSocketDirError } from "../src/paths.js";
+import { echoRecipe, isWindows, symlinksAvailable, tempDirs, writeRecipe } from "./helpers.js";
 
 let dirs: Awaited<ReturnType<typeof tempDirs>>;
 beforeEach(async () => {
@@ -24,21 +26,97 @@ beforeEach(async () => {
 });
 afterEach(() => dirs.cleanup());
 
-describe("paths", () => {
+describe("paths (POSIX flavor, platform injected so it runs everywhere)", () => {
   it("puts recipes under XDG_DATA_HOME, defaulting to ~/.local/share", () => {
-    expect(recipesDir({ HOME: "/home/u" })).toBe("/home/u/.local/share/tabpilot/recipes");
-    expect(recipesDir({ HOME: "/home/u", XDG_DATA_HOME: "/data" })).toBe("/data/tabpilot/recipes");
+    expect(recipesDir({ HOME: "/home/u" }, "linux")).toBe("/home/u/.local/share/tabpilot/recipes");
+    expect(recipesDir({ HOME: "/Users/u" }, "darwin")).toBe("/Users/u/.local/share/tabpilot/recipes");
+    expect(recipesDir({ HOME: "/home/u", XDG_DATA_HOME: "/data" }, "linux")).toBe("/data/tabpilot/recipes");
   });
 
   it("refuses relative or missing base directories", () => {
-    expect(() => recipesDir({})).toThrow("HOME is not set");
-    expect(() => recipesDir({ HOME: "rel" })).toThrow("must be an absolute path");
-    expect(() => socketPath({ XDG_RUNTIME_DIR: "run" })).toThrow("must be an absolute path");
+    expect(() => recipesDir({}, "linux")).toThrow("HOME is not set");
+    expect(() => recipesDir({ HOME: "rel" }, "linux")).toThrow("must be an absolute path");
+    expect(() => socketPath({ XDG_RUNTIME_DIR: "run" }, "linux")).toThrow("must be an absolute path");
+    expect(() => socketPath({ TMPDIR: "tmp" }, "darwin", { uid: 501 })).toThrow("must be an absolute path");
   });
 
-  it("puts the socket under XDG_RUNTIME_DIR and refuses to fall back to /tmp", () => {
-    expect(socketPath({ XDG_RUNTIME_DIR: "/run/user/1000" })).toBe("/run/user/1000/tabpilot/host.sock");
-    expect(() => socketPath({})).toThrow("XDG_RUNTIME_DIR is not set");
+  it("puts the socket under XDG_RUNTIME_DIR when set", () => {
+    expect(socketPath({ XDG_RUNTIME_DIR: "/run/user/1000" }, "linux")).toBe("/run/user/1000/tabpilot/host.sock");
+  });
+
+  it("falls back to a per-uid private directory under TMPDIR, never a bare shared path", () => {
+    expect(socketPath({ TMPDIR: "/var/folders/ab/T/" }, "darwin", { uid: 501 })).toBe("/var/folders/ab/T/tabpilot-501/host.sock");
+    expect(socketPath({}, "linux", { uid: 1000, tmpdir: "/tmp" })).toBe("/tmp/tabpilot-1000/host.sock");
+  });
+});
+
+describe("paths (Windows flavor, platform injected so it runs everywhere)", () => {
+  const local = String.raw`C:\Users\Ana\AppData\Local`;
+
+  it("defaults the data dir to %LOCALAPPDATA%\\tabpilot", () => {
+    expect(dataHome({ LOCALAPPDATA: local }, "win32")).toBe(local);
+    expect(recipesDir({ LOCALAPPDATA: local }, "win32")).toBe(String.raw`C:\Users\Ana\AppData\Local\tabpilot\recipes`);
+  });
+
+  it("lets XDG_DATA_HOME override and falls back to %USERPROFILE%\\AppData\\Local", () => {
+    expect(recipesDir({ LOCALAPPDATA: local, XDG_DATA_HOME: String.raw`D:\data` }, "win32")).toBe(String.raw`D:\data\tabpilot\recipes`);
+    expect(dataHome({ USERPROFILE: String.raw`C:\Users\Ana` }, "win32")).toBe(local);
+  });
+
+  it("refuses a missing or relative LOCALAPPDATA", () => {
+    expect(() => dataHome({}, "win32")).toThrow("LOCALAPPDATA is not set");
+    expect(() => dataHome({ LOCALAPPDATA: String.raw`AppData\Local` }, "win32")).toThrow("must be an absolute path");
+  });
+
+  it("uses a per-user named pipe that is never a filesystem path", () => {
+    const pipe = socketPath({}, "win32", { username: "Ana" });
+    expect(pipe).toBe(String.raw`\\.\pipe\tabpilot-ana`);
+    expect(isPipePath(pipe)).toBe(true);
+    expect(isPipePath("/run/user/1000/tabpilot/host.sock")).toBe(false);
+  });
+
+  it("restricts the pipe name to safe characters and keeps distinct users distinct", () => {
+    const safe = /^\\\\\.\\pipe\\tabpilot-[a-z0-9._-]+$/;
+    const a = socketPath({}, "win32", { username: "Ana Pérez" });
+    const b = socketPath({}, "win32", { username: "Ana_P_rez" }); // sanitizes to the same stem as `a`
+    expect(a).toMatch(safe);
+    expect(b).toBe(String.raw`\\.\pipe\tabpilot-ana_p_rez`);
+    expect(a).not.toBe(b);
+    expect(socketPath({}, "win32", { username: String.raw`x\..\y` })).toMatch(safe);
+  });
+
+  it("derives the pipe from the real account name by default", () => {
+    expect(isPipePath(socketPath({}, "win32"))).toBe(true);
+  });
+});
+
+describe.skipIf(isWindows)("checkPrivateDir (POSIX ownership and mode checks; Windows has no uid or mode bits)", () => {
+  it("tightens a group/other-accessible directory it owns when asked to", async () => {
+    const dir = path.join(dirs.root, "d");
+    await mkdir(dir, { mode: 0o755 });
+    await chmod(dir, 0o755);
+    await checkPrivateDir(dir, { tighten: true });
+    expect((await stat(dir)).mode & 0o777).toBe(0o700);
+  });
+
+  it("refuses a directory writable by others when it may not tighten it", async () => {
+    const dir = path.join(dirs.root, "d");
+    await mkdir(dir);
+    await chmod(dir, 0o777);
+    await expect(checkPrivateDir(dir, { tighten: false })).rejects.toBeInstanceOf(UnsafeSocketDirError);
+  });
+
+  it("refuses a symlink and a regular file in place of the directory", async () => {
+    const target = path.join(dirs.root, "real");
+    await mkdir(target);
+    await symlink(target, path.join(dirs.root, "link"));
+    await expect(checkPrivateDir(path.join(dirs.root, "link"), { tighten: true })).rejects.toThrow("is not a directory");
+    await writeFile(path.join(dirs.root, "file"), "x");
+    await expect(checkPrivateDir(path.join(dirs.root, "file"), { tighten: true })).rejects.toThrow("is not a directory");
+  });
+
+  it("passes the original ENOENT through for a missing directory", async () => {
+    await expect(checkPrivateDir(path.join(dirs.root, "nope"), { tighten: false })).rejects.toMatchObject({ code: "ENOENT" });
   });
 });
 
@@ -67,7 +145,8 @@ describe("loadRecipe", () => {
     await expect(loadRecipe(dirs.recipes, "spike_echo")).rejects.toMatchObject({ code: "invalid_recipe" });
   });
 
-  it("refuses a recipe file that is a symlink", async () => {
+  // Symlink creation needs Developer Mode/elevation on Windows: skipped there when unavailable.
+  it.skipIf(!symlinksAvailable)("refuses a recipe file that is a symlink", async () => {
     const outside = path.join(dirs.root, "outside");
     await mkdir(outside);
     await writeRecipe(outside, echoRecipe);
@@ -75,14 +154,65 @@ describe("loadRecipe", () => {
     await expect(loadRecipe(dirs.recipes, "spike_echo")).rejects.toMatchObject({ code: "invalid_recipe", message: "spike_echo.json is not a regular file" });
   });
 
-  it("refuses a FIFO without blocking", async () => {
+  // POSIX-only: mkfifo does not exist on Windows (and named pipes there are not files in a directory).
+  it.skipIf(isWindows)("refuses a FIFO without blocking", async () => {
     execFileSync("mkfifo", [path.join(dirs.recipes, "spike_echo.json")]);
+    await expect(loadRecipe(dirs.recipes, "spike_echo")).rejects.toMatchObject({ code: "invalid_recipe", message: "spike_echo.json is not a regular file" });
+  });
+
+  it("refuses a directory named like a recipe file (also the Windows non-regular-file path)", async () => {
+    await mkdir(path.join(dirs.recipes, "spike_echo.json"));
     await expect(loadRecipe(dirs.recipes, "spike_echo")).rejects.toMatchObject({ code: "invalid_recipe", message: "spike_echo.json is not a regular file" });
   });
 
   it("rejects a file whose recipe name differs from the file name", async () => {
     await writeRecipe(dirs.recipes, echoRecipe, "other_name.json");
     await expect(loadRecipe(dirs.recipes, "other_name")).rejects.toMatchObject({ code: "invalid_recipe" });
+  });
+});
+
+describe("openRegularFile", () => {
+  it("opens a regular file", async () => {
+    const file = path.join(dirs.root, "plain.json");
+    await writeFile(file, "hello");
+    const handle = await openRegularFile(file);
+    try {
+      expect(await handle.readFile("utf8")).toBe("hello");
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it("passes ENOENT through and refuses a directory", async () => {
+    await expect(openRegularFile(path.join(dirs.root, "missing.json"))).rejects.toMatchObject({ code: "ENOENT" });
+    await mkdir(path.join(dirs.root, "dir.json"));
+    await expect(openRegularFile(path.join(dirs.root, "dir.json"))).rejects.toBeInstanceOf(NotRegularFileError);
+  });
+
+  // The Windows code path (no O_NOFOLLOW/O_NONBLOCK; lstat before and after open) is selected by the
+  // platform argument, so it is also exercised with a real symlink on POSIX. On Windows itself it needs
+  // symlink privileges, hence the symlinksAvailable guard.
+  it.skipIf(!symlinksAvailable)("refuses a symlink through the lstat-based (win32) path", async () => {
+    const target = path.join(dirs.root, "target.json");
+    await writeFile(target, "secret");
+    await symlink(target, path.join(dirs.root, "link.json"));
+    await expect(openRegularFile(path.join(dirs.root, "link.json"), "win32")).rejects.toBeInstanceOf(NotRegularFileError);
+  });
+
+  it.skipIf(!symlinksAvailable)("refuses a dangling symlink through the lstat-based (win32) path", async () => {
+    await symlink(path.join(dirs.root, "nowhere.json"), path.join(dirs.root, "dangling.json"));
+    await expect(openRegularFile(path.join(dirs.root, "dangling.json"), "win32")).rejects.toBeInstanceOf(NotRegularFileError);
+  });
+
+  it("opens a regular file through the lstat-based (win32) path", async () => {
+    const file = path.join(dirs.root, "plain.json");
+    await writeFile(file, "hello");
+    const handle = await openRegularFile(file, "win32");
+    try {
+      expect(await handle.readFile("utf8")).toBe("hello");
+    } finally {
+      await handle.close();
+    }
   });
 });
 
@@ -111,12 +241,19 @@ describe("saveRecipe", () => {
 
     expect(saved.name).toBe("spike_echo");
     expect(saved.extract.many).toBe(false);
-    expect((await stat(nestedDir)).mode & 0o777).toBe(0o700);
 
     const filePath = path.join(nestedDir, "spike_echo.json");
-    expect((await stat(filePath)).mode & 0o777).toBe(0o600);
     expect(await readFile(filePath, "utf8")).toBe(JSON.stringify(saved, null, 2) + "\n");
     expect(await loadRecipe(nestedDir, "spike_echo")).toEqual(saved);
+  });
+
+  // POSIX-only: Windows reports synthetic mode bits (0o666) and ignores the mode argument; access there
+  // is governed by the ACL of the per-user %LOCALAPPDATA% directory.
+  it.skipIf(isWindows)("creates the directory 0700 and the file 0600", async () => {
+    const nestedDir = path.join(dirs.root, "new-data", "recipes");
+    await saveRecipe(echoRecipe, nestedDir);
+    expect((await stat(nestedDir)).mode & 0o777).toBe(0o700);
+    expect((await stat(path.join(nestedDir, "spike_echo.json"))).mode & 0o777).toBe(0o600);
   });
 
   it("atomically overwrites an existing recipe without leaving temp files", async () => {
@@ -144,7 +281,8 @@ describe("saveRecipe", () => {
     expect(await readdir(dirs.recipes)).toEqual([]);
   });
 
-  it("refuses to overwrite a symlink target and leaves the target untouched", async () => {
+  // Symlink creation needs Developer Mode/elevation on Windows: skipped there when unavailable.
+  it.skipIf(!symlinksAvailable)("refuses to overwrite a symlink target and leaves the target untouched", async () => {
     const outside = path.join(dirs.root, "outside.json");
     await writeFile(outside, "original");
     await symlink(outside, path.join(dirs.recipes, "spike_echo.json"));
@@ -189,7 +327,7 @@ describe("deleteRecipe", () => {
     },
   );
 
-  it("refuses to delete a symlink and leaves both symlink and target intact", async () => {
+  it.skipIf(!symlinksAvailable)("refuses to delete a symlink and leaves both symlink and target intact", async () => {
     const outside = path.join(dirs.root, "outside.json");
     await writeFile(outside, "keep");
     const linkPath = path.join(dirs.recipes, "spike_echo.json");
@@ -344,7 +482,7 @@ describe("JIT auto-recipe cache (LRU, cold TTL, usage & failure pruning)", () =>
     expect((await loadRecipe(dirs.recipes, "manual_flaky")).meta?.failCount).toBe(2);
   });
 
-  it("pruneAutoRecipes skips symlinks cleanly without touching external symlink targets (S3)", async () => {
+  it.skipIf(!symlinksAvailable)("pruneAutoRecipes skips symlinks cleanly without touching external symlink targets (S3)", async () => {
     const outsideTarget = path.join(dirs.root, "outside_secret.json");
     const payload = JSON.stringify({
       ...echoRecipe,

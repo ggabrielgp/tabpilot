@@ -7,7 +7,7 @@ import { ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/typ
 import { LIVE_TOOL_NAMES, type BrowserCommand, type RunResponse } from "@tabpilot/shared";
 import { createMcpServer } from "../src/mcp.js";
 import { saveRecipe } from "../src/recipes.js";
-import { echoRecipe, tempDirs, writeRecipe } from "./helpers.js";
+import { echoRecipe, isWindows, symlinksAvailable, tempDirs, writeRecipe } from "./helpers.js";
 
 let dirs: Awaited<ReturnType<typeof tempDirs>>;
 let client: Client;
@@ -443,9 +443,9 @@ describe("live browser_* MCP tools", () => {
       },
     });
 
-    // Saved to disk with 0600 permissions and immediately listed
+    // Saved to disk (0600 on POSIX, see the permissions test below) and immediately listed
     const savedPath = path.join(dirs.recipes, "compiled_search.json");
-    expect((await stat(savedPath)).mode & 0o777).toBe(0o600);
+    if (!isWindows) expect((await stat(savedPath)).mode & 0o777).toBe(0o600); // Windows reports synthetic mode bits
     expect(JSON.parse(await readFile(savedPath, "utf8"))).toMatchObject({ name: "compiled_search" });
 
     // Wait a microtask for notification delivery over InMemoryTransport
@@ -457,7 +457,7 @@ describe("live browser_* MCP tools", () => {
     expect(browser).not.toHaveBeenCalled();
   });
 
-  it("refuses built-in shadowing, invalid recipes, and symlink targets in browser_save_recipe", async () => {
+  it("refuses built-in shadowing and invalid recipes in browser_save_recipe", async () => {
     const listChanged = vi.fn();
     liveClient.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
       listChanged();
@@ -491,6 +491,16 @@ describe("live browser_* MCP tools", () => {
     expect(extraKey.isError).toBe(true);
     expect(text(extraKey)).toContain("invalid arguments");
 
+    await new Promise((r) => setTimeout(r, 10));
+    expect(listChanged).not.toHaveBeenCalled();
+  });
+
+  // Symlink creation needs Developer Mode/elevation on Windows: skipped there when unavailable.
+  it.skipIf(!symlinksAvailable)("refuses symlink targets in browser_save_recipe", async () => {
+    const listChanged = vi.fn();
+    liveClient.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
+      listChanged();
+    });
     const outside = path.join(dirs.root, "outside.json");
     await writeFile(outside, "untouched");
     await symlink(outside, path.join(dirs.recipes, "linked_recipe.json"));

@@ -19,18 +19,21 @@ import {
   type RunResponse,
 } from "@tabpilot/shared";
 import { ConfigError, loadConfig, saveConfig } from "./config.js";
+import { checkPrivateDir } from "./paths.js";
 import { RecipeLoadError, deleteRecipe, listRecipes, loadRecipe, saveRecipe } from "./recipes.js";
 
 /**
  * The native messaging host. Firefox launches it when the extension calls
  * `connectNative`; it talks to the extension over stdin/stdout and serves MCP
- * servers on a private Unix socket (see odd/tasks/t1-scaffold.md L2).
+ * servers on a local-only endpoint: a per-user named pipe on Windows, a private
+ * Unix socket elsewhere (see odd/tasks/t1-scaffold.md L2 and paths.ts `socketPath`).
  */
 export interface HostOptions {
   /** Browser -> host native messages (process.stdin). */
   input: Readable;
   /** Host -> browser native messages (process.stdout). Nothing else may write here. */
   output: Writable;
+  /** Bridge endpoint from `socketPath()`: a Unix socket path, or a `\\\\.\\pipe\\...` name on Windows. */
   socketPath: string;
   recipesDir: string;
   /** Optional path to user config JSON; defaults to `<dirname(recipesDir)>/config.json`. */
@@ -49,7 +52,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
   const configPath = options.configPath ?? path.join(path.dirname(recipesDir), "config.json");
   const log = options.log ?? ((message: string) => process.stderr.write(`tabpilot-host: ${message}\n`));
 
-  await prepareSocketPath(socketPath);
+  // Named pipes have no file: no directory, mode, stale-file or inode handling on Windows.
+  const isPipe = process.platform === "win32";
+  if (!isPipe) await prepareSocketPath(socketPath);
 
   let nextId = 0;
   const pending = new Map<string, { socket: net.Socket; clientId: string }>();
@@ -149,14 +154,23 @@ export async function startHost(options: HostOptions): Promise<Host> {
   });
 
   await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
+    const onError = (error: NodeJS.ErrnoException) => {
+      // On Windows a second listener on a live pipe name fails with EADDRINUSE (the first-instance
+      // flag makes the name exclusive); on POSIX this only happens if another host won the race.
+      reject(error.code === "EADDRINUSE" ? new Error(`another TabPilot host is already listening on ${socketPath}`) : error);
+    };
+    server.once("error", onError);
     server.listen(socketPath, () => {
-      server.off("error", reject);
+      server.off("error", onError);
       resolve();
     });
   });
-  await chmod(socketPath, 0o600);
-  const { ino: ourInode, dev: ourDevice } = await stat(socketPath);
+  let ourInode = 0;
+  let ourDevice = 0;
+  if (!isPipe) {
+    await chmod(socketPath, 0o600);
+    ({ ino: ourInode, dev: ourDevice } = await stat(socketPath));
+  }
   log(`listening on ${socketPath}`);
 
   const HOST_REQUEST_TYPES = new Set(["save_recipe", "list_recipes", "delete_recipe", "get_config", "set_config"]);
@@ -329,10 +343,12 @@ export async function startHost(options: HostOptions): Promise<Host> {
         for (const socket of sockets) socket.end();
         setTimeout(() => sockets.forEach((s) => s.destroy()), 100).unref();
       });
-      // Node already unlinks the path in server.close(). A newer host may have
-      // bound the same path while we drained clients: only remove our own inode.
-      const current = await lstat(socketPath).catch(() => undefined);
-      if (current && current.ino === ourInode && current.dev === ourDevice) await unlink(socketPath).catch(() => {});
+      if (!isPipe) {
+        // Node already unlinks the path in server.close(). A newer host may have
+        // bound the same path while we drained clients: only remove our own inode.
+        const current = await lstat(socketPath).catch(() => undefined);
+        if (current && current.ino === ourInode && current.dev === ourDevice) await unlink(socketPath).catch(() => {});
+      }
       log("closed");
       resolveClosed();
     })();
@@ -347,14 +363,14 @@ export async function startHost(options: HostOptions): Promise<Host> {
   return { close, closed };
 }
 
-/** Ensures a private socket directory and clears a stale socket; never deletes anything else. */
+/**
+ * POSIX only. Ensures a private socket directory (real directory, owned by the current user,
+ * tightened to 0700) and clears a stale socket; never deletes anything else.
+ */
 async function prepareSocketPath(socketPath: string): Promise<void> {
   const dir = path.dirname(socketPath);
   await mkdir(dir, { recursive: true, mode: 0o700 });
-  const dirStat = await lstat(dir);
-  if (!dirStat.isDirectory()) throw new Error(`${dir} is not a directory`);
-  if (process.getuid && dirStat.uid !== process.getuid()) throw new Error(`${dir} is not owned by the current user`);
-  if ((dirStat.mode & 0o077) !== 0) await chmod(dir, 0o700);
+  await checkPrivateDir(dir, { tighten: true });
 
   let existing;
   try {

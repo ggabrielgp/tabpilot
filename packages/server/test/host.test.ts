@@ -5,7 +5,8 @@ import { mkdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { startHost, type Host } from "../src/host.js";
 import { defaultConfigPath, loadConfig, saveConfig } from "../src/config.js";
-import { echoRecipe, fakeExtension, socketClient, tempDirs, tick, writeRecipe } from "./helpers.js";
+import { isPipePath } from "../src/paths.js";
+import { echoRecipe, fakeExtension, isWindows, socketClient, symlinksAvailable, tempDirs, tick, waitUntil, writeRecipe } from "./helpers.js";
 
 let dirs: Awaited<ReturnType<typeof tempDirs>>;
 let host: Host | undefined;
@@ -107,7 +108,7 @@ describe("native host relay", () => {
     const client = await socketClient(dirs.socket);
     client.sendRaw("not json\n");
     expect(await client.next()).toMatchObject({ ok: false, error: { code: "invalid_request" } });
-    await tick();
+    await waitUntil(() => client.closed);
     expect(client.closed).toBe(true);
   });
 
@@ -122,7 +123,35 @@ describe("native host relay", () => {
   });
 });
 
-describe("native host socket lifecycle", () => {
+describe("native host endpoint lifecycle (all platforms)", () => {
+  it("listens on the platform endpoint: a named pipe on Windows, a socket file elsewhere", async () => {
+    await start();
+    expect(isPipePath(dirs.socket)).toBe(isWindows);
+    const client = await socketClient(dirs.socket);
+    client.send({ id: "c1", type: "run", name: "missing", args: {} });
+    expect(await client.next()).toMatchObject({ error: { code: "recipe_not_found" } });
+  });
+
+  it("refuses to start while another host is listening", async () => {
+    await start();
+    const other = fakeExtension();
+    await expect(
+      startHost({ input: other.input, output: other.output, socketPath: dirs.socket, recipesDir: dirs.recipes, log: () => {} }),
+    ).rejects.toThrow("another TabPilot host is already listening");
+  });
+
+  it("stops accepting connections and closes when the browser closes stdin", async () => {
+    const h = await start();
+    ext.input.end();
+    await h.closed;
+    await expect(socketClient(dirs.socket)).rejects.toMatchObject({ code: expect.stringMatching(/^(ENOENT|ECONNREFUSED)$/) });
+    // POSIX only: the socket file itself is removed (a Windows named pipe has no file).
+    if (!isWindows) await expect(stat(dirs.socket)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+});
+
+// POSIX-only: socket files, directory modes/ownership and stale-socket recovery do not exist for Windows named pipes.
+describe.skipIf(isWindows)("native host socket lifecycle (POSIX)", () => {
   it("creates the socket directory 0700 and the socket 0600", async () => {
     await start();
     expect((await stat(path.dirname(dirs.socket))).mode & 0o777).toBe(0o700);
@@ -133,6 +162,13 @@ describe("native host socket lifecycle", () => {
     await mkdir(path.dirname(dirs.socket), { mode: 0o755 });
     await start();
     expect((await stat(path.dirname(dirs.socket))).mode & 0o777).toBe(0o700);
+  });
+
+  it("refuses a socket directory that is a symlink", async () => {
+    const real = path.join(dirs.root, "real-run");
+    await mkdir(real, { mode: 0o700 });
+    await symlink(real, path.dirname(dirs.socket));
+    await expect(start()).rejects.toThrow("is not a directory");
   });
 
   it("replaces a stale socket left by a dead host", async () => {
@@ -150,14 +186,6 @@ describe("native host socket lifecycle", () => {
     const client = await socketClient(dirs.socket);
     client.send({ id: "c1", type: "run", name: "missing", args: {} });
     expect(await client.next()).toMatchObject({ error: { code: "recipe_not_found" } });
-  });
-
-  it("refuses to start while another host is listening", async () => {
-    await start();
-    const other = fakeExtension();
-    await expect(
-      startHost({ input: other.input, output: other.output, socketPath: dirs.socket, recipesDir: dirs.recipes, log: () => {} }),
-    ).rejects.toThrow("another TabPilot host is already listening");
   });
 
   it("refuses to replace a path that is not a socket", async () => {
@@ -186,13 +214,6 @@ describe("native host socket lifecycle", () => {
       await b.close();
     }
   });
-
-  it("removes the socket and closes when the browser closes stdin", async () => {
-    const h = await start();
-    ext.input.end();
-    await h.closed;
-    await expect(stat(dirs.socket)).rejects.toMatchObject({ code: "ENOENT" });
-  });
 });
 
 describe("native host bidirectional recipe management", () => {
@@ -212,7 +233,7 @@ describe("native host bidirectional recipe management", () => {
       },
     });
 
-    // Saved recipe is immediately runnable via the Unix socket
+    // Saved recipe is immediately runnable over the bridge endpoint
     const client = await socketClient(dirs.socket);
     client.send({ id: "c1", type: "run", name: "saved_search", args: { q: "test" } });
     const run = await ext.next();
@@ -237,7 +258,8 @@ describe("native host bidirectional recipe management", () => {
     await expect(stat(path.join(dirs.recipes, "bad_domain.json"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
-  it("returns invalid_recipe when save_recipe targets a symlink", async () => {
+  // Symlink creation needs Developer Mode/elevation on Windows: skipped there when unavailable.
+  it.skipIf(!symlinksAvailable)("returns invalid_recipe when save_recipe targets a symlink", async () => {
     const outside = path.join(dirs.root, "outside.json");
     await writeFile(outside, "untouched");
     await symlink(outside, path.join(dirs.recipes, "linked.json"));
@@ -268,10 +290,7 @@ describe("native host bidirectional recipe management", () => {
     expect(res.data.map((r: { name: string }) => r.name)).toEqual(["alpha_tool", "spike_echo"]);
   });
 
-  it("handles delete_recipe for existing, missing, invalid names, and symlinks", async () => {
-    const outside = path.join(dirs.root, "outside.json");
-    await writeFile(outside, "keep");
-    await symlink(outside, path.join(dirs.recipes, "linked.json"));
+  it("handles delete_recipe for existing, missing, and invalid names", async () => {
     await start();
 
     ext.reply({ id: "del-1", type: "delete_recipe", name: "spike_echo" });
@@ -287,6 +306,14 @@ describe("native host bidirectional recipe management", () => {
       ok: false,
       error: { code: "invalid_request" },
     });
+
+  });
+
+  it.skipIf(!symlinksAvailable)("refuses delete_recipe on a symlink and keeps the target", async () => {
+    const outside = path.join(dirs.root, "outside.json");
+    await writeFile(outside, "keep");
+    await symlink(outside, path.join(dirs.recipes, "linked.json"));
+    await start();
 
     ext.reply({ id: "del-sym", type: "delete_recipe", name: "linked" });
     expect(await ext.next()).toMatchObject({
@@ -410,9 +437,17 @@ describe("user config storage and host get_config / set_config", () => {
     autoLearnRecipes: true,
   };
 
-  it("computes defaultConfigPath from XDG_DATA_HOME or HOME", () => {
-    expect(defaultConfigPath({ HOME: "/home/alice" })).toBe("/home/alice/.local/share/tabpilot/config.json");
-    expect(defaultConfigPath({ HOME: "/home/alice", XDG_DATA_HOME: "/var/data" })).toBe("/var/data/tabpilot/config.json");
+  it("computes defaultConfigPath from XDG_DATA_HOME or HOME (POSIX flavor)", () => {
+    expect(defaultConfigPath({ HOME: "/home/alice" }, "linux")).toBe("/home/alice/.local/share/tabpilot/config.json");
+    expect(defaultConfigPath({ HOME: "/home/alice", XDG_DATA_HOME: "/var/data" }, "linux")).toBe("/var/data/tabpilot/config.json");
+  });
+
+  it("puts the config under %LOCALAPPDATA%\\tabpilot on Windows", () => {
+    const local = String.raw`C:\Users\Ana\AppData\Local`;
+    expect(defaultConfigPath({ LOCALAPPDATA: local }, "win32")).toBe(String.raw`C:\Users\Ana\AppData\Local\tabpilot\config.json`);
+    expect(defaultConfigPath({ LOCALAPPDATA: local, XDG_DATA_HOME: String.raw`D:\data` }, "win32")).toBe(
+      String.raw`D:\data\tabpilot\config.json`,
+    );
   });
 
   it("loadConfig falls back to default config when missing, corrupt, invalid, or symlink, and upgrades legacy locale-only config", async () => {
@@ -432,6 +467,11 @@ describe("user config storage and host get_config / set_config", () => {
       locale: "es",
     });
 
+    await mkdir(path.join(dirs.root, "dir-config.json"));
+    expect(await loadConfig(path.join(dirs.root, "dir-config.json"))).toEqual(defaultConfig);
+  });
+
+  it.skipIf(!symlinksAvailable)("loadConfig does not follow a symlinked config", async () => {
     const target = path.join(dirs.root, "real-config.json");
     await writeFile(target, JSON.stringify({ locale: "es" }));
     const linkPath = path.join(dirs.root, "linked-config.json");
@@ -439,12 +479,10 @@ describe("user config storage and host get_config / set_config", () => {
     expect(await loadConfig(linkPath)).toEqual(defaultConfig);
   });
 
-  it("saveConfig writes atomically with 0600 mode, validates input, persists all 4 fields, and refuses symlinks", async () => {
+  it("saveConfig writes atomically, validates input and persists all fields", async () => {
     const cfgPath = path.join(dirs.root, "nested", "config.json");
     const saved = await saveConfig({ locale: "es" }, cfgPath);
     expect(saved).toEqual({ ...defaultConfig, locale: "es" });
-    expect((await stat(path.dirname(cfgPath))).mode & 0o777).toBe(0o700);
-    expect((await stat(cfgPath)).mode & 0o777).toBe(0o600);
     expect(await loadConfig(cfgPath)).toEqual({ ...defaultConfig, locale: "es" });
 
     const full = {
@@ -460,7 +498,23 @@ describe("user config storage and host get_config / set_config", () => {
     await expect(saveConfig({ locale: "de" }, cfgPath)).rejects.toThrow();
     await expect(saveConfig({ ...full, keepTabsOpen: "yes" }, cfgPath)).rejects.toThrow();
     expect(await loadConfig(cfgPath)).toEqual(full);
+  });
 
+  // POSIX-only: Windows reports synthetic mode bits and ignores the mode argument.
+  it.skipIf(isWindows)("saveConfig creates the directory 0700 and the file 0600", async () => {
+    const cfgPath = path.join(dirs.root, "nested", "config.json");
+    await saveConfig({ locale: "es" }, cfgPath);
+    expect((await stat(path.dirname(cfgPath))).mode & 0o777).toBe(0o700);
+    expect((await stat(cfgPath)).mode & 0o777).toBe(0o600);
+  });
+
+  it("saveConfig refuses a directory in place of the config file", async () => {
+    const dirPath = path.join(dirs.root, "dir-config.json");
+    await mkdir(dirPath);
+    await expect(saveConfig({ locale: "es" }, dirPath)).rejects.toThrow("is not a regular file");
+  });
+
+  it.skipIf(!symlinksAvailable)("saveConfig refuses symlinks and leaves the target untouched", async () => {
     const outside = path.join(dirs.root, "outside.json");
     await writeFile(outside, "untouched");
     const linkPath = path.join(dirs.root, "link-config.json");
@@ -524,7 +578,7 @@ describe("user config storage and host get_config / set_config", () => {
     expect(JSON.parse(await readFile(expectedPath, "utf8"))).toEqual(updated);
   });
 
-  it("respects explicit configPath option and refuses symlink targets on set_config", async () => {
+  it.skipIf(!symlinksAvailable)("respects explicit configPath option and refuses symlink targets on set_config", async () => {
     const outside = path.join(dirs.root, "outside.json");
     await writeFile(outside, "keep");
     const customConfigPath = path.join(dirs.root, "custom-link.json");

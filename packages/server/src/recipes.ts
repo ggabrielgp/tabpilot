@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readdir, rename, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, rename, unlink, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { RecipeSchema, TOOL_NAME_PATTERN, type Recipe } from "@tabpilot/shared";
 import { recipesDir } from "./paths.js";
@@ -11,6 +11,57 @@ export const MAX_AUTO_RECIPES = 20;
 export const COLD_AUTO_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 /** Consecutive execution failures before an auto-learned workflow is auto-pruned. */
 export const MAX_CONSECUTIVE_FAILS = 2;
+
+/** A path that is a symlink or not a regular file (directory, FIFO, device...). */
+export class NotRegularFileError extends Error {
+  override name = "NotRegularFileError";
+}
+
+/** `O_NOFOLLOW` where it exists; it is undefined on Windows (Node exposes no such constant there). */
+export const NOFOLLOW_FLAG: number = constants.O_NOFOLLOW ?? 0;
+
+/**
+ * Opens `file` read-only, refusing symlinks and anything but a regular file.
+ * ENOENT (and other errors) propagate unchanged; a symlink or non-regular file rejects with
+ * `NotRegularFileError`.
+ *
+ * POSIX: `O_NOFOLLOW` refuses symlinks atomically and `O_NONBLOCK` keeps a FIFO from hanging the open.
+ * Windows has neither flag (and no meaningful mode bits), so it uses `lstat` before and after the
+ * open: refuse symlinks/junctions and non-files up front, then confirm the opened handle is the same
+ * regular file, which closes the swap window between check and open.
+ */
+export async function openRegularFile(file: string, platform: NodeJS.Platform = process.platform): Promise<FileHandle> {
+  if (platform !== "win32") {
+    let handle: FileHandle;
+    try {
+      handle = await open(file, constants.O_RDONLY | NOFOLLOW_FLAG | constants.O_NONBLOCK);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ELOOP") throw new NotRegularFileError(`${file} is not a regular file`);
+      throw error;
+    }
+    try {
+      if (!(await handle.stat()).isFile()) throw new NotRegularFileError(`${file} is not a regular file`);
+    } catch (error) {
+      await handle.close().catch(() => {});
+      throw error;
+    }
+    return handle;
+  }
+
+  const before = await lstat(file, { bigint: true });
+  if (before.isSymbolicLink() || !before.isFile()) throw new NotRegularFileError(`${file} is not a regular file`);
+  const handle = await open(file, constants.O_RDONLY);
+  try {
+    const after = await handle.stat({ bigint: true });
+    if (!after.isFile() || after.ino !== before.ino || after.dev !== before.dev) {
+      throw new NotRegularFileError(`${file} is not a regular file`);
+    }
+  } catch (error) {
+    await handle.close().catch(() => {});
+    throw error;
+  }
+  return handle;
+}
 
 export class RecipeLoadError extends Error {
   override name = "RecipeLoadError";
@@ -49,18 +100,15 @@ export async function loadRecipe(dir: string, name: string): Promise<Recipe> {
     throw new RecipeLoadError("recipe_not_found", `no recipe named ${JSON.stringify(name)}`);
   }
   const file = `${name}.json`;
-  // O_NOFOLLOW refuses symlinks (ELOOP); O_NONBLOCK keeps a FIFO from hanging the open.
   let handle;
   try {
-    handle = await open(path.join(dir, file), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    handle = await openRegularFile(path.join(dir, file));
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") throw new RecipeLoadError("recipe_not_found", `no recipe named "${name}"`);
-    if (code === "ELOOP") throw new RecipeLoadError("invalid_recipe", `${file} is not a regular file`);
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new RecipeLoadError("recipe_not_found", `no recipe named "${name}"`);
+    if (error instanceof NotRegularFileError) throw new RecipeLoadError("invalid_recipe", `${file} is not a regular file`);
     throw error;
   }
   try {
-    if (!(await handle.stat()).isFile()) throw new RecipeLoadError("invalid_recipe", `${file} is not a regular file`);
     return parseRecipe(await handle.readFile("utf8"), name, file);
   } finally {
     await handle.close();
@@ -129,7 +177,7 @@ export async function saveRecipe(raw: unknown, dir = recipesDir()): Promise<Reci
   const payload = `${JSON.stringify(recipe, null, 2)}\n`;
   const handle = await open(
     tempPath,
-    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NOFOLLOW_FLAG,
     0o600,
   );
   let closed = false;

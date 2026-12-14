@@ -4,6 +4,7 @@ import { lstat, mkdir, open, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 import { UserConfigSchema, type UserConfig } from "@tabpilot/shared";
 import { dataHome } from "./paths.js";
+import { NOFOLLOW_FLAG, NotRegularFileError, openRegularFile } from "./recipes.js";
 
 type Env = Record<string, string | undefined>;
 
@@ -19,9 +20,13 @@ export class ConfigError extends Error {
   }
 }
 
-/** `$XDG_DATA_HOME/tabpilot/config.json`, defaulting to `~/.local/share/tabpilot/config.json`. */
-export function defaultConfigPath(env: Env = process.env): string {
-  return path.join(dataHome(env), "tabpilot", "config.json");
+/**
+ * `<dataHome>/tabpilot/config.json`: `%LOCALAPPDATA%\tabpilot\config.json` on Windows,
+ * `$XDG_DATA_HOME/tabpilot/config.json` or `~/.local/share/tabpilot/config.json` elsewhere.
+ */
+export function defaultConfigPath(env: Env = process.env, platform: NodeJS.Platform = process.platform): string {
+  const p = platform === "win32" ? path.win32 : path.posix;
+  return p.join(dataHome(env, platform), "tabpilot", "config.json");
 }
 
 /**
@@ -31,14 +36,12 @@ export function defaultConfigPath(env: Env = process.env): string {
 export async function loadConfig(configPath = defaultConfigPath()): Promise<UserConfig> {
   let handle;
   try {
-    handle = await open(configPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    handle = await openRegularFile(configPath);
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ELOOP") return { ...DEFAULT_CONFIG };
+    if ((error as NodeJS.ErrnoException).code === "ENOENT" || error instanceof NotRegularFileError) return { ...DEFAULT_CONFIG };
     throw error;
   }
   try {
-    if (!(await handle.stat()).isFile()) return { ...DEFAULT_CONFIG };
     const text = await handle.readFile("utf8");
     const parsed = UserConfigSchema.safeParse(JSON.parse(text));
     return parsed.success ? parsed.data : { ...DEFAULT_CONFIG };
@@ -79,7 +82,7 @@ export async function saveConfig(raw: unknown, configPath = defaultConfigPath())
   const payload = `${JSON.stringify(config, null, 2)}\n`;
   const handle = await open(
     tempPath,
-    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NOFOLLOW_FLAG,
     0o600,
   );
   let closed = false;

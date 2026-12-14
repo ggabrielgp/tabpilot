@@ -1,5 +1,6 @@
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import net from "node:net";
+import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -16,6 +17,25 @@ export const echoRecipe = {
   extract: { target: { locators: [{ css: "h1" }] } },
 };
 
+export const isWindows = process.platform === "win32";
+
+/**
+ * Whether this process may create symlinks. Always true on POSIX; on Windows it needs
+ * Developer Mode or elevation, so symlink-dependent tests are skipped when it is false.
+ */
+export const symlinksAvailable: boolean = await (async () => {
+  const probe = await mkdtemp(path.join(tmpdir(), "rmcp-link-"));
+  try {
+    await writeFile(path.join(probe, "target"), "x");
+    await symlink(path.join(probe, "target"), path.join(probe, "link"));
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await rm(probe, { recursive: true, force: true });
+  }
+})();
+
 export async function tempDirs() {
   // Short base path: Unix socket paths are limited to ~108 bytes.
   const root = await mkdtemp(path.join(tmpdir(), "rmcp-"));
@@ -24,7 +44,10 @@ export async function tempDirs() {
   return {
     root,
     recipes,
-    socket: path.join(root, "run", "host.sock"),
+    // Windows has no socket files: the bridge endpoint is a uniquely named pipe.
+    socket: isWindows
+      ? `\\\\.\\pipe\\tabpilot-test-${randomBytes(6).toString("hex")}`
+      : path.join(root, "run", "host.sock"),
     cleanup: () => rm(root, { recursive: true, force: true }),
   };
 }
@@ -94,3 +117,9 @@ export async function socketClient(socketPath: string) {
 }
 
 export const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+
+/** Polls `condition` until it holds (named-pipe teardown is slower than a fixed 20 ms tick). */
+export async function waitUntil(condition: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition() && Date.now() < deadline) await tick(10);
+}

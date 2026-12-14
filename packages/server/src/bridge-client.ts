@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import net from "node:net";
+import path from "node:path";
 import {
   LineDecoder,
   MAX_BROWSER_TO_HOST_BYTES,
@@ -9,17 +10,37 @@ import {
   type BrowserCommand,
   type RunResponse,
 } from "@tabpilot/shared";
+import { UnsafeSocketDirError, checkPrivateDir } from "./paths.js";
 
 export const DEFAULT_TIMEOUT_MS = 60_000;
 export const BRIDGE_UNAVAILABLE_MESSAGE = "TabPilot is not running: open Firefox with the TabPilot extension enabled";
 
-function sendBridgeRequest(
+/**
+ * POSIX only: refuses to talk to a socket whose directory is not ours and private, so a
+ * directory pre-created by another user (e.g. in a shared tmp dir) cannot impersonate the host.
+ * Returns an error message, or `undefined` when it is fine to connect (including a missing directory,
+ * which `net.connect` reports as "not running").
+ */
+async function unsafeSocketDirProblem(socketPath: string): Promise<string | undefined> {
+  if (process.platform === "win32") return undefined;
+  try {
+    await checkPrivateDir(path.dirname(socketPath), { tighten: false });
+  } catch (error) {
+    if (error instanceof UnsafeSocketDirError) return `refusing to use an unsafe TabPilot socket directory: ${error.message}`;
+    // ENOENT and other errors surface through the connection attempt below.
+  }
+  return undefined;
+}
+
+async function sendBridgeRequest(
   socketPath: string,
   payload: (id: string) => Record<string, unknown>,
   timeoutMs: number,
   timeoutSubject: string,
 ): Promise<RunResponse> {
   const id = randomUUID();
+  const problem = await unsafeSocketDirProblem(socketPath);
+  if (problem) return { id, ok: false, error: { code: "bridge_unavailable", message: problem } };
   return new Promise((resolve) => {
     let settled = false;
     const socket = net.connect(socketPath);
@@ -60,7 +81,7 @@ function sendBridgeRequest(
 }
 
 /**
- * Sends one run request to the native host over its Unix socket and waits for
+ * Sends one run request to the native host over its local endpoint (Unix socket or Windows named pipe) and waits for
  * the matching response. Never throws: failures come back as error responses.
  */
 export function runRecipe(
@@ -73,7 +94,7 @@ export function runRecipe(
 }
 
 /**
- * Sends one live browser command to the native host over its Unix socket and
+ * Sends one live browser command to the native host over its local endpoint and
  * waits for the matching response. Never throws: failures come back as error responses.
  */
 export function runBrowserCommand(
