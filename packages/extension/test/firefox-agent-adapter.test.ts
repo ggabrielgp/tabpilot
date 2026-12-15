@@ -847,3 +847,65 @@ describe("firefox adapter: a new document that already runs the live script (S4,
     expect(fake.actMessages).toHaveLength(1);
   });
 });
+
+describe("firefox adapter + agent space: Chrome swaps the tab id during goto (S5)", () => {
+  /** One tab whose id changes when it navigates, announced by `tabs.onReplaced` after the old id is already gone. */
+  function installSwappingBrowser() {
+    let id = 31;
+    let url = "https://shop.example/";
+    const listeners = { updated: new Set<Listener>(), replaced: new Set<Listener>() };
+    const current = () => ({ id, windowId: 7, url, title: "Shop", status: "complete", active: true });
+    const fake = {
+      permissions: { contains: async () => true },
+      windows: { create: async () => ({ id: 7, tabs: [{ id }] }), get: async () => ({ id: 7 }), update: async () => ({}) },
+      runtime: { onMessage: { addListener: () => {}, removeListener: () => {} } },
+      tabs: {
+        get: async (wanted: number) => {
+          if (wanted !== id) throw new Error(`No tab with id: ${wanted}.`);
+          return current();
+        },
+        query: async () => [current()],
+        remove: async () => {},
+        update: async (wanted: number, props: { url?: string }) => {
+          if (wanted !== id) throw new Error(`No tab with id: ${wanted}.`);
+          const old = id;
+          id = old + 1;
+          url = props.url ?? url;
+          // The old id is gone first; the browser announces the swap a moment later.
+          setTimeout(() => {
+            for (const l of [...listeners.replaced]) l(id, old);
+            for (const l of [...listeners.updated]) l(id, { status: "complete" }, current());
+          }, 30);
+          return current();
+        },
+        sendMessage: async (_id: number, msg: { action: string }) => {
+          if (msg.action === "snapshot") return { untrustedPageData: true, url, title: "Shop", elements: [], elementCount: 0, truncated: false };
+          return { ok: true };
+        },
+        onRemoved: { addListener: () => {}, removeListener: () => {} },
+        onUpdated: { addListener: (l: Listener) => listeners.updated.add(l), removeListener: (l: Listener) => listeners.updated.delete(l) },
+        onReplaced: { addListener: (l: Listener) => listeners.replaced.add(l), removeListener: (l: Listener) => listeners.replaced.delete(l) },
+      },
+      scripting: { executeScript: async (details: { files?: string[] }) => (details.files ? [] : [{ result: { state: "complete", live: true, batch: null } }]) },
+    };
+    vi.stubGlobal("browser", fake);
+  }
+
+  beforeEach(() => vi.unstubAllGlobals());
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("keeps ownership: browser_tabs lists the tab under its new id and the next call works", async () => {
+    installSwappingBrowser();
+    const space = createAgentSpace(createFirefoxAgentAdapter());
+    const opened = await space.execute({ action: "open", url: "https://shop.example/" });
+    expect(opened).toMatchObject({ ok: true, result: { tabId: 31 } });
+
+    const went = await space.execute({ action: "open", url: "https://shop.example/next", newTab: false });
+    expect(went.ok).toBe(true);
+
+    const listed = await space.execute({ action: "tabs" });
+    expect(listed).toMatchObject({ ok: true, result: { tabs: [{ tabId: 32, url: "https://shop.example/next", active: true }] } });
+    expect(await space.execute({ action: "snapshot" })).toMatchObject({ ok: true, result: { url: "https://shop.example/next" } });
+    expect(await space.execute({ action: "snapshot", tabId: 31 })).toMatchObject({ ok: true });
+  });
+});

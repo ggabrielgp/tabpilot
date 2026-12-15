@@ -38,6 +38,32 @@ const MISSING_RECEIVER_RE = /Receiving end does not exist|Could not establish co
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** Screenshot readiness (S6): how long a capture waits for the tab to stop loading. */
+const CAPTURE_LOAD_WAIT_MS = 1_200;
+/** A page must keep its DOM quiet this long, and then paint two frames, before it is captured. */
+const PAINT_QUIET_MS = 100;
+/** Longest the page may take to become quiet and painted before the capture goes ahead anyway. */
+const PAINT_TIMEOUT_MS = 1_200;
+/** Extra wait for the page's reply to the paint request (message round trip). */
+const PAINT_REPLY_SLACK_MS = 300;
+/** Settle delay used when the page cannot answer the paint request (no script, or an older one). */
+const PAINT_FALLBACK_MS = 150;
+/** Time for the browser to show a tab that was just activated. */
+const ACTIVATE_SETTLE_MS = 50;
+/** A tab that cannot be read may be mid-swap (Chrome `tabs.onReplaced`): look once more after this. */
+const REPLACEMENT_GRACE_MS = 100;
+
+/**
+ * Chrome swaps a tab for another one (prerender, instant navigation): `tabs.onReplaced` names the new
+ * id, and the old one stops existing. Callers keep the id they were given, so every call follows it.
+ */
+const replacedTabs = new Map<number, number>();
+function currentTabId(tabId: number): number {
+  let current = tabId;
+  for (let hops = 0; hops < 8 && replacedTabs.has(current); hops++) current = replacedTabs.get(current)!;
+  return current;
+}
+
 function isRealHttpUrl(url: string | undefined): boolean {
   return typeof url === "string" && (url.startsWith("http://") || url.startsWith("https://"));
 }
@@ -119,19 +145,20 @@ async function waitForReady(
   const deadline = Date.now() + timeoutMs;
   let lastProbeAt = 0;
   while (Date.now() < deadline) {
-    const tab = await browser.tabs.get(tabId);
+    const id = currentTabId(tabId);
+    const tab = await browser.tabs.get(id);
     const hasRealUrl = !requireRealUrl || (Boolean(tab.url) && tab.url !== "about:blank");
     if (!replaceLiveDocument) {
       if (tab.status === "complete" && hasRealUrl) return "fresh";
       if (hasRealUrl && isRealHttpUrl(tab.url) && Date.now() - lastProbeAt >= INTERACTIVE_PROBE_INTERVAL_MS) {
         lastProbeAt = Date.now();
-        const probe = await probeDocument(tabId);
+        const probe = await probeDocument(id);
         if (probe && (probe.state === "interactive" || probe.state === "complete")) return "fresh";
       }
     } else if (hasRealUrl) {
       // The tab status alone cannot be trusted here (it still says "complete" until the browser
       // announces the navigation), so every check looks at the document itself.
-      const probe = isRealHttpUrl(tab.url) ? await probeDocument(tabId) : null;
+      const probe = isRealHttpUrl(tab.url) ? await probeDocument(id) : null;
       if (probe) {
         if (!probe.live) {
           if (probe.state === "interactive" || probe.state === "complete") return "fresh";
@@ -304,6 +331,7 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
     });
     tabs.onRemoved?.addListener((tabId) => forget(tabId));
     tabs.onReplaced?.addListener((addedTabId, removedTabId) => {
+      replacedTabs.set(removedTabId, addedTabId);
       forget(removedTabId);
       forget(addedTabId);
     });
@@ -353,6 +381,28 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
       await reinject(tabId);
       return send(tabId, message);
     }
+  };
+
+  /** Waits (bounded) until the tab is no longer loading; a page that keeps loading is captured as it is. */
+  const waitForLoadEnd = async (tabId: number): Promise<void> => {
+    const deadline = Date.now() + CAPTURE_LOAD_WAIT_MS;
+    while ((await browser.tabs.get(tabId)).status === "loading" && Date.now() < deadline) await sleep(50);
+  };
+
+  /**
+   * Waits until the page has shown its latest changes: the content script answers
+   * `wait_for_paint` once the DOM was quiet for `PAINT_QUIET_MS` and two frames were painted. Without
+   * an answer (no script in the page, or one that does not know the message) a fixed settle delay is
+   * the fallback. Bounded either way.
+   */
+  const waitForPaint = async (tabId: number): Promise<void> => {
+    const outcome = await settleWithin(
+      send(tabId, { type: "tabpilot:live", action: "wait_for_paint", quietMs: PAINT_QUIET_MS, timeoutMs: PAINT_TIMEOUT_MS }),
+      PAINT_TIMEOUT_MS + PAINT_REPLY_SLACK_MS,
+    );
+    const reply = outcome.status === "value" ? (outcome.value as { painted?: unknown } | undefined) : undefined;
+    if (reply?.painted === true) return;
+    await sleep(PAINT_FALLBACK_MS);
   };
 
   const hasValidAgentWindow = async (): Promise<boolean> => {
@@ -437,6 +487,7 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
 
     async navigate(tabId: number, url: string): Promise<AgentTabInfo> {
       ensureTracking();
+      tabId = currentTabId(tabId);
       invalidate(tabId);
       const started = new Promise<void>((resolve) => {
         const timer = setTimeout(() => {
@@ -454,27 +505,35 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
       await browser.tabs.update(tabId, { url });
       await started;
       await waitForReady(tabId, { requireRealUrl: true });
-      const info = await browser.tabs.get(tabId);
+      // The tab may have been swapped for another one while it loaded: report whichever id it has now.
+      const info = await browser.tabs.get(currentTabId(tabId));
       return toTabInfo(info, url);
     },
 
     async getTab(tabId: number): Promise<AgentTabInfo | null> {
-      try {
-        const info = await browser.tabs.get(tabId);
-        if (info.id === undefined) return null;
-        return toTabInfo(info);
-      } catch {
-        return null;
+      ensureTracking();
+      // A tab that cannot be read for an instant may be mid-swap (the old id is gone, `onReplaced` has
+      // not fired yet): only a tab that is still unreadable after a second look is reported as gone.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const info = await browser.tabs.get(currentTabId(tabId));
+          return info.id === undefined ? null : toTabInfo(info);
+        } catch {
+          if (attempt === 0) await sleep(REPLACEMENT_GRACE_MS);
+        }
       }
+      return null;
     },
 
     async closeTab(tabId: number): Promise<void> {
+      tabId = currentTabId(tabId);
       await browser.tabs.remove(tabId);
       forget(tabId);
     },
 
     async injectLiveScript(tabId: number): Promise<void> {
       ensureTracking();
+      tabId = currentTabId(tabId);
       const state = liveState.get(tabId);
       // Known alive in this document: nothing to probe or inject (the common case after the first action).
       if (state === "alive") return;
@@ -484,6 +543,7 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
     },
 
     async injectPermissionHook(tabId: number, channelToken: string): Promise<void> {
+      tabId = currentTabId(tabId);
       try {
         await waitForReady(tabId);
         await browser.scripting.executeScript({
@@ -499,6 +559,7 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
 
     async sendLiveMessage(tabId: number, message: LiveContentMessage): Promise<unknown> {
       ensureTracking();
+      tabId = currentTabId(tabId);
       // Control signals must not block waiting for page loads.
       if (
         message.action === "ping" ||
@@ -724,14 +785,34 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
       return sendWithReinject(tabId, message);
     },
 
+    /**
+     * Captures the tab itself, never another one (S6): it is made the active tab of its window (the
+     * browser can only capture the active tab), waits until the tab has stopped loading and the page
+     * has had a quiet DOM and painted frames since the latest change, captures, and then checks that
+     * the tab was still active in the same window, so the image cannot belong to another tab.
+     * Any doubt throws; the caller decides about retrying.
+     */
     async captureTab(tabId: number, quality = 80): Promise<{ data: string; mimeType?: string }> {
-      const tab = await browser.tabs.get(tabId);
+      ensureTracking();
+      tabId = currentTabId(tabId);
+      let tab = await browser.tabs.get(tabId);
       if (!tab.active) {
         // Activate inside the Agent Window without focusing that window over the user's main window.
         await browser.tabs.update(tabId, { active: true });
-        await sleep(50);
+        await sleep(ACTIVATE_SETTLE_MS);
+        tab = await browser.tabs.get(tabId);
+        if (!tab.active) throw new Error(`tab ${tabId} could not be made the active tab of its window`);
       }
-      const raw = await browser.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality });
+      await waitForLoadEnd(tabId);
+      await waitForPaint(tabId);
+
+      const ready = await browser.tabs.get(tabId);
+      if (!ready.active) throw new Error(`tab ${tabId} stopped being the active tab of its window before the capture`);
+      const raw = await browser.tabs.captureVisibleTab(ready.windowId, { format: "jpeg", quality });
+      const after = await browser.tabs.get(tabId);
+      if (!after.active || after.windowId !== ready.windowId) {
+        throw new Error(`tab ${tabId} was not the active tab of its window during the capture`);
+      }
       const match = DATA_URI_RE.exec(raw);
       return {
         data: match ? match[2]! : raw,
@@ -740,6 +821,7 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
     },
 
     async focusTab(tabId: number): Promise<void> {
+      tabId = currentTabId(tabId);
       const tab = await browser.tabs.get(tabId);
       await browser.tabs.update(tabId, { active: true });
       if (tab.windowId !== undefined) {

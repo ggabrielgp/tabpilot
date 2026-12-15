@@ -1535,3 +1535,152 @@ describe("snapshot revisions in the Agent Space (S6, S7)", () => {
     expect(actMessages[1]).not.toHaveProperty("snapshotBase");
   });
 });
+
+describe("createAgentSpace: ownership survives navigation (S5)", () => {
+  const gotoReply = (url: string) => ({
+    ok: true,
+    completedSteps: 0,
+    navigateTo: url,
+    remainingActions: [{ op: "click", ref: "e1" }],
+  });
+
+  it("keeps the tab after a goto in the same tab even when the browser swaps its id (open newTab:false)", async () => {
+    const { adapter, tabs } = createFakeAdapter();
+    const space = createAgentSpace(adapter);
+    await space.execute({ action: "open", url: "https://example.com/a" });
+    const navigate = adapter.navigate;
+    adapter.navigate = async (tabId, url) => {
+      const info = await navigate(tabId, url);
+      // Chrome replaced tab 10 by tab 50 while it loaded.
+      tabs.delete(10);
+      const swapped = { ...info, tabId: 50 };
+      tabs.set(50, swapped);
+      return swapped;
+    };
+
+    const reused = await space.execute({ action: "open", url: "https://example.com/b", newTab: false });
+    expect(reused).toMatchObject({ ok: true, result: { tabId: 50, url: "https://example.com/b" } });
+    expect(space.getStatus()).toMatchObject({ tabCount: 1, activeTabId: 50 });
+    const listed = await space.execute({ action: "tabs" });
+    expect(listed).toMatchObject({ ok: true, result: { tabs: [{ tabId: 50, active: true }] } });
+    expect(await space.execute({ action: "snapshot" })).toMatchObject({ ok: true });
+    // The id the agent still holds keeps working.
+    expect(await space.execute({ action: "snapshot", tabId: 10 })).toMatchObject({ ok: true });
+  });
+
+  it("keeps the tab after a goto step inside browser_act when the tab id is swapped", async () => {
+    let first = true;
+    const { adapter, tabs, calls } = createFakeAdapter({
+      onLiveMessage: (_id, msg) => {
+        if (msg.action === "act") {
+          if (first) {
+            first = false;
+            return gotoReply("https://example.com/next");
+          }
+          return { ok: true, completedSteps: 1, snapshot: { untrustedPageData: true, elements: [] } };
+        }
+        return { ok: true };
+      },
+    });
+    const space = createAgentSpace(adapter);
+    await space.execute({ action: "open", url: "https://example.com/a" });
+    const navigate = adapter.navigate;
+    adapter.navigate = async (tabId, url) => {
+      const info = await navigate(tabId, url);
+      tabs.delete(10);
+      tabs.set(60, { ...info, tabId: 60 });
+      return { ...info, tabId: 60 };
+    };
+
+    const outcome = await space.execute({ action: "act", actions: [{ op: "goto", url: "https://example.com/next" }, { op: "click", ref: "e1" }] });
+    expect(outcome).toMatchObject({ ok: true, result: { tabId: 60 } });
+    expect(space.getStatus()).toMatchObject({ tabCount: 1, activeTabId: 60 });
+    // The rest of the batch ran in the new tab.
+    expect(calls.filter((c) => c.method === "sendLiveMessage" && (c.args[1] as { action: string }).action === "act").map((c) => c.args[0])).toEqual([10, 60]);
+    expect(await space.execute({ action: "tabs" })).toMatchObject({ ok: true, result: { tabs: [{ tabId: 60 }] } });
+  });
+
+  it("onTabReplaced moves ownership, active tab, trace and waiting state to the new id", async () => {
+    const { adapter, tabs } = createFakeAdapter();
+    const space = createAgentSpace(adapter);
+    await space.execute({ action: "open", url: "https://example.com/a" });
+    await space.execute({ action: "open", url: "https://example.org/b" });
+    await space.execute({ action: "act", actions: [{ op: "click", ref: "e1" }], tabId: 11 });
+    tabs.set(70, { ...tabs.get(11)!, tabId: 70 });
+    tabs.delete(11);
+
+    space.onTabReplaced(70, 11);
+
+    expect(space.getStatus()).toMatchObject({ tabCount: 2, activeTabId: 70 });
+    const listed = await space.execute({ action: "tabs" });
+    expect(listed).toMatchObject({ ok: true, result: { tabs: [{ tabId: 10 }, { tabId: 70, active: true }] } });
+    expect(await space.execute({ action: "snapshot" })).toMatchObject({ ok: true });
+    expect(await space.execute({ action: "get_trace", tabId: 11 })).toMatchObject({ ok: true, result: { tabId: 70 } });
+    // The stale removal event for the old id must not touch the new tab.
+    space.onTabRemoved(11);
+    expect(space.getStatus()).toMatchObject({ tabCount: 2, activeTabId: 70 });
+  });
+
+  it("adopts the new id when the adapter resolves a swapped id on lookup", async () => {
+    const { adapter, tabs } = createFakeAdapter();
+    const space = createAgentSpace(adapter);
+    await space.execute({ action: "open", url: "https://example.com/a" });
+    const getTab = adapter.getTab;
+    tabs.set(80, { ...tabs.get(10)!, tabId: 80 });
+    tabs.delete(10);
+    adapter.getTab = async (id) => (id === 10 ? getTab(80) : getTab(id));
+
+    expect(await space.execute({ action: "tabs" })).toMatchObject({ ok: true, result: { tabs: [{ tabId: 80, active: true }] } });
+    expect(space.getStatus()).toMatchObject({ tabCount: 1, activeTabId: 80 });
+  });
+
+  it("does not drop a tab because one lookup failed", async () => {
+    const { adapter } = createFakeAdapter();
+    const space = createAgentSpace(adapter);
+    await space.execute({ action: "open", url: "https://example.com/a" });
+    const getTab = adapter.getTab;
+    adapter.getTab = async () => {
+      throw new Error("transient browser error");
+    };
+    expect(await space.execute({ action: "tabs" })).toMatchObject({ ok: true, result: { tabs: [] } });
+    adapter.getTab = getTab;
+    expect(space.getStatus()).toMatchObject({ tabCount: 1, activeTabId: 10 });
+    expect(await space.execute({ action: "snapshot" })).toMatchObject({ ok: true });
+  });
+
+  it("returns tab_lost when the owned tab was really closed, on every later default call", async () => {
+    const { adapter, tabs } = createFakeAdapter();
+    const space = createAgentSpace(adapter);
+    await space.execute({ action: "open", url: "https://example.com/a" });
+    tabs.delete(10);
+
+    const snap = await space.execute({ action: "snapshot" });
+    expect(snap).toMatchObject({ ok: false, error: { code: "tab_lost" } });
+    expect((snap as { error: { message: string } }).error.message).toContain("10");
+    expect(await space.execute({ action: "act", actions: [{ op: "click", ref: "e1" }] })).toMatchObject({ ok: false, error: { code: "tab_lost" } });
+    expect(await space.execute({ action: "screenshot" })).toMatchObject({ ok: false, error: { code: "tab_lost" } });
+
+    // Opening a new tab starts over.
+    expect(await space.execute({ action: "open", url: "https://example.com/c" })).toMatchObject({ ok: true });
+    expect(await space.execute({ action: "snapshot" })).toMatchObject({ ok: true });
+  });
+
+  it("returns tab_lost after the browser reports the removal of the active tab, but invalid_request when nothing was ever open", async () => {
+    const { adapter } = createFakeAdapter();
+    const space = createAgentSpace(adapter);
+    expect(await space.execute({ action: "snapshot" })).toMatchObject({ ok: false, error: { code: "invalid_request" } });
+
+    await space.execute({ action: "open", url: "https://example.com/a" });
+    space.onTabRemoved(10);
+    expect(await space.execute({ action: "snapshot" })).toMatchObject({ ok: false, error: { code: "tab_lost" } });
+  });
+
+  it("a tab the agent closed itself is not reported as lost", async () => {
+    const { adapter } = createFakeAdapter();
+    const space = createAgentSpace(adapter);
+    await space.execute({ action: "open", url: "https://example.com/a" });
+    await space.execute({ action: "close", tabId: 10 });
+    space.onTabRemoved(10); // the browser event that follows the close
+    expect(await space.execute({ action: "snapshot" })).toMatchObject({ ok: false, error: { code: "invalid_request" } });
+  });
+});

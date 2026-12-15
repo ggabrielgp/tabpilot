@@ -61,7 +61,14 @@ export type LiveContentMessage =
   | { type: "tabpilot:live"; action: "set_locale"; locale: Locale }
   | { type: "tabpilot:live"; action: "set_corner"; corner: PillCorner }
   | { type: "tabpilot:live"; action: "init_permission_bridge"; channelToken: string }
-  | { type: "tabpilot:live"; action: "check_pending_prompt" };
+  | { type: "tabpilot:live"; action: "check_pending_prompt" }
+  /**
+   * Screenshot readiness (S6). The page replies `{ ok: true, painted: true }` once its DOM has been quiet
+   * for `quietMs` and two animation frames have been painted, or `{ ok: true, painted: false }` when
+   * `timeoutMs` ran out first. A content script that does not know this action never sets
+   * `painted: true`, and the adapter falls back to a fixed settle delay.
+   */
+  | { type: "tabpilot:live"; action: "wait_for_paint"; quietMs: number; timeoutMs: number };
 
 export interface AgentBrowserAdapter {
   hasHostAccess(url: string): Promise<boolean>;
@@ -99,6 +106,8 @@ export interface AgentSpace {
   onHandoffResumed(tabId: number): Promise<void>;
   onBrowserPromptEvent(tabId: number, event: PermissionBridgeEvent): Promise<void>;
   onTabRemoved(tabId: number): void;
+  /** Chrome `tabs.onReplaced(addedTabId, removedTabId)`: the same Agent Space tab now has another id. */
+  onTabReplaced(addedTabId: number, removedTabId: number): void;
   getStatus(): AgentSpaceStatus;
   getLocale(): Locale;
   setLocale(locale: Locale): Promise<void>;
@@ -107,6 +116,17 @@ export interface AgentSpace {
   getConfig(): UserConfig;
   setConfig(next: Partial<UserConfig>): Promise<void>;
 }
+
+/** Total time one screenshot may take, retries included (S6). */
+const SCREENSHOT_BUDGET_MS = 5_000;
+/** Attempts per screenshot: the first one plus a single retry after a readback failure (S6). */
+const SCREENSHOT_ATTEMPTS = 2;
+
+/**
+ * Failure codes the Agent Space sets. `tab_lost` and `screenshot_failed` are not in the shared
+ * `BridgeErrorCode` enum yet; `failure()` widens the type until they are.
+ */
+export type AgentFailureCode = BridgeError["code"] | "tab_lost" | "screenshot_failed";
 
 const DATA_URI_RE = /^data:([^;]+);base64,(.*)$/s;
 const MAX_TRACE_STEPS = 200;
@@ -120,10 +140,10 @@ function deriveHttpDomain(url: string): string {
   }
 }
 
-function failure(code: BridgeError["code"], message: string, step?: BridgeError["step"]): RunOutcome {
+function failure(code: AgentFailureCode, message: string, step?: BridgeError["step"]): RunOutcome {
   return {
     ok: false,
-    error: step ? { code, message, step } : { code, message },
+    error: (step ? { code, message, step } : { code, message }) as BridgeError,
   };
 }
 
@@ -147,6 +167,10 @@ function generateChannelToken(): string {
 export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpaceOptions = {}): AgentSpace {
   const ownedTabs = new Set<number>();
   const runningTabIds = new Set<number>();
+  /** Chrome swaps a tab for another one (prerender, instant): old id -> id that replaced it. */
+  const replacedTabs = new Map<number, number>();
+  /** The last owned tab that disappeared on its own (closed by the user), for a precise `tab_lost`. */
+  let lostTabId: number | null = null;
   const traces = new Map<number, Step[]>();
   const pendingPrompts = new Map<number, PendingBrowserPrompt>();
   let config: UserConfig = UserConfigSchema.parse({
@@ -250,6 +274,43 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
     emitStatus();
   };
 
+  const followReplaced = (tabId: number): number => {
+    let current = tabId;
+    for (let hops = 0; hops < 8 && replacedTabs.has(current); hops++) current = replacedTabs.get(current)!;
+    return current;
+  };
+
+  /**
+   * The browser replaced a tab by another one (Chrome `tabs.onReplaced`): the page is the same Agent
+   * Space tab under a new id, so ownership, order, active/waiting state and the trace move with it.
+   * The new document has no delivered snapshot.
+   */
+  const adoptReplacement = (removedTabId: number, addedTabId: number): void => {
+    if (removedTabId === addedTabId) return;
+    replacedTabs.set(removedTabId, addedTabId);
+    deliveredSnapshots.delete(removedTabId);
+    deliveredSnapshots.delete(addedTabId);
+    if (!ownedTabs.has(removedTabId)) return;
+    const ordered = [...ownedTabs].map((id) => (id === removedTabId ? addedTabId : id));
+    ownedTabs.clear();
+    for (const id of ordered) ownedTabs.add(id);
+    if (activeTabId === removedTabId) activeTabId = addedTabId;
+    if (waitingTabId === removedTabId) waitingTabId = addedTabId;
+    if (runningTabIds.delete(removedTabId)) runningTabIds.add(addedTabId);
+    const trace = traces.get(removedTabId);
+    if (trace) {
+      traces.delete(removedTabId);
+      traces.set(addedTabId, trace);
+    }
+    const prompt = pendingPrompts.get(removedTabId);
+    if (prompt) {
+      pendingPrompts.delete(removedTabId);
+      pendingPrompts.set(addedTabId, prompt);
+    }
+    emitStatus();
+    void activateStandbyAura(addedTabId);
+  };
+
   const ensureHostAccess = async (url: string): Promise<RunOutcome | null> => {
     const problem = httpUrlProblem(url);
     if (problem) {
@@ -276,15 +337,22 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
    */
   const resolveOwnedTabId = (requestedTabId?: number): { ok: true; tabId: number } | { ok: false; outcome: RunOutcome } => {
     if (requestedTabId !== undefined) {
-      if (!ownedTabs.has(requestedTabId)) {
+      const owned = ownedTabs.has(requestedTabId) ? requestedTabId : followReplaced(requestedTabId);
+      if (!ownedTabs.has(owned)) {
         return {
           ok: false,
           outcome: failure("tab_not_owned", `tab ${requestedTabId} is not owned by the Agent Space`),
         };
       }
-      return { ok: true, tabId: requestedTabId };
+      return { ok: true, tabId: owned };
     }
     if (activeTabId === null || !ownedTabs.has(activeTabId)) {
+      if (lostTabId !== null) {
+        return {
+          ok: false,
+          outcome: failure("tab_lost", `Agent Space tab ${lostTabId} was closed; call browser_open to start again.`),
+        };
+      }
       return {
         ok: false,
         outcome: failure("invalid_request", "No Agent Space tab is open; call browser_open first."),
@@ -299,11 +367,13 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
     const tab = await adapter.getTab(tabId);
     if (!tab) {
       removeOwnedTab(tabId);
+      lostTabId = tabId;
       return {
         ok: false,
-        outcome: failure("tab_not_owned", `Agent Space tab ${tabId} is no longer open`),
+        outcome: failure("tab_lost", `Agent Space tab ${tabId} was closed`),
       };
     }
+    if (tab.tabId !== tabId) adoptReplacement(tabId, tab.tabId);
     if (tab.windowId !== undefined) windowId = tab.windowId;
     return { ok: true, tab };
   };
@@ -397,7 +467,10 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
           if (command.newTab === false && activeTabId !== null && ownedTabs.has(activeTabId)) {
             const existing = await adapter.getTab(activeTabId);
             if (existing) {
-              tab = await adapter.navigate(activeTabId, command.url);
+              if (existing.tabId !== activeTabId) adoptReplacement(activeTabId, existing.tabId);
+              const navigatedId = existing.tabId;
+              tab = await adapter.navigate(navigatedId, command.url);
+              if (tab.tabId !== navigatedId) adoptReplacement(navigatedId, tab.tabId);
             } else {
               removeOwnedTab(activeTabId);
               tab = await adapter.openTab(command.url);
@@ -409,6 +482,7 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
           deliveredSnapshots.delete(tab.tabId);
           ownedTabs.add(tab.tabId);
           activeTabId = tab.tabId;
+          lostTabId = null;
           if (tab.windowId !== undefined) windowId = tab.windowId;
           const traceUrl = !httpUrlProblem(tab.url) ? tab.url : command.url;
           appendTraceSteps(tab.tabId, [{ op: "goto", url: traceUrl }]);
@@ -434,13 +508,21 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
         let changed = false;
 
         for (const id of snapshotIds) {
-          const info = await adapter.getTab(id).catch(() => null);
+          let info: AgentTabInfo | null;
+          try {
+            info = await adapter.getTab(id);
+          } catch {
+            // A failed lookup is not proof that the tab is gone: keep ownership, skip it in the list.
+            continue;
+          }
           if (!info) {
             ownedTabs.delete(id);
             traces.delete(id);
             if (activeTabId === id) activeTabId = null;
+            lostTabId = id;
             changed = true;
           } else {
+            if (info.tabId !== id) adoptReplacement(id, info.tabId);
             liveTabs.push(info);
           }
         }
@@ -487,6 +569,7 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
           // Tab may have already closed externally; still remove from owned set.
         }
         removeOwnedTab(command.tabId);
+        if (lostTabId === command.tabId) lostTabId = null;
         return { ok: true, result: { closed: true, tabId: command.tabId } };
       }
 
@@ -508,6 +591,7 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
         if (!resolved.ok) return resolved.outcome;
         const live = await getLiveOwnedTab(resolved.tabId);
         if (!live.ok) return live.outcome;
+        resolved.tabId = live.tab.tabId;
         const denied = await ensureHostAccess(live.tab.url);
         if (denied) return denied;
 
@@ -541,6 +625,7 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
         if (!resolved.ok) return resolved.outcome;
         const initialLive = await getLiveOwnedTab(resolved.tabId);
         if (!initialLive.ok) return initialLive.outcome;
+        resolved.tabId = initialLive.tab.tabId;
         const initialDenied = await ensureHostAccess(initialLive.tab.url);
         if (initialDenied) return initialDenied;
 
@@ -576,6 +661,7 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
             if (round > 0) {
               const refreshed = await getLiveOwnedTab(resolved.tabId);
               if (!refreshed.ok) return refreshed.outcome;
+              resolved.tabId = refreshed.tab.tabId;
               currentTab = refreshed.tab;
               const denied = await ensureHostAccess(currentTab.url);
               if (denied) return denied;
@@ -666,6 +752,10 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
               if (gotoDenied) return gotoDenied;
 
               currentTab = await adapter.navigate(resolved.tabId, reply.navigateTo);
+              if (currentTab.tabId !== resolved.tabId) {
+                adoptReplacement(resolved.tabId, currentTab.tabId);
+                resolved.tabId = currentTab.tabId;
+              }
               appendTraceSteps(resolved.tabId, [{ op: "goto", url: reply.navigateTo }]);
               completedOffset += 1;
               remaining = reply.remainingActions ?? [];
@@ -677,6 +767,10 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
           }
 
           const finalTab = (await adapter.getTab(resolved.tabId).catch(() => null)) ?? currentTab;
+          if (finalTab.tabId !== resolved.tabId) {
+            adoptReplacement(resolved.tabId, finalTab.tabId);
+            resolved.tabId = finalTab.tabId;
+          }
           const result: Record<string, unknown> = {
             tabId: resolved.tabId,
             url: finalTab.url,
@@ -702,27 +796,11 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
         if (!resolved.ok) return resolved.outcome;
         const live = await getLiveOwnedTab(resolved.tabId);
         if (!live.ok) return live.outcome;
+        resolved.tabId = live.tab.tabId;
         const denied = await ensureHostAccess(live.tab.url);
         if (denied) return denied;
 
-        try {
-          const captured = await adapter.captureTab(resolved.tabId, command.quality);
-          const match = DATA_URI_RE.exec(captured.data);
-          const data = match ? match[2]! : captured.data;
-          const mimeType = captured.mimeType || match?.[1] || "image/jpeg";
-          return {
-            ok: true,
-            result: {
-              tabId: resolved.tabId,
-              url: live.tab.url,
-              title: live.tab.title,
-              mimeType,
-              data,
-            },
-          };
-        } catch (err) {
-          return failure("step_failed", `Failed to capture screenshot: ${errorMessage(err)}`);
-        }
+        return captureScreenshot(resolved.tabId, live.tab, command.quality);
       }
 
       case "wait_for_human": {
@@ -730,6 +808,7 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
         if (!resolved.ok) return resolved.outcome;
         const live = await getLiveOwnedTab(resolved.tabId);
         if (!live.ok) return live.outcome;
+        resolved.tabId = live.tab.tabId;
         const denied = await ensureHostAccess(live.tab.url);
         if (denied) return denied;
 
@@ -812,6 +891,7 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
         if (!resolved.ok) return resolved.outcome;
         const live = await getLiveOwnedTab(resolved.tabId);
         if (!live.ok) return live.outcome;
+        resolved.tabId = live.tab.tabId;
         const trace = traces.get(resolved.tabId) ?? [];
         const hasSelections = trace.some((s) => s.op === "select");
         return {
@@ -967,6 +1047,90 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
     }
   };
 
+  /**
+   * S6: one screenshot of the owned tab, never an image of another tab or of an older state.
+   * The adapter targets the tab (active in its window, painted after the latest change); this
+   * checks that the tab is still the same page afterwards, retries a readback failure once and
+   * bounds the total time. Every outcome is structured: `tab_lost`, `timeout` or
+   * `screenshot_failed` with the cause; an image that arrives after the time is dropped.
+   */
+  const captureScreenshot = async (
+    firstTabId: number,
+    firstTab: AgentTabInfo,
+    quality: number | undefined,
+  ): Promise<RunOutcome> => {
+    let expired = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<RunOutcome>((resolve) => {
+      timer = setTimeout(() => {
+        expired = true;
+        resolve(
+          failure(
+            "timeout",
+            `Screenshot of tab ${firstTabId} did not finish within ${SCREENSHOT_BUDGET_MS} ms; no image was returned.`,
+          ),
+        );
+      }, SCREENSHOT_BUDGET_MS);
+    });
+
+    const attempts = (async (): Promise<RunOutcome> => {
+      let tabId = firstTabId;
+      let before = firstTab;
+      let cause = "unknown";
+      const lost = (id: number): RunOutcome => {
+        removeOwnedTab(id);
+        lostTabId = id;
+        return failure("tab_lost", `Agent Space tab ${id} was closed during the screenshot`);
+      };
+      for (let attempt = 1; attempt <= SCREENSHOT_ATTEMPTS && !expired; attempt++) {
+        try {
+          const captured = await adapter.captureTab(tabId, quality);
+          const match = DATA_URI_RE.exec(captured.data);
+          const data = match ? match[2]! : captured.data;
+          if (!data) throw new Error("the browser returned an empty image");
+          const after = await adapter.getTab(tabId);
+          if (!after) return lost(tabId);
+          if (after.tabId !== tabId) {
+            adoptReplacement(tabId, after.tabId);
+            tabId = after.tabId;
+            before = after;
+            cause = "the tab was replaced while it was captured";
+            continue;
+          }
+          if (after.url !== before.url) {
+            before = after;
+            cause = `the page navigated while it was captured (now ${after.url})`;
+            continue;
+          }
+          return {
+            ok: true,
+            result: {
+              tabId,
+              url: after.url,
+              title: after.title,
+              mimeType: captured.mimeType || match?.[1] || "image/jpeg",
+              data,
+            },
+          };
+        } catch (err) {
+          cause = errorMessage(err);
+          const still = await adapter.getTab(tabId).catch(() => undefined);
+          if (still === null) return lost(tabId);
+        }
+      }
+      return failure(
+        "screenshot_failed",
+        `Failed to capture screenshot of tab ${tabId} after ${SCREENSHOT_ATTEMPTS} attempts: ${cause}`,
+      );
+    })();
+
+    try {
+      return await Promise.race([attempts, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
   const onTabUpdated = async (tabId: number, url: string): Promise<void> => {
     if (!ownedTabs.has(tabId)) return;
     if (status === "paused") return;
@@ -1064,8 +1228,15 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
     await setConfig({ locale: normalizeLocale(nextLocale) });
   };
 
+  const onTabRemoved = (tabId: number): void => {
+    const wasOwned = ownedTabs.has(tabId);
+    removeOwnedTab(tabId);
+    if (wasOwned) lostTabId = tabId;
+  };
+
   const closeAll = async (): Promise<void> => {
     const ids = [...ownedTabs];
+    lostTabId = null;
     ownedTabs.clear();
     runningTabIds.clear();
     traces.clear();
@@ -1094,7 +1265,8 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
     onTabPaused,
     onHandoffResumed,
     onBrowserPromptEvent,
-    onTabRemoved: removeOwnedTab,
+    onTabRemoved,
+    onTabReplaced: (addedTabId, removedTabId) => adoptReplacement(removedTabId, addedTabId),
     getStatus,
     getLocale,
     setLocale,
