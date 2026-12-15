@@ -34,6 +34,8 @@ export interface SnapshotDiff {
   title?: string;
   /** Element count of the whole current snapshot, not of the diff. */
   elementCount: number;
+  /** The page was still loading or changing when this snapshot was taken (S7). */
+  loading?: true;
   truncated?: true;
   added?: SnapshotElement[];
   removed?: string[];
@@ -99,6 +101,7 @@ export function diffSnapshots(base: PageSnapshot, next: PageSnapshot): SnapshotD
     ...(next.url !== base.url ? { url: next.url } : {}),
     ...(next.title !== base.title ? { title: next.title } : {}),
     elementCount: next.elementCount,
+    ...(next.loading ? { loading: true as const } : {}),
     ...(next.truncated ? { truncated: true as const } : {}),
     ...(added.length > 0 ? { added } : {}),
     ...(removed.length > 0 ? { removed } : {}),

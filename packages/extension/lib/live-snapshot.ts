@@ -3,6 +3,7 @@ import {
   isSelfVisible,
   isVisible,
   labelTexts,
+  layoutBoxHost,
   normalize,
   parentAcrossBoundaries,
   queryDeep,
@@ -24,6 +25,19 @@ import {
 
 export const DEFAULT_MAX_ELEMENTS = 150;
 export const MAX_SNAPSHOT_TEXT_CHARS = 4_000;
+/** Appended to page text that was cut at the cap (S1), so the agent knows more exists. */
+export const TEXT_TRUNCATION_MARK = " […truncated]";
+/** Chars of header/footer text kept next to a large main region when the page text is capped (S1). */
+const CHROME_TEXT_MIN_CHARS = 1_000;
+/** A region needs at least this much text to be taken as the page's main content. */
+const MIN_MAIN_REGION_CHARS = 100;
+const REGION_PROBE_CHARS = 1_500;
+const CHROME_SELECTOR =
+  'header, footer, nav, aside, [role="banner"], [role="contentinfo"], [role="navigation"], [role="complementary"]';
+/** Quiet window after the last DOM change during which a snapshot still reports `loading` (S7). */
+export const DEFAULT_PAGE_QUIET_MS = 300;
+/** How long a `beforeunload` keeps a navigation counted as pending. */
+export const DEFAULT_NAVIGATION_GRACE_MS = 2_000;
 export const MAX_SELECT_OPTIONS = 30;
 export const MAX_HREF_CHARS = 200;
 export const MAX_NAME_CHARS = 200;
@@ -99,6 +113,8 @@ export interface PageSnapshot {
   url: string;
   title: string;
   elementCount: number;
+  /** True while the page is still loading or changing (S7): readyState is not complete or the DOM changed within the quiet window. Omitted otherwise. */
+  loading?: true;
   /** Always present in full-format snapshots; omitted in compact snapshots when false. */
   truncated?: boolean;
   elements: SnapshotElement[];
@@ -226,6 +242,96 @@ export function isTabPilotUi(el: Element): boolean {
   return el.closest('[data-tabpilot-ui="true"]') !== null;
 }
 
+function isOverlayNode(node: Node | null): boolean {
+  if (!node) return false;
+  if (node.nodeType === 1) return isTabPilotUi(node as Element);
+  if (node.parentElement) return isTabPilotUi(node.parentElement);
+  return false;
+}
+
+/** True unless the mutation only touched TabPilot's own overlay UI. */
+export function isNonOverlayMutation(record: MutationRecord): boolean {
+  if (isOverlayNode(record.target)) return false;
+  if (record.type === "childList") {
+    const changed = [...Array.from(record.addedNodes), ...Array.from(record.removedNodes)];
+    if (changed.length > 0 && changed.every(isOverlayNode)) return false;
+  }
+  return true;
+}
+
+export interface PageActivityOptions {
+  /** DOM quiet window that ends `loading` (default DEFAULT_PAGE_QUIET_MS). */
+  quietMs?: number;
+  /** How long a `beforeunload` counts as a pending navigation (default DEFAULT_NAVIGATION_GRACE_MS). */
+  navigationGraceMs?: number;
+}
+
+/**
+ * Tracks whether the page is still loading or changing (S2, S7): the time of the last DOM change
+ * outside the TabPilot overlay, `document.readyState` and a pending navigation. It observes from the
+ * moment it is created, so create it when the content script starts.
+ */
+export interface PageActivity {
+  readonly quietMs: number;
+  /** Milliseconds since the last DOM change (Infinity when none was seen). */
+  quietForMs(): number;
+  /** True while readyState is not complete or the DOM changed within the quiet window. */
+  isLoading(): boolean;
+  /** True shortly after the page announced it is unloading (`beforeunload`). */
+  isNavigationPending(): boolean;
+  dispose(): void;
+}
+
+const ACTIVITY_ATTRIBUTES = ["hidden", "aria-hidden", "aria-busy", "open", "disabled"];
+
+export function createPageActivity(doc: Document, options: PageActivityOptions = {}): PageActivity {
+  const quietMs = Math.max(0, options.quietMs ?? DEFAULT_PAGE_QUIET_MS);
+  const graceMs = Math.max(0, options.navigationGraceMs ?? DEFAULT_NAVIGATION_GRACE_MS);
+  const view = doc.defaultView;
+  const ObserverCtor = view?.MutationObserver ?? globalThis.MutationObserver;
+  const root = doc.documentElement;
+  let lastChangeAt: number | null = null;
+  let navigationUntil = 0;
+
+  const observer =
+    root && typeof ObserverCtor === "function"
+      ? new ObserverCtor((records) => {
+          if (records.some(isNonOverlayMutation)) lastChangeAt = Date.now();
+        })
+      : null;
+  observer?.observe(root, {
+    childList: true,
+    subtree: true,
+    characterData: true,
+    attributes: true,
+    attributeFilter: ACTIVITY_ATTRIBUTES,
+  });
+  /** Records are delivered asynchronously; fold in the ones still queued before answering. */
+  const flush = () => {
+    const pending = observer?.takeRecords() ?? [];
+    if (pending.some(isNonOverlayMutation)) lastChangeAt = Date.now();
+  };
+  const onUnload = () => {
+    navigationUntil = Date.now() + graceMs;
+  };
+  view?.addEventListener("beforeunload", onUnload);
+
+  const quietForMs = (): number => {
+    flush();
+    return lastChangeAt === null ? Number.POSITIVE_INFINITY : Date.now() - lastChangeAt;
+  };
+  return {
+    quietMs,
+    quietForMs,
+    isLoading: () => doc.readyState !== "complete" || quietForMs() < quietMs,
+    isNavigationPending: () => Date.now() < navigationUntil,
+    dispose() {
+      observer?.disconnect();
+      view?.removeEventListener("beforeunload", onUnload);
+    },
+  };
+}
+
 /** Security (S2, S4): case-insensitive, whitespace-trimmed password input detection. */
 export function isPasswordInput(el: Element): boolean {
   if (el.localName !== "input") return false;
@@ -236,10 +342,25 @@ export function isPasswordInput(el: Element): boolean {
 
 function hasVisibleLayout(el: Element): boolean {
   if (typeof (el as LayoutElement).checkVisibility !== "function") return true;
-  const rect = el.getBoundingClientRect();
+  const rect = layoutBoxHost(el).getBoundingClientRect();
   const view = el.ownerDocument.defaultView;
   if (rect.width === 0 && rect.height === 0) return false;
   return rect.right + (view?.scrollX ?? 0) > 0 && rect.bottom + (view?.scrollY ?? 0) > 0;
+}
+
+/**
+ * A box with no size whose content overflows visibly (a wrapper of absolutely positioned or floated
+ * children, or a `display: contents` wrapper) still renders its descendants: they are judged on
+ * their own, not dropped with the wrapper. A clipping box of zero size hides them.
+ */
+function rendersOverflowingChildren(el: Element): boolean {
+  const view = el.ownerDocument.defaultView;
+  if (!view) return false;
+  const style = view.getComputedStyle(el);
+  if (style.display === "contents") return true;
+  const rect = el.getBoundingClientRect();
+  if (rect.width !== 0 || rect.height !== 0) return false;
+  return ![style.overflow, style.overflowX, style.overflowY].some((v) => v === "hidden" || v === "clip");
 }
 
 /** True when an ancestor clips this element to zero width or height (e.g. rc-select ARIA mirrors). */
@@ -297,14 +418,30 @@ function styledControlHost(
   return host;
 }
 
-/** Visible page text with prompt-injection firewall, single-pass visibility, optional char budget, and TabPilot UI exclusion. */
-export function visiblePageText(node: Node, maxChars?: number): string {
+interface TextWalk {
+  text: string;
+  /** True when the walk stopped at its char budget with nodes left. */
+  exhausted: boolean;
+}
+
+/**
+ * Walks the visible text of `roots` in order, with the prompt-injection firewall (hidden text is
+ * skipped), a single-pass visibility check, an optional char budget shared by all roots and TabPilot
+ * UI exclusion. `checkAncestors` says whether the roots' ancestors still have to be checked.
+ */
+function walkVisibleText(roots: Node[], maxChars?: number, checkAncestors = true): TextWalk {
   const chunks: string[] = [];
   let collectedChars = 0;
+  let exhausted = false;
   const budget = maxChars !== undefined ? Math.max(0, maxChars) : Number.POSITIVE_INFINITY;
+  const outOfBudget = (): boolean => {
+    if (collectedChars < budget) return false;
+    exhausted = true;
+    return true;
+  };
 
-  const walk = (cur: Node, checkAncestors: boolean): void => {
-    if (collectedChars >= budget) return;
+  const walk = (cur: Node, checkAnc: boolean): void => {
+    if (outOfBudget()) return;
     if (cur.nodeType === 3) {
       const text = cur.nodeValue ?? "";
       if (!text) return;
@@ -320,8 +457,8 @@ export function visiblePageText(node: Node, maxChars?: number): string {
       const el = cur as Element;
       if (el.getAttribute("data-tabpilot-ui") === "true") return;
       if (SKIPPED_TAGS.has(el.localName)) return;
-      const ok = checkAncestors ? isVisible(el) : isSelfVisible(el);
-      if (!ok || !hasVisibleLayout(el)) return;
+      const ok = checkAnc ? isVisible(el) : isSelfVisible(el);
+      if (!ok || !(hasVisibleLayout(el) || rendersOverflowingChildren(el))) return;
       if (el.localName === "select") {
         const selected = Array.from((el as HTMLSelectElement).selectedOptions, (o) => o.textContent ?? "").join(" ");
         if (selected) {
@@ -333,7 +470,7 @@ export function visiblePageText(node: Node, maxChars?: number): string {
       if (el.shadowRoot) {
         for (let child = el.shadowRoot.firstChild; child; child = child.nextSibling) {
           walk(child, false);
-          if (collectedChars >= budget) return;
+          if (outOfBudget()) return;
         }
       }
       if (el.localName === "iframe") {
@@ -345,12 +482,20 @@ export function visiblePageText(node: Node, maxChars?: number): string {
     }
     for (let child = cur.firstChild; child; child = child.nextSibling) {
       walk(child, false);
-      if (collectedChars >= budget) return;
+      if (outOfBudget()) return;
     }
   };
 
-  walk(node, true);
-  return chunks.join("");
+  for (const root of roots) {
+    walk(root, checkAncestors);
+    if (exhausted) break;
+  }
+  return { text: chunks.join(""), exhausted };
+}
+
+/** Visible page text with prompt-injection firewall, single-pass visibility, optional char budget, and TabPilot UI exclusion. */
+export function visiblePageText(node: Node, maxChars?: number): string {
+  return walkVisibleText([node], maxChars).text;
 }
 
 function isEditableContent(el: Element): boolean {
@@ -390,6 +535,64 @@ function visibleSelectOptions(select: HTMLSelectElement): string[] {
   return out;
 }
 
+const SELECTION_ITEM_CLASS = /(?:selection-item|single-?value|selected-?value)$/i;
+
+const isSelectionItem = (el: Element): boolean => Array.from(el.classList).some((token) => SELECTION_ITEM_CLASS.test(token));
+
+const optionText = (opt: Element): string => normalize(opt.getAttribute("aria-label") ?? "") || normalize(visiblePageText(opt));
+
+/**
+ * The chosen option of a custom select (antd, react-select, MUI and similar), whose control is a
+ * role=combobox that carries no value of its own (S9): the rendered selection item next to it, the
+ * option marked aria-selected in the list it controls (or the one aria-activedescendant points to),
+ * or, for a combobox that is not a form field, its own text.
+ */
+function customSelectValue(el: Element, ancestorCache?: WeakMap<Element, boolean>): string | undefined {
+  const root = el.getRootNode() as Document | ShadowRoot;
+  const byId = (id: string): Element | null => root.getElementById?.(id) ?? el.ownerDocument.getElementById(id);
+  const idsOf = (attr: string): Element[] =>
+    (el.getAttribute(attr) ?? "")
+      .split(/\s+/)
+      .filter(Boolean)
+      .map(byId)
+      .filter((found): found is Element => found !== null);
+  const joined = (texts: string[]): string | undefined => {
+    const kept = texts.filter(Boolean);
+    return kept.length > 0 ? kept.join(", ").slice(0, MAX_VALUE_CHARS) : undefined;
+  };
+  const renderedText = (items: Element[]): string | undefined =>
+    joined(items.map((item) => normalize(visiblePageText(item))));
+
+  // aria-labelledby that also names the rendered value
+  const labelledValue = renderedText(idsOf("aria-labelledby").filter(isSelectionItem));
+  if (labelledValue) return labelledValue;
+
+  // rendered selection item inside the select's own container
+  let scope: Element | null = el.parentElement;
+  for (let depth = 0; scope && depth < 5; depth++, scope = scope.parentElement) {
+    if (scope.querySelectorAll('[role="combobox"]').length > 1) break;
+    const items = Array.from(scope.querySelectorAll('[class*="selection-item"], [class*="alue"]')).filter(
+      (item) => isSelectionItem(item) && isVisible(item, ancestorCache),
+    );
+    const rendered = renderedText(items);
+    if (rendered) return rendered;
+  }
+
+  // selected option of the controlled list, or the highlighted option when it is the selected one
+  const lists = new Set([...idsOf("aria-controls"), ...idsOf("aria-owns")]);
+  const selected = Array.from(lists).flatMap((list) => Array.from(list.querySelectorAll('[role="option"][aria-selected="true"]')));
+  const active = idsOf("aria-activedescendant").filter((opt) => opt.getAttribute("aria-selected") === "true");
+  const fromOptions = joined((selected.length > 0 ? selected : active).map(optionText));
+  if (fromOptions) return fromOptions;
+
+  // MUI-style combobox: a div/button that shows the chosen option as its own text
+  if (el.localName !== "input" && el.localName !== "textarea") {
+    const own = normalize(visiblePageText(el));
+    if (own) return own.slice(0, MAX_VALUE_CHARS);
+  }
+  return undefined;
+}
+
 function buildSnapshotElement(
   ref: string,
   el: Element,
@@ -421,6 +624,10 @@ function buildSnapshotElement(
     } else if (!NON_TEXT_INPUT_TYPES.has(type)) {
       const val = (el as HTMLInputElement).value;
       if (val !== "") item.value = val.slice(0, MAX_VALUE_CHARS);
+      else if (role === "combobox") {
+        const chosen = customSelectValue(el, ancestorCache);
+        if (chosen !== undefined) item.value = chosen;
+      }
     }
   } else if (tag === "textarea") {
     const val = (el as HTMLTextAreaElement).value;
@@ -429,6 +636,9 @@ function buildSnapshotElement(
     const select = el as HTMLSelectElement;
     item.options = visibleSelectOptions(select);
     item.value = select.value;
+  } else if (role === "combobox") {
+    const chosen = customSelectValue(el, ancestorCache);
+    if (chosen !== undefined && chosen !== name) item.value = chosen;
   } else if (role === "checkbox" || role === "radio" || role === "switch") {
     item.checked = el.getAttribute("aria-checked") === "true";
   } else if (role === "option") {
@@ -478,14 +688,111 @@ function slimElement(item: SnapshotElement): SnapshotElement {
   return slim;
 }
 
-/** Visible page text capped at MAX_SNAPSHOT_TEXT_CHARS. */
-export function snapshotPageText(doc: Document): string {
-  const root = doc.body ?? doc.documentElement;
-  const compact = root ? normalize(visiblePageText(root, MAX_SNAPSHOT_TEXT_CHARS + 512)) : "";
-  return compact.length > MAX_SNAPSHOT_TEXT_CHARS ? compact.slice(0, MAX_SNAPSHOT_TEXT_CHARS) : compact;
+const probeSize = (el: Element, chars: number): number => normalize(visiblePageText(el, chars)).length;
+
+/**
+ * The page's main content region (S1): the largest visible `<main>`/`[role=main]`, otherwise the
+ * deepest dominant content region outside header/nav/footer/aside. Null when there is none.
+ */
+function findMainRegion(root: Element): Element | null {
+  const mains = queryDeep(root, 'main, [role="main"]').filter((el) => !isTabPilotUi(el) && isVisible(el));
+  let best: { el: Element; size: number } | null = null;
+  for (const el of mains) {
+    const size = probeSize(el, mains.length > 1 ? REGION_PROBE_CHARS : MIN_MAIN_REGION_CHARS);
+    if (!best || size > best.size) best = { el, size };
+  }
+  // An explicit <main> wins whatever its size; only guessed regions need a minimum of text.
+  if (best && best.size > 0) return best.el;
+
+  let region: Element = root;
+  for (let depth = 0; depth < 8; depth++) {
+    const scored = Array.from(region.children)
+      .filter((child) => !SKIPPED_TAGS.has(child.localName) && !isTabPilotUi(child) && !child.matches(CHROME_SELECTOR))
+      .map((child) => ({ el: child, size: probeSize(child, REGION_PROBE_CHARS) }));
+    const total = scored.reduce((sum, item) => sum + item.size, 0);
+    const top = scored.reduce<{ el: Element; size: number } | null>(
+      (acc, item) => (!acc || item.size > acc.size ? item : acc),
+      null,
+    );
+    if (!top || top.size < MIN_MAIN_REGION_CHARS || top.size < total * 0.6) break;
+    region = top.el;
+  }
+  return region === root ? null : region;
 }
 
-export function takeSnapshot(doc: Document, registry: RefRegistry, options: SnapshotOptions = {}): PageSnapshot {
+/** The nodes that come before and after `main` inside `root`, each list in document order. */
+function nodesAround(root: Element, main: Element): { before: Node[]; after: Node[] } {
+  let before: Node[] = [];
+  const after: Node[] = [];
+  for (let el: Element | null = main; el && el !== root; el = el.parentElement) {
+    const parent: Element | null = el.parentElement;
+    if (!parent) break;
+    const preceding: Node[] = [];
+    for (let node: ChildNode | null = parent.firstChild; node && node !== el; node = node.nextSibling) preceding.push(node);
+    before = [...preceding, ...before];
+    for (let node: ChildNode | null = el.nextSibling; node; node = node.nextSibling) after.push(node);
+  }
+  return { before, after };
+}
+
+/** Cuts `text` to `alloc` chars ending in the truncation mark (when it was cut or `forced`). */
+function clipText(text: string, alloc: number, forced = false): string {
+  if (alloc <= 0 || text === "") return "";
+  if (text.length <= alloc && !forced) return text;
+  return text.slice(0, Math.max(0, alloc - TEXT_TRUNCATION_MARK.length)).trimEnd() + TEXT_TRUNCATION_MARK;
+}
+
+/**
+ * Visible page text capped at MAX_SNAPSHOT_TEXT_CHARS (S1). A page that fits is returned whole. A
+ * larger one keeps its main content first: the main region gets the cap minus a share for the
+ * header/footer around it (what main leaves unused goes to them too), in document order, and every
+ * cut part ends with TEXT_TRUNCATION_MARK. Work stays bounded by the cap, not by the page size.
+ */
+export function snapshotPageText(doc: Document): string {
+  const root = doc.body ?? doc.documentElement;
+  if (!root) return "";
+  const quick = walkVisibleText([root], MAX_SNAPSHOT_TEXT_CHARS + 512);
+  const quickText = normalize(quick.text);
+  if (!quick.exhausted && quickText.length <= MAX_SNAPSHOT_TEXT_CHARS) return quickText;
+
+  const main = findMainRegion(root);
+  if (!main) return clipText(quickText, MAX_SNAPSHOT_TEXT_CHARS, true);
+
+  const budget = MAX_SNAPSHOT_TEXT_CHARS - 2; // two joining spaces
+  const mainBudget = budget - CHROME_TEXT_MIN_CHARS;
+  const mainWalk = walkVisibleText([main], mainBudget);
+  const mainText = normalize(mainWalk.text);
+  if (!mainText) return clipText(quickText, MAX_SNAPSHOT_TEXT_CHARS, true);
+  const mainAlloc = Math.min(mainText.length, mainBudget);
+  const chromeAlloc = budget - mainAlloc;
+
+  const around = nodesAround(root, main);
+  const afterWalk = walkVisibleText(around.after, Math.floor(chromeAlloc / 2), false);
+  const afterText = normalize(afterWalk.text);
+  const afterAlloc = Math.min(afterText.length, Math.floor(chromeAlloc / 2));
+  const beforeAlloc = chromeAlloc - afterAlloc;
+  const beforeWalk = walkVisibleText(around.before, beforeAlloc, false);
+  const beforeText = normalize(beforeWalk.text);
+
+  return [
+    clipText(beforeText, beforeAlloc, beforeWalk.exhausted),
+    clipText(mainText, mainAlloc, mainWalk.exhausted),
+    clipText(afterText, afterAlloc, afterWalk.exhausted),
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
+/**
+ * Takes a snapshot. `activity` (created when the content script started) lets it report `loading`
+ * from DOM changes too; without it only `document.readyState` is considered.
+ */
+export function takeSnapshot(
+  doc: Document,
+  registry: RefRegistry,
+  options: SnapshotOptions = {},
+  activity?: Pick<PageActivity, "isLoading">,
+): PageSnapshot {
   const { maxElements, includeBbox, interactiveOnly, verbose } = resolveSnapshotOptions(options);
   const includeText = options.includeText ?? true;
 
@@ -577,6 +884,7 @@ export function takeSnapshot(doc: Document, registry: RefRegistry, options: Snap
     url: doc.location?.href ?? "",
     title: doc.title ?? "",
     elementCount: elements.length,
+    ...((activity ? activity.isLoading() : doc.readyState !== "complete") ? { loading: true as const } : {}),
     ...(verbose || truncated ? { truncated } : {}),
     elements,
     ...(selectionFields.length > 0 ? { selectionFields } : {}),

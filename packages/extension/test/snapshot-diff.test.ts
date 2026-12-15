@@ -121,3 +121,15 @@ describe("pickSnapshotOptions", () => {
     });
   });
 });
+
+describe("diffSnapshots loading flag (S7)", () => {
+  it("carries loading: true when the next snapshot was taken while the page was loading", () => {
+    const base = snap(1, [el("e1")]);
+    expect(diffSnapshots(base, snap(2, [el("e1")], { loading: true })).loading).toBe(true);
+  });
+
+  it("omits loading when the next snapshot is settled", () => {
+    const base = snap(1, [el("e1")], { loading: true });
+    expect("loading" in diffSnapshots(base, snap(2, [el("e1")]))).toBe(false);
+  });
+});

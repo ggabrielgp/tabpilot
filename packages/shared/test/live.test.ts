@@ -391,3 +391,23 @@ describe("snapshot options and snapshotAfter (S6, S7)", () => {
     expect(BrowserCommandSchema.safeParse({ action: "snapshot", interactiveOnly: 0 }).success).toBe(false);
   });
 });
+
+describe("waitFor forms (S2)", () => {
+  const target = { locators: [{ role: "button", name: "Pagar" }] };
+
+  it("accepts gone with ref, target or text, and settled alone", () => {
+    expect(LiveActionSchema.safeParse({ op: "waitFor", ref: "e3", gone: true }).success).toBe(true);
+    expect(LiveActionSchema.safeParse({ op: "waitFor", target, gone: true, timeoutMs: 2000 }).success).toBe(true);
+    expect(LiveActionSchema.safeParse({ op: "waitFor", text: "Cargando", gone: true }).success).toBe(true);
+    expect(LiveActionSchema.safeParse({ op: "waitFor", settled: true }).success).toBe(true);
+    expect(LiveActionSchema.safeParse({ op: "waitFor", settled: true, timeoutMs: 30_000 }).success).toBe(true);
+  });
+
+  it("rejects gone without something to wait for, and settled mixed with other conditions", () => {
+    expect(LiveActionSchema.safeParse({ op: "waitFor", gone: true }).success).toBe(false);
+    expect(LiveActionSchema.safeParse({ op: "waitFor", settled: true, ref: "e1" }).success).toBe(false);
+    expect(LiveActionSchema.safeParse({ op: "waitFor", settled: true, text: "x" }).success).toBe(false);
+    expect(LiveActionSchema.safeParse({ op: "waitFor", settled: true, gone: true }).success).toBe(false);
+    expect(LiveActionSchema.safeParse({ op: "waitFor", settled: false }).success).toBe(false);
+  });
+});

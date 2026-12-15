@@ -143,10 +143,12 @@ export function isSelfVisible(element: Element): boolean {
   if (hasHiddenAttr(element)) return false;
   if (element.localName === "input" && (element.getAttribute("type") ?? "").toLowerCase() === "hidden") return false;
   const layout = element as LayoutElement;
-  if (typeof layout.checkVisibility === "function" && !layout.checkVisibility({ opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true })) {
-    return false;
-  }
   const view = element.ownerDocument.defaultView;
+  if (typeof layout.checkVisibility === "function" && !layout.checkVisibility({ opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true })) {
+    // `display: contents` wrappers (common in React layouts) have no box, so checkVisibility() is false
+    // for them even though their children render: judge them by their computed style instead.
+    if (!view || view.getComputedStyle(element).display !== "contents") return false;
+  }
   if (view) {
     const style = view.getComputedStyle(element);
     if (
@@ -172,9 +174,22 @@ export function isVisible(element: Element, ancestorCache?: WeakMap<Element, boo
   return isAncestorVisible(parentAcrossBoundaries(element), ancestorCache);
 }
 
+/** The nearest element (self first) that has its own layout box, skipping `display: contents` wrappers. */
+export function layoutBoxHost(el: Element): Element {
+  let cur: Element = el;
+  const view = el.ownerDocument.defaultView;
+  while (view && view.getComputedStyle(cur).display === "contents") {
+    const parent = cur.parentElement;
+    if (!parent) break;
+    cur = parent;
+  }
+  return cur;
+}
+
 /** With real layout: false for text whose box is empty or entirely off the page. */
-function rendersText(el: Element): boolean {
-  if (typeof (el as LayoutElement).checkVisibility !== "function") return true;
+function rendersText(host: Element): boolean {
+  if (typeof (host as LayoutElement).checkVisibility !== "function") return true;
+  const el = layoutBoxHost(host);
   const rect = el.getBoundingClientRect();
   const view = el.ownerDocument.defaultView;
   if (rect.width === 0 && rect.height === 0) return false;

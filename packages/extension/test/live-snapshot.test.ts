@@ -410,7 +410,8 @@ describe("takeSnapshot", () => {
     const snapStyleCalls = styleSpy.mock.calls.length;
     expect(snap.elements.length).toBe(50);
     expect(snap.text).not.toContain("INJECTION_");
-    expect(snapStyleCalls).toBeLessThan(900);
+    // A page over the text cap does one more bounded pass (main region + header/footer), still far from O(N*depth).
+    expect(snapStyleCalls).toBeLessThan(1500);
 
     // 2. role lookup must NOT scan all 1,800+ nodes via querySelectorAll('*')
     styleSpy.mockClear();

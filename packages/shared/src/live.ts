@@ -89,6 +89,10 @@ export const LiveActionSchema = z
       ref: LiveRefSchema.optional(),
       target: TargetSchema.optional(),
       text: z.string().min(1).max(200).optional(),
+      /** Wait for the ref/target/text to disappear (or stop being visible) instead of appear. */
+      gone: z.boolean().optional(),
+      /** Wait for the page to settle: loaded, DOM quiet and no navigation pending. Used alone. */
+      settled: z.literal(true).optional(),
       timeoutMs: z.int().positive().max(30_000).optional(),
     }),
   ])
@@ -99,11 +103,23 @@ export const LiveActionSchema = z
         message: `${action.op} action requires at least one of ref or target`,
       });
     }
-    if (action.op === "waitFor" && !action.ref && !action.target && !action.text) {
-      ctx.addIssue({
-        code: "custom",
-        message: "waitFor action requires at least one of ref, target, or text",
-      });
+    if (action.op === "waitFor") {
+      const hasCondition = Boolean(action.ref || action.target || action.text);
+      if (action.settled) {
+        if (hasCondition || action.gone !== undefined) {
+          ctx.addIssue({
+            code: "custom",
+            message: "waitFor settled cannot be combined with ref, target, text, or gone",
+          });
+        }
+      } else if (!hasCondition) {
+        ctx.addIssue({
+          code: "custom",
+          message: action.gone
+            ? "waitFor gone requires at least one of ref, target, or text"
+            : "waitFor action requires at least one of ref, target, text, or settled",
+        });
+      }
     }
   });
 

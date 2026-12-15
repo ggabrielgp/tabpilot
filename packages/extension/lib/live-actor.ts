@@ -17,7 +17,9 @@ import {
   type PillCorner,
 } from "./live-overlay.js";
 import {
+  createPageActivity,
   createRefRegistry,
+  isNonOverlayMutation,
   isPasswordInput,
   isTabPilotUi,
   snapshotPageText,
@@ -98,6 +100,10 @@ export interface LiveActorOptions {
   corner?: PillCorner;
   settleQuietMs?: number;
   settleMaxMs?: number;
+  /** DOM quiet window of the `loading` flag and of the page-settled wait (default 300 ms). */
+  pageQuietMs?: number;
+  /** How long a `beforeunload` keeps the page-settled wait from resolving (default 2000 ms). */
+  navigationGraceMs?: number;
   onPause?: () => void;
   onRelease?: () => void;
   onCornerChange?: (corner: PillCorner) => void;
@@ -144,8 +150,13 @@ export interface LiveActor {
 }
 
 const DEFAULT_SCROLL_AMOUNT = 500;
+/** Default timeouts of `waitFor`: for an element/text, and for the page-settled wait. The schema caps both at 30 s. */
 const DEFAULT_WAIT_FOR_TIMEOUT_MS = 5_000;
+const DEFAULT_SETTLED_TIMEOUT_MS = 10_000;
+/** Minimum gap between two re-checks of a wait condition woken by DOM changes. */
 const DEFAULT_POLL_MS = 50;
+/** Safety re-check of a wait: catches what observers cannot see (open shadow roots, iframes, layout). */
+const WAIT_RESCAN_MS = 250;
 /**
  * DOM-settle: a click/Enter returns once the DOM was quiet for DEFAULT_SETTLE_QUIET_MS (at most
  * DEFAULT_SETTLE_MAX_MS). Known limit (A2): an element a click renders later than that, e.g. after a
@@ -166,7 +177,6 @@ const NON_FILLABLE_INPUT_TYPES = new Set([
   "hidden",
 ]);
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function isDisabled(el: Element): boolean {
   return (el as HTMLButtonElement).disabled === true || el.getAttribute("aria-disabled") === "true";
@@ -191,22 +201,6 @@ function setNativeValue(el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectE
   const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
   if (setter) setter.call(el, value);
   else el.value = value;
-}
-
-function isOverlayNode(node: Node | null): boolean {
-  if (!node) return false;
-  if (node.nodeType === 1) return isTabPilotUi(node as Element);
-  if (node.parentElement) return isTabPilotUi(node.parentElement);
-  return false;
-}
-
-function isNonOverlayMutation(record: MutationRecord): boolean {
-  if (isOverlayNode(record.target)) return false;
-  if (record.type === "childList") {
-    const changed = [...Array.from(record.addedNodes), ...Array.from(record.removedNodes)];
-    if (changed.length > 0 && changed.every(isOverlayNode)) return false;
-  }
-  return true;
 }
 
 /** Input types that never submit their form on Enter (they are buttons or have no text to commit). */
@@ -408,6 +402,90 @@ function createDomSettler(
   };
 }
 
+type WaitCheck = { met: true } | { met: false; retryInMs?: number };
+type WaitOutcome = "met" | "timeout" | "paused";
+
+interface WaitOptions {
+  timeoutMs: number;
+  /** Minimum gap between re-checks woken by DOM changes. */
+  minGapMs: number;
+  isPaused: () => boolean;
+  /** Cancel hooks of active waits; Pause/Release resolve them as "paused". */
+  cancels: Set<() => void>;
+}
+
+/**
+ * Event-driven wait (S2): checks `check` now, then again whenever the DOM changes (MutationObserver,
+ * throttled to one check per `minGapMs`), when the document finishes loading, at the moment `check`
+ * says to retry (`retryInMs`) and at a slow safety interval; never in a tight loop. A last check runs
+ * at the deadline. Overlay-only mutations are ignored.
+ */
+function waitUntil(doc: Document, check: () => WaitCheck, opts: WaitOptions): Promise<WaitOutcome> {
+  return new Promise((resolve) => {
+    const view = doc.defaultView;
+    const ObserverCtor = view?.MutationObserver ?? globalThis.MutationObserver;
+    const root = doc.documentElement;
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let timerAt = Number.POSITIVE_INFINITY;
+    let lastRunAt = Number.NEGATIVE_INFINITY;
+
+    const schedule = (delayMs: number) => {
+      const at = Date.now() + Math.max(0, delayMs);
+      if (timer !== null) {
+        if (timerAt <= at) return;
+        clearTimeout(timer);
+      }
+      timerAt = at;
+      timer = setTimeout(run, Math.max(0, delayMs));
+    };
+    const wake = () => {
+      if (!done) schedule(lastRunAt + opts.minGapMs - Date.now());
+    };
+    const observer =
+      root && typeof ObserverCtor === "function"
+        ? new ObserverCtor((records) => {
+            if (records.some(isNonOverlayMutation)) wake();
+          })
+        : null;
+    observer?.observe(root, { childList: true, subtree: true, attributes: true, characterData: true });
+    doc.addEventListener("readystatechange", wake);
+    view?.addEventListener("load", wake);
+
+    const finish = (outcome: WaitOutcome) => {
+      if (done) return;
+      done = true;
+      opts.cancels.delete(cancel);
+      observer?.disconnect();
+      doc.removeEventListener("readystatechange", wake);
+      view?.removeEventListener("load", wake);
+      if (timer !== null) clearTimeout(timer);
+      clearTimeout(deadlineTimer);
+      resolve(outcome);
+    };
+    const cancel = () => finish("paused");
+    opts.cancels.add(cancel);
+
+    const deadlineTimer = setTimeout(() => {
+      if (done) return;
+      if (opts.isPaused()) return finish("paused");
+      finish(check().met ? "met" : "timeout");
+    }, opts.timeoutMs);
+
+    function run() {
+      timer = null;
+      timerAt = Number.POSITIVE_INFINITY;
+      if (done) return;
+      if (opts.isPaused()) return finish("paused");
+      lastRunAt = Date.now();
+      const result = check();
+      if (result.met) return finish("met");
+      schedule(Math.min(result.retryInMs ?? WAIT_RESCAN_MS, WAIT_RESCAN_MS));
+    }
+    run();
+  });
+}
+
 export function createLiveActor(doc: Document, options: LiveActorOptions = {}): LiveActor {
   const pollMs = options.pollMs ?? DEFAULT_POLL_MS;
   const settleQuietMs =
@@ -425,6 +503,11 @@ export function createLiveActor(doc: Document, options: LiveActorOptions = {}): 
 
   let locale: Locale = normalizeLocale(options.locale);
   const registry = createRefRegistry();
+  /** Observes the page from now on: feeds the snapshots' `loading` flag and the page-settled wait (S2, S7). */
+  const activity = createPageActivity(doc, {
+    ...(options.pageQuietMs !== undefined ? { quietMs: options.pageQuietMs } : {}),
+    ...(options.navigationGraceMs !== undefined ? { navigationGraceMs: options.navigationGraceMs } : {}),
+  });
   /** The last snapshot made in this document: the only valid base for a diff. */
   let lastSnapshot: { snapshot: PageSnapshot; shape: string } | null = null;
   const activeSettleCancels = new Set<() => void>();
@@ -495,7 +578,7 @@ export function createLiveActor(doc: Document, options: LiveActorOptions = {}): 
 
   /** Full snapshot; becomes the new diff base. */
   const captureFull = (opts?: SnapshotOptions): PageSnapshot => {
-    const snapshot = takeSnapshot(doc, registry, opts);
+    const snapshot = takeSnapshot(doc, registry, opts, activity);
     lastSnapshot = { snapshot, shape: snapshotShapeKey(opts) };
     return snapshot;
   };
@@ -521,7 +604,7 @@ export function createLiveActor(doc: Document, options: LiveActorOptions = {}): 
     if (!diffable) return captureFull(opts);
 
     // Diffs carry no page text unless asked for; full snapshots keep it (read it via browser_snapshot).
-    const next = takeSnapshot(doc, registry, { ...opts, includeText: opts.includeText === true });
+    const next = takeSnapshot(doc, registry, { ...opts, includeText: opts.includeText === true }, activity);
     lastSnapshot = { snapshot: next, shape };
     const diff = diffSnapshots(previous.snapshot, next);
     if (isDiffWorthSending(diff, previous.snapshot, next)) {
@@ -1044,61 +1127,81 @@ export function createLiveActor(doc: Document, options: LiveActorOptions = {}): 
             }
 
             case "waitFor": {
-              const timeoutMs = action.timeoutMs ?? DEFAULT_WAIT_FOR_TIMEOUT_MS;
-              const deadline = Date.now() + timeoutMs;
+              const settledMode = action.settled === true;
+              const gone = action.gone === true;
+              const timeoutMs =
+                action.timeoutMs ?? (settledMode ? DEFAULT_SETTLED_TIMEOUT_MS : DEFAULT_WAIT_FOR_TIMEOUT_MS);
               const needle = action.text ? normalize(action.text).toLowerCase() : null;
+              const textIn = (node: Node) => normalize(visiblePageText(node)).toLowerCase().includes(needle ?? "");
+              /** All visible text of the page (not the capped snapshot text), incl. open shadow roots and same-origin iframes. */
+              const pageHasText = () => {
+                const root = doc.body ?? doc.documentElement;
+                return root ? textIn(root) : false;
+              };
 
-              const matchNow = (): { matched: true; element?: Element } | { matched: false } => {
+              let matchedElement: Element | undefined;
+              /** Met when the awaited element/text is visible (or, with `gone`, no longer is). */
+              const conditionMet = (): boolean => {
                 if (action.ref !== undefined) {
                   const el = registry.get(action.ref);
-                  if (!el || isTabPilotUi(el) || !isVisible(el)) return { matched: false };
-                  if (needle && !normalize(visiblePageText(el)).toLowerCase().includes(needle)) {
-                    return { matched: false };
-                  }
-                  return { matched: true, element: el };
+                  const present = !!el && !isTabPilotUi(el) && isVisible(el) && (needle === null || textIn(el));
+                  if (present) matchedElement = el!;
+                  return gone ? !present : present;
                 }
                 if (action.target !== undefined) {
                   const found = resolveTarget(doc, action.target);
-                  if (!found || isTabPilotUi(found.element)) return { matched: false };
-                  if (needle && !normalize(visiblePageText(found.element)).toLowerCase().includes(needle)) {
-                    return { matched: false };
-                  }
-                  return { matched: true, element: found.element };
+                  const el = found && !isTabPilotUi(found.element) ? found.element : null;
+                  const present = el !== null && (needle === null || textIn(el));
+                  if (present) matchedElement = el!;
+                  return gone ? !present : present;
                 }
-                if (needle) {
-                  const root = doc.body ?? doc.documentElement;
-                  const ok = root ? normalize(visiblePageText(root)).toLowerCase().includes(needle) : false;
-                  return ok ? { matched: true } : { matched: false };
-                }
-                return { matched: false };
+                const present = needle !== null && pageHasText();
+                return gone ? !present : present;
+              };
+              const settledCheck = (): WaitCheck => {
+                if (doc.readyState !== "complete" || activity.isNavigationPending()) return { met: false };
+                const quiet = activity.quietForMs();
+                return quiet >= activity.quietMs ? { met: true } : { met: false, retryInMs: activity.quietMs - quiet + 1 };
               };
 
-              let matched = false;
-              let matchedElement: Element | undefined;
-              for (;;) {
-                if (paused) return pausedFailure(completedSteps, recordedSteps);
-                const check = matchNow();
-                if (check.matched) {
-                  matched = true;
-                  matchedElement = check.element;
-                  break;
-                }
-                if (Date.now() >= deadline) break;
-                await sleep(Math.min(pollMs, Math.max(0, deadline - Date.now())));
-              }
+              const outcome = await waitUntil(
+                doc,
+                () => (settledMode ? settledCheck() : conditionMet() ? { met: true } : { met: false }),
+                { timeoutMs, minGapMs: pollMs, isPaused: () => paused, cancels: activeSettleCancels },
+              );
+              if (outcome === "paused") return pausedFailure(completedSteps, recordedSteps);
+              const matched = outcome === "met";
 
               if (!matched) {
+                const subject =
+                  action.ref !== undefined
+                    ? `ref ${action.ref}`
+                    : action.target !== undefined
+                      ? `element ${action.target.locators.map((l) => JSON.stringify(l)).join(" | ")}`
+                      : `text ${JSON.stringify(action.text)}`;
+                const withText =
+                  action.text && (action.ref !== undefined || action.target !== undefined)
+                    ? ` containing ${JSON.stringify(action.text)}`
+                    : "";
+                const quiet = activity.quietForMs();
+                const what = settledMode
+                  ? `page did not settle (readyState=${doc.readyState}, last DOM change ${
+                      Number.isFinite(quiet) ? `${Math.round(quiet)} ms ago` : "none seen"
+                    }, ${activity.quietMs} ms of quiet needed${activity.isNavigationPending() ? ", navigation pending" : ""})`
+                    : gone
+                      ? `${subject}${withText} did not disappear (still visible)`
+                      : `${subject}${withText} did not appear (not visible on the page)`;
                 return stepFailure(
                   index,
                   "waitFor",
                   completedSteps,
-                  `waitFor condition was not satisfied within ${timeoutMs} ms`,
+                  `waitFor timed out after ${timeoutMs} ms: ${what}`,
                   action.target?.locators ?? [],
                   "step_failed",
                   recordedSteps,
                 );
               }
-              if (matchedElement) {
+              if (matchedElement && !gone) {
                 recordedSteps.push({
                   op: "waitFor",
                   target: buildTarget(matchedElement, doc),
@@ -1136,6 +1239,7 @@ export function createLiveActor(doc: Document, options: LiveActorOptions = {}): 
 
     destroy(): void {
       cancelActiveSettles();
+      activity.dispose();
       overlay.destroy();
       registry.clear();
       lastSnapshot = null;
