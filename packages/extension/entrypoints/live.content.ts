@@ -52,6 +52,10 @@ export default defineContentScript({
           return Promise.resolve(actor.snapshot(pickSnapshotOptions(msg)));
 
         case "act":
+          // Mark this document as the one running the batch, before any action: after a click navigates,
+          // the background can load this script into the NEW document as well, and the readiness probe
+          // (lib/firefox-agent-adapter.ts) tells the two apart by this id.
+          if (msg.progressId !== undefined) scope.__tabpilotBatch = msg.progressId;
           if (msg.locale !== undefined) actor.setLocale(normalizeLocale(msg.locale));
           return actor.runBatch(msg.actions, {
             ...(msg.visual !== undefined ? { visual: msg.visual } : {}),

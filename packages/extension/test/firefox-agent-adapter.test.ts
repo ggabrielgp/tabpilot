@@ -23,6 +23,8 @@ interface FakeBrowserOptions {
   commitDelayMs?: number;
   /** Ms between a click on "submit" and the `loading` event of the navigation it starts (never when negative). */
   submitNavigationDelayMs?: number;
+  /** The first N snapshot messages answered after a navigation describe the previous document (a stale answer). */
+  staleSnapshots?: number;
 }
 
 /** No listener in the tab at send time: the message was never delivered. */
@@ -50,6 +52,9 @@ function installFakeBrowser(options: FakeBrowserOptions = {}) {
   let scriptDocId = -1;
   /** `document.readyState` of the document that is current right now. */
   let docState = "complete";
+  /** Id of the batch a document's live script is running (or ran), like the real script's `__tabpilotBatch`. */
+  const batches = new Map<number, string>();
+  let staleLeft = options.staleSnapshots ?? 0;
 
   const fireUpdated = (info: { status?: string; url?: string }) => {
     for (const listener of [...updated]) listener(tab.id, info, tab);
@@ -79,11 +84,17 @@ function installFakeBrowser(options: FakeBrowserOptions = {}) {
     if (msg.action === "snapshot") {
       if (scriptDocId !== docId) throw new Error(DISCONNECT);
       snapshotMessages.push(msg);
+      if (staleLeft > 0 && tab.url !== START_URL) {
+        staleLeft--;
+        return { untrustedPageData: true, url: START_URL, title: "Shop", elements: [], elementCount: 0, truncated: false };
+      }
       return { untrustedPageData: true, url: tab.url, title: tab.title, elements: [], elementCount: 0, truncated: false };
     }
     if (msg.action !== "act") return { ok: true };
 
     if (scriptDocId !== docId) throw new Error(DISCONNECT);
+    // The live script stamps the batch it runs on its own document, before running any action.
+    if (typeof msg.progressId === "string") batches.set(docId, msg.progressId);
     const actions = msg.actions as LiveAction[];
     actMessages.push(actions);
     let navigationLikely = false;
@@ -125,6 +136,21 @@ function installFakeBrowser(options: FakeBrowserOptions = {}) {
           }, 20);
         }, options.commitDelayMs ?? 60);
         return new Promise(() => {});
+      }
+      if (action.op === "click" && action.ref === "quiet-go") {
+        // The browser is navigating (tab status) but no `loading` event has reached the background yet; the
+        // old document stays current and answers until the new one commits.
+        tab.status = "loading";
+        setTimeout(() => {
+          docId++;
+          docState = "loading";
+          tab.url = NEXT_URL;
+          setTimeout(() => {
+            docState = "complete";
+            tab.status = "complete";
+            fireUpdated({ status: "complete" });
+          }, 20);
+        }, options.commitDelayMs ?? 60);
       }
       if (action.op === "click" && action.ref === "abort-go") {
         // A navigation starts and is cancelled (e.g. a download): the document is never replaced.
@@ -201,7 +227,8 @@ function installFakeBrowser(options: FakeBrowserOptions = {}) {
         // The readiness probe reads `document.readyState` of the current document; a probe that also looks for
         // the live script (it names the flag) reports whether this document runs it.
         if (String(details.func).includes("__tabpilotLive")) {
-          return [{ result: { state: docState, live: scriptDocId === docId } }];
+          const live = scriptDocId === docId;
+          return [{ result: { state: docState, live, batch: live ? (batches.get(docId) ?? null) : null } }];
         }
         return [{ result: docState }];
       },
@@ -708,5 +735,115 @@ describe("firefox adapter: a click or Enter whose navigation starts after the re
 
     expect(res).toMatchObject({ ok: true, result: { completedSteps: 1 } });
     expect(Date.now() - started).toBeLessThan(100);
+  });
+});
+
+/**
+ * What the background page does in production: when a tab finishes loading, it puts the live script (and the
+ * standby aura) into the new document. That can happen before the adapter looks at the page, so the new
+ * document answers "the live script runs here" just like the document the batch ran on.
+ */
+function wireAura(space: ReturnType<typeof createAgentSpace>) {
+  (browser as unknown as { tabs: { onUpdated: { addListener: (l: Listener) => void } } }).tabs.onUpdated.addListener(
+    (tabId: number, info: { status?: string }, tab: { url?: string }) => {
+      if (info.status === "complete" && tab.url) void space.onTabUpdated(tabId, tab.url);
+    },
+  );
+}
+
+describe("firefox adapter: a new document that already runs the live script (S4, second correction)", () => {
+  beforeEach(() => {
+    vi.unstubAllGlobals();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("answers a lone navigating click on the new page, not with step_failed, when the aura script is already in it", async () => {
+    const fake = installFakeBrowser({ commitDelayMs: 80 });
+    const space = await openShop();
+    wireAura(space);
+
+    const started = Date.now();
+    const res = await within(space.execute({ action: "act", actions: [{ op: "click", ref: "go-late" }] }), 3_000);
+
+    expect(res).not.toBe("hung");
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(res).toMatchObject({ ok: true, result: { url: NEXT_URL, completedSteps: 1, snapshot: { url: NEXT_URL } } });
+    expect(fake.executed).toEqual([{ op: "click", url: START_URL }]);
+    expect(fake.actMessages).toHaveLength(1);
+  });
+
+  it("runs the trailing action on the new page when the aura script is already in it", async () => {
+    const fake = installFakeBrowser({ commitDelayMs: 80 });
+    const space = await openShop();
+    wireAura(space);
+
+    const res = await within(
+      space.execute({ action: "act", actions: [{ op: "click", ref: "go-late" }, { op: "scroll", direction: "down" }], snapshotAfter: false }),
+      3_000,
+    );
+
+    expect(res).not.toBe("hung");
+    expect(fake.executed).toEqual([
+      { op: "click", url: START_URL },
+      { op: "scroll", url: NEXT_URL },
+    ]);
+    expect(res).toMatchObject({ ok: true, result: { url: NEXT_URL, completedSteps: 2 } });
+  });
+
+  it("describes the new page, not the old one, when a submit click navigates after the reply and the aura script is in the new page", async () => {
+    installFakeBrowser({ submitNavigationDelayMs: 150 });
+    const space = await openShop();
+    wireAura(space);
+
+    const res = await within(space.execute({ action: "act", actions: [{ op: "click", ref: "submit" }] }), 3_000);
+
+    expect(res).not.toBe("hung");
+    expect(res).toMatchObject({ ok: true, result: { url: NEXT_URL, completedSteps: 1, snapshot: { url: NEXT_URL } } });
+  });
+
+  it("does not take a navigation announced only by the tab status for finished while the old document is still current (R3-001)", async () => {
+    const fake = installFakeBrowser({ commitDelayMs: 80 });
+    const space = await openShop();
+    // An earlier load leaves a finished `loading`/`complete` pair behind, which must not count for this click.
+    fake.reload();
+    await new Promise((r) => setTimeout(r, 80));
+
+    const res = await within(space.execute({ action: "act", actions: [{ op: "click", ref: "quiet-go" }] }), 3_000);
+
+    expect(res).not.toBe("hung");
+    expect(res).toMatchObject({ ok: true, result: { url: NEXT_URL, snapshot: { url: NEXT_URL } } });
+  });
+
+  it("never returns a snapshot of the previous document next to the new url", async () => {
+    installFakeBrowser({ commitDelayMs: 80, staleSnapshots: 2 });
+    const space = await openShop();
+    wireAura(space);
+
+    const res = await within(space.execute({ action: "act", actions: [{ op: "click", ref: "go-late" }] }), 3_000);
+
+    expect(res).not.toBe("hung");
+    expect(res).toMatchObject({ ok: true, result: { url: NEXT_URL, snapshot: { url: NEXT_URL } } });
+  });
+
+  it("still lets the same document that ran the batch answer after a navigation that is cancelled, with the aura script around", async () => {
+    const fake = installFakeBrowser();
+    const space = await openShop();
+    wireAura(space);
+
+    const res = await within(
+      space.execute({ action: "act", actions: [{ op: "click", ref: "abort-go" }, { op: "scroll", direction: "down" }], snapshotAfter: false }),
+      3_000,
+    );
+
+    expect(res).not.toBe("hung");
+    expect(fake.executed).toEqual([
+      { op: "click", url: START_URL },
+      { op: "scroll", url: START_URL },
+    ]);
+    expect(res).toMatchObject({ ok: true, result: { url: START_URL, completedSteps: 2 } });
+    expect(fake.actMessages).toHaveLength(1);
   });
 });

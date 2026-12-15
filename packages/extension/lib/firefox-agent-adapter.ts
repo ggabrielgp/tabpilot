@@ -23,6 +23,9 @@ const NAVIGATION_START_WINDOW_MS = 400;
  * before the old script's reply is given up on and the batch is reported as interrupted.
  */
 const LATE_REPLY_TIMEOUT_MS = 10_000;
+/** How often, and how long apart, a snapshot of another page than the tab's is asked for again. */
+const SNAPSHOT_URL_RETRIES = 6;
+const SNAPSHOT_URL_RETRY_MS = 100;
 const LIVE_SCRIPT = "/content-scripts/live.js";
 const DATA_URI_RE = /^data:([^;]+);base64,(.*)$/s;
 const DISCONNECT_RE = /Receiving end does not exist|Could not establish connection|Message manager disconnected|channel closed/i;
@@ -39,28 +42,43 @@ function isRealHttpUrl(url: string | undefined): boolean {
   return typeof url === "string" && (url.startsWith("http://") || url.startsWith("https://"));
 }
 
+/** Whether two urls name the same page, ignoring the fragment; an unknown url (empty) never disagrees. */
+function sameDocumentUrl(a: string | undefined, b: string | undefined): boolean {
+  if (!a || !b) return true;
+  return a.split("#")[0] === b.split("#")[0];
+}
+
 /** What a readiness probe saw in the tab's current document. */
 interface DocumentProbe {
   /** `document.readyState` */
   state: string;
-  /** Whether the live content script already runs in this document (it was loaded before it). */
+  /** Whether the live content script runs in this document (it may have been loaded at any time). */
   live: boolean;
+  /** The id of the `act` batch this document's live script is running or ran last, if any. */
+  batch: string | null;
 }
 
 /**
  * Looks at the tab's current document. It runs in the extension's content-script world, the same
- * one the live script's `__tabpilotLive` flag (entrypoints/live.content.ts) is set in, so `live` tells
- * a document the live script ran in (the one a batch started on) from a new one. The function is
- * serialized into the page, so it must not reference anything outside itself.
+ * one the live script's flags (entrypoints/live.content.ts) are set in. `live` alone cannot tell the
+ * document a batch ran on from a new one: the background loads the live script into every new
+ * document of an owned tab as soon as it finishes loading, so a new document answers `live: true` too.
+ * `batch` can: the script stamps the id of the batch it runs on its own document, so only that
+ * document reports it. The function is serialized into the page, so it must not reference anything
+ * outside itself.
  */
 async function probeDocument(tabId: number): Promise<DocumentProbe | null> {
   try {
     const res = await browser.scripting.executeScript({
       target: { tabId },
-      func: () => ({
-        state: document.readyState,
-        live: Boolean((globalThis as Record<string, unknown>).__tabpilotLive),
-      }),
+      func: () => {
+        const scope = globalThis as Record<string, unknown>;
+        return {
+          state: document.readyState,
+          live: Boolean(scope.__tabpilotLive),
+          batch: typeof scope.__tabpilotBatch === "string" ? scope.__tabpilotBatch : null,
+        };
+      },
     });
     const probe = res?.[0]?.result as DocumentProbe | undefined;
     return probe && typeof probe === "object" && typeof probe.state === "string" ? probe : null;
@@ -79,10 +97,12 @@ type ReadyDocument = "fresh" | "live";
  *
  * While a navigation is under way the browser keeps the OLD document (and its readyState, its
  * answers to pings and probes) until the new one commits, so "the page is ready" can be the page we
- * are leaving. With `replaceLiveDocument`, a document that already runs the live script is therefore
- * never accepted as ready until `loadSettled()` says the navigation has finished without replacing
- * it (cancelled, download); only a document without the script (a new one) counts as ready by itself.
- * Resolves `"live"` for the former and `"fresh"` otherwise.
+ * are leaving. With `replaceLiveDocument`, the document is therefore identified, not guessed from
+ * whether it runs the live script (a new document may run it too): the one whose script runs the batch
+ * `batchId` is the old document, and it is never accepted until `loadSettled()` says the navigation
+ * has finished without replacing it (cancelled, download). Any other document is a new one: without
+ * the script it counts as ready by itself, with it once the load has finished.
+ * Resolves `"live"` for the old document and `"fresh"` for a new one.
  */
 async function waitForReady(
   tabId: number,
@@ -90,7 +110,11 @@ async function waitForReady(
     requireRealUrl = false,
     timeoutMs = LOAD_TIMEOUT_MS,
     replaceLiveDocument,
-  }: { requireRealUrl?: boolean; timeoutMs?: number; replaceLiveDocument?: { loadSettled: () => boolean } } = {},
+  }: {
+    requireRealUrl?: boolean;
+    timeoutMs?: number;
+    replaceLiveDocument?: { batchId: string; loadSettled: () => boolean };
+  } = {},
 ): Promise<ReadyDocument> {
   const deadline = Date.now() + timeoutMs;
   let lastProbeAt = 0;
@@ -109,10 +133,10 @@ async function waitForReady(
       // announces the navigation), so every check looks at the document itself.
       const probe = isRealHttpUrl(tab.url) ? await probeDocument(tabId) : null;
       if (probe) {
-        if (probe.live) {
-          if (replaceLiveDocument.loadSettled()) return "live";
-        } else if (probe.state === "interactive" || probe.state === "complete") {
-          return "fresh";
+        if (!probe.live) {
+          if (probe.state === "interactive" || probe.state === "complete") return "fresh";
+        } else if (replaceLiveDocument.loadSettled()) {
+          return probe.batch === replaceLiveDocument.batchId ? "live" : "fresh";
         }
       } else if (tab.status === "complete" && replaceLiveDocument.loadSettled()) {
         // A page the script cannot run in (an error page, a non-http page) that finished loading.
@@ -208,15 +232,19 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
   const loadingWaiters = new Set<(tabId: number) => void>();
 
   const loadingSince = (tabId: number, since: number): boolean => (loadingAt.get(tabId) ?? -1) > since;
-  /**
-   * Whether the load the tab is in has finished. `strict` additionally requires that the load
-   * started after `since`, i.e. that it is the navigation the caller is waiting for.
-   */
-  const loadSettled = (tabId: number, since: number, strict: boolean): boolean => {
+  /** Whether a navigation that started after `since` (a `loading` event) has finished (a `complete` event after it). */
+  const loadSettled = (tabId: number, since: number): boolean => {
     const started = loadingAt.get(tabId) ?? -1;
-    const finished = completeAt.get(tabId) ?? -1;
-    return strict ? started > since && finished > started : started < 0 || finished > started;
+    return started > since && (completeAt.get(tabId) ?? -1) > started;
   };
+  /**
+   * Whether the load the tab is in has finished, for a navigation the browser announced only through
+   * the tab status: no `loading` event has been seen since `since`, so only a `complete` event after
+   * it proves the load is over (an earlier finished load proves nothing). Once the `loading` event
+   * does arrive the exact check applies.
+   */
+  const loadSettledSince = (tabId: number, since: number): boolean =>
+    loadingSince(tabId, since) ? loadSettled(tabId, since) : (completeAt.get(tabId) ?? -1) > since;
   /**
    * Resolves true when a navigation started after `since` (right away if one already did), false
    * after `windowMs` (when given) or once cancelled. Holds no browser listener.
@@ -498,14 +526,23 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
         const progress = mayNavigate ? trackBatchProgress(tabId) : null;
         const outgoing: LiveContentMessage = progress ? { ...message, progressId: progress.progressId } : message;
 
-        const freshSnapshot = async () => {
+        // The snapshot has to describe the page the tab shows now, because the reply names that page's
+        // url next to it. The script answering could still be the old document's while the new one is
+        // being put in place, so a snapshot of another url than the tab's is asked for again, briefly.
+        const freshSnapshot = async (): Promise<PageSnapshot> => {
           await injectNow(tabId);
-          // After a navigation the page is a new document, so this is always a full snapshot.
-          return (await send(tabId, {
-            type: "tabpilot:live",
-            action: "snapshot",
-            ...pickSnapshotOptions(message),
-          })) as PageSnapshot;
+          let snapshot: PageSnapshot;
+          for (let attempt = 0; ; attempt++) {
+            // After a navigation the page is a new document, so this is always a full snapshot.
+            snapshot = (await send(tabId, {
+              type: "tabpilot:live",
+              action: "snapshot",
+              ...pickSnapshotOptions(message),
+            })) as PageSnapshot;
+            const tab = await browser.tabs.get(tabId);
+            if (sameDocumentUrl(snapshot.url, tab.url) || attempt >= SNAPSHOT_URL_RETRIES) return snapshot;
+            await sleep(SNAPSHOT_URL_RETRY_MS);
+          }
         };
 
         const interrupted = (completedSteps: number, reason: string): BatchResult => ({
@@ -521,15 +558,16 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
         //
         // The old document stays current, answering pings and probes, until the new one commits, and
         // the script that ran the click may never get its reply out once it is gone, so nothing here
-        // trusts the old document or waits on its reply without a bound: `waitForReady` only accepts a
-        // document without the live script (a new one), or the old one once the load that started has
-        // finished without replacing it (`pending`, the old script's reply, then has a bounded time to
-        // arrive). `since` is the event sequence at send time; `strict` requires that the navigation
-        // was seen to start after it (the message failed after delivery, so the document is going).
-        // `redeliver` re-sends a batch that provably never reached the page (missing receiver).
+        // trusts the old document or waits on its reply without a bound: `waitForReady` tells the old
+        // document (the one whose script runs this batch, by the stamp the script leaves) from a new one
+        // (which may run the live script too: the background loads it into every new document), and
+        // only accepts the old one once the load that started has finished without replacing it
+        // (`pending`, the old script's reply, then has a bounded time to arrive). `since` is the event
+        // sequence at send time: the navigation must be seen to start after it (the message failed after
+        // delivery, so the document is going). `redeliver` re-sends a batch that provably never reached
+        // the page (missing receiver).
         const resumeAfterNav = async (
           since: number,
-          strict: boolean,
           pending?: Promise<unknown>,
           redeliver?: () => Promise<unknown> | undefined,
         ): Promise<unknown> => {
@@ -538,7 +576,7 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
           let kind: ReadyDocument;
           try {
             kind = await waitForReady(tabId, {
-              replaceLiveDocument: { loadSettled: () => loadSettled(tabId, since, strict) },
+              replaceLiveDocument: { batchId: progress!.progressId, loadSettled: () => loadSettled(tabId, since) },
             });
           } catch (err) {
             return interrupted(progress?.completedSteps() ?? 0, err instanceof Error ? err.message : String(err));
@@ -599,7 +637,7 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
           let kind: ReadyDocument;
           try {
             kind = await waitForReady(tabId, {
-              replaceLiveDocument: { loadSettled: () => loadSettled(tabId, since, false) },
+              replaceLiveDocument: { batchId: progress!.progressId, loadSettled: () => loadSettledSince(tabId, since) },
             });
           } catch (err) {
             return interrupted(reply.completedSteps ?? 0, err instanceof Error ? err.message : String(err));
@@ -655,7 +693,7 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
             removeNavListener();
 
             if (raced && typeof raced === "object" && "__navStarted" in raced) {
-              return await resumeAfterNav(since, true, msgPromise, () =>
+              return await resumeAfterNav(since, msgPromise, () =>
                 !retried && sendFailure !== undefined && undelivered(sendFailure) ? redeliver() : undefined,
               );
             }
@@ -665,7 +703,7 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
             if (!retried && undelivered(err)) return redeliver();
             if (DISCONNECT_RE.test(String(err))) {
               if (mayNavigate) {
-                return resumeAfterNav(since, true);
+                return resumeAfterNav(since);
               }
               if (onlyWaits && !retried) {
                 await reinject(tabId);
