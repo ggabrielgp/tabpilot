@@ -642,9 +642,11 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
 
             completedOffset += reply.completedSteps;
 
-            if (reply.navigated) {
-              // A click/key press navigated the page and unloaded the content script mid-batch:
-              // the adapter already waited for the new page, so run the rest of the batch there.
+            if (reply.navigated || (reply.navigationLikely && (reply.remainingActions?.length ?? 0) > 0)) {
+              // A click/key press navigated the page (and unloaded the content script mid-batch), or the
+              // page stopped the batch after an action that may navigate and the adapter found it did
+              // not: the adapter already waited for the new page where there is one, so run the rest
+              // of the batch there.
               remaining = reply.remainingActions ?? [];
               continue;
             }

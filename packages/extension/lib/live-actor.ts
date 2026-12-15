@@ -56,6 +56,14 @@ export interface BatchSuccess {
    * ran and `remainingActions` still have to run on the new page.
    */
   navigated?: true;
+  /**
+   * Set by the content script when the last action it ran (a click on a link or submit button, or
+   * Enter in a form field) may have started a full-page navigation that the page did not cancel.
+   * The browser adapter then waits a short, bounded window for the navigation to show up before it
+   * answers. When actions were left over, the batch stops right after this one and they come back
+   * in `remainingActions`, so they never run on the page that is about to be replaced.
+   */
+  navigationLikely?: true;
   /** A diff against `snapshotBase` when one applies, otherwise a full snapshot. */
   snapshot?: PageSnapshot | SnapshotDiff;
   recordedSteps?: Step[];
@@ -138,6 +146,13 @@ export interface LiveActor {
 const DEFAULT_SCROLL_AMOUNT = 500;
 const DEFAULT_WAIT_FOR_TIMEOUT_MS = 5_000;
 const DEFAULT_POLL_MS = 50;
+/**
+ * DOM-settle: a click/Enter returns once the DOM was quiet for DEFAULT_SETTLE_QUIET_MS (at most
+ * DEFAULT_SETTLE_MAX_MS). Known limit (A2): an element a click renders later than that, e.g. after a
+ * slow network request, is missing from the diff of that reply and shows up in the next snapshot.
+ * Raising the quiet window would make every non-navigating click slower (it replaced a fixed 150 ms
+ * wait), so callers that expect a late render add a `waitFor` after the click or call `browser_snapshot`.
+ */
 const DEFAULT_SETTLE_QUIET_MS = 100;
 const DEFAULT_SETTLE_MAX_MS = 500;
 const NON_FILLABLE_INPUT_TYPES = new Set([
@@ -192,6 +207,121 @@ function isNonOverlayMutation(record: MutationRecord): boolean {
     if (changed.length > 0 && changed.every(isOverlayNode)) return false;
   }
   return true;
+}
+
+/** Input types that never submit their form on Enter (they are buttons or have no text to commit). */
+const NO_IMPLICIT_SUBMIT_INPUT_TYPES = new Set(["button", "submit", "reset", "image", "file", "hidden"]);
+/** Input types that block implicit submission when a form has no submit button (HTML spec). */
+const BLOCKING_FIELD_TYPES = new Set([
+  "text",
+  "search",
+  "url",
+  "tel",
+  "email",
+  "password",
+  "date",
+  "month",
+  "week",
+  "time",
+  "datetime-local",
+  "number",
+]);
+
+const inputType = (el: Element): string => ((el as HTMLInputElement).type || el.getAttribute("type") || "text").toLowerCase();
+
+/** A control that submits its form when activated: <button> (default type submit), input submit/image. */
+function isSubmitButton(el: Element): boolean {
+  const tag = el.tagName.toLowerCase();
+  if (tag === "button") return inputType(el) === "submit";
+  if (tag === "input") return inputType(el) === "submit" || inputType(el) === "image";
+  return false;
+}
+
+/**
+ * Implicit submission as a browser does it when Enter is pressed in a form field: the form's default
+ * button (its first submit button) is clicked unless it is disabled; a form without one only submits
+ * when it has at most one field that blocks implicit submission. Synthetic key events never trigger
+ * this by themselves, so the actor performs it. Returns whether a submission was started.
+ */
+function submitImplicitly(form: HTMLFormElement, view: Window & typeof globalThis): boolean {
+  const controls = Array.from(form.elements) as Element[];
+  const defaultButton = controls.find(isSubmitButton);
+  if (defaultButton) {
+    if ((defaultButton as HTMLButtonElement).disabled) return false;
+    (defaultButton as HTMLElement).click();
+    return true;
+  }
+  const blocking = controls.filter(
+    (c) => c.tagName.toLowerCase() === "input" && BLOCKING_FIELD_TYPES.has(inputType(c)),
+  ).length;
+  if (blocking > 1) return false;
+  requestSubmit(form, view);
+  return true;
+}
+
+function requestSubmit(form: HTMLFormElement, view: Window & typeof globalThis): void {
+  try {
+    if (typeof form.requestSubmit === "function") {
+      form.requestSubmit();
+      return;
+    }
+  } catch {
+    // Fall through to a plain submit event.
+  }
+  form.dispatchEvent(new view.Event("submit", { bubbles: true, cancelable: true }));
+}
+
+/**
+ * Whether activating `el` would start a full-page navigation of this tab, judged before the click:
+ * a link to another document, or a submit button of a form that targets this tab. A click on anything
+ * else (a plain button, a link to a fragment, a mailto: link, a link that opens a new tab) is not.
+ */
+function isNavigationCandidate(el: Element, doc: Document): boolean {
+  const link = el.closest?.("a[href], area[href]");
+  if (link) {
+    const target = (link.getAttribute("target") ?? "").trim().toLowerCase();
+    if (target !== "" && target !== "_self" && target !== "_top" && target !== "_parent") return false;
+    if (link.hasAttribute("download")) return false;
+    try {
+      const url = new URL(link.getAttribute("href") ?? "", doc.baseURI);
+      if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+      const here = doc.URL.split("#")[0];
+      return !(url.hash !== "" && url.href.split("#")[0] === here);
+    } catch {
+      return false;
+    }
+  }
+  const button = el.closest?.("button, input");
+  if (button && isSubmitButton(button)) {
+    const form = (button as HTMLButtonElement).form;
+    if (!form || (button as HTMLButtonElement).disabled) return false;
+    const target = (button.getAttribute("formtarget") ?? form.getAttribute("target") ?? "").trim().toLowerCase();
+    if (target !== "" && target !== "_self" && target !== "_top" && target !== "_parent") return false;
+    return (button.getAttribute("formmethod") ?? form.getAttribute("method") ?? "").toLowerCase() !== "dialog";
+  }
+  return false;
+}
+
+/**
+ * Watches the default actions the page lets through while an action runs: whether a click or a
+ * form submission was cancelled by the page (a script that handles it itself, such as client-side
+ * routing). The listeners sit on the document, so they run after the page's own handlers.
+ */
+function watchDefaultActions(doc: Document) {
+  let cancelled = false;
+  const onEvent = (event: Event) => {
+    if (event.defaultPrevented) cancelled = true;
+  };
+  doc.addEventListener("click", onEvent);
+  doc.addEventListener("submit", onEvent);
+  return {
+    /** True when the page cancelled the click or the submission. */
+    stop(): boolean {
+      doc.removeEventListener("click", onEvent);
+      doc.removeEventListener("submit", onEvent);
+      return cancelled;
+    },
+  };
 }
 
 interface DomSettler {
@@ -541,7 +671,20 @@ export function createLiveActor(doc: Document, options: LiveActorOptions = {}): 
       const visual = runOptions.visual !== false;
       const snapshotAfter = runOptions.snapshotAfter !== false;
       let completedSteps = 0;
+      let navigationLikely = false;
       const recordedSteps: Step[] = [];
+
+      /**
+       * Stops the batch right after an action that may have started a navigation, so the actions
+       * left over never run on the page that is about to be replaced; the adapter resumes them.
+       */
+      const handOffAfterNavigation = (done: number, rest: LiveActionInput[], steps: Step[]): BatchSuccess => ({
+        ok: true,
+        completedSteps: done,
+        navigationLikely: true,
+        remainingActions: rest,
+        recordedSteps: steps,
+      });
 
       try {
         for (let index = 0; index < actions.length; index++) {
@@ -762,6 +905,8 @@ export function createLiveActor(doc: Document, options: LiveActorOptions = {}): 
                 : NOOP_SETTLER;
 
               const view = doc.defaultView!;
+              const candidate = isNavigationCandidate(el, doc);
+              const watch = candidate ? watchDefaultActions(doc) : null;
               (el as HTMLElement).scrollIntoView?.({ block: "center" });
               const Pointer = view.PointerEvent ?? view.MouseEvent;
               const init = { bubbles: true, cancelable: true, composed: true, view };
@@ -770,6 +915,7 @@ export function createLiveActor(doc: Document, options: LiveActorOptions = {}): 
               el.dispatchEvent(new Pointer("pointerup", init));
               el.dispatchEvent(new view.MouseEvent("mouseup", init));
               (el as HTMLElement).click();
+              const navigationStarted = candidate && watch !== null && !watch.stop();
               recordedSteps.push({ op: "click", target: recordedTarget });
               completedSteps++;
               runOptions.onProgress?.({ completedSteps, recordedSteps: [...recordedSteps] });
@@ -778,6 +924,11 @@ export function createLiveActor(doc: Document, options: LiveActorOptions = {}): 
                 settler.cancel();
                 return pausedFailure(completedSteps, recordedSteps);
               }
+              if (navigationStarted && index < actions.length - 1) {
+                settler.cancel();
+                return handOffAfterNavigation(completedSteps, actions.slice(index + 1), recordedSteps);
+              }
+              navigationLikely = navigationStarted;
               await settler.wait();
               break;
             }
@@ -825,24 +976,28 @@ export function createLiveActor(doc: Document, options: LiveActorOptions = {}): 
               const view = doc.defaultView!;
               const keyInit = { key: action.key, bubbles: true, cancelable: true, view };
               const keyDown = new view.KeyboardEvent("keydown", keyInit);
+              const watch = action.key === "Enter" ? watchDefaultActions(doc) : null;
               targetEl.dispatchEvent(keyDown);
               targetEl.dispatchEvent(new view.KeyboardEvent("keypress", keyInit));
               targetEl.dispatchEvent(new view.KeyboardEvent("keyup", keyInit));
 
+              // Synthetic key events never trigger the browser's own implicit submission, so Enter in a
+              // form field submits the form here, unless the page cancelled the key press itself.
+              let submissionStarted = false;
               if (action.key === "Enter" && !keyDown.defaultPrevented) {
                 const form = (targetEl as HTMLInputElement).form ?? targetEl.closest?.("form");
                 if (form) {
-                  try {
-                    if (typeof form.requestSubmit === "function") {
-                      form.requestSubmit();
-                    } else {
-                      form.dispatchEvent(new view.Event("submit", { bubbles: true, cancelable: true }));
-                    }
-                  } catch {
-                    form.dispatchEvent(new view.Event("submit", { bubbles: true, cancelable: true }));
+                  const isField =
+                    targetEl.tagName.toLowerCase() === "input" && !NO_IMPLICIT_SUBMIT_INPUT_TYPES.has(inputType(targetEl));
+                  if (isField) {
+                    submissionStarted = submitImplicitly(form, view);
+                  } else {
+                    requestSubmit(form, view);
+                    submissionStarted = true;
                   }
                 }
               }
+              const navigationStarted = !(watch?.stop() ?? false) && submissionStarted;
 
               completedSteps++;
               runOptions.onProgress?.({ completedSteps, recordedSteps: [...recordedSteps] });
@@ -850,6 +1005,11 @@ export function createLiveActor(doc: Document, options: LiveActorOptions = {}): 
                 settler.cancel();
                 return pausedFailure(completedSteps, recordedSteps);
               }
+              if (navigationStarted && index < actions.length - 1) {
+                settler.cancel();
+                return handOffAfterNavigation(completedSteps, actions.slice(index + 1), recordedSteps);
+              }
+              navigationLikely = navigationStarted;
               await settler.wait();
               break;
             }
@@ -957,6 +1117,7 @@ export function createLiveActor(doc: Document, options: LiveActorOptions = {}): 
         }
 
         const result: BatchSuccess = { ok: true, completedSteps, recordedSteps };
+        if (navigationLikely) result.navigationLikely = true;
         if (snapshotAfter) {
           result.snapshot = captureAfterBatch(
             runOptions.snapshotAfter === "full" ? "full" : "diff",

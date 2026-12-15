@@ -266,6 +266,8 @@ To keep each agent turn small, snapshots are **compact** by default and `browser
 - **`snapshotAfter` on `browser_act`:** `true` or `"diff"` (the default) returns a diff against the last snapshot you received for that tab; `"full"` always returns a full snapshot; `false` returns no snapshot.
 - **Diff shape:** `kind: "diff"`, `baseRevision` (the snapshot it applies to), `revision`, and `added` (full elements), `removed` (refs) and `changed` (ref plus only the changed fields; `null` means the field is gone). Refs not mentioned are unchanged. A diff carries no page text unless you pass `includeText: true`, and it does not repeat `selectionFields` (selects appear as elements).
 - **Full snapshot fallback:** when the page navigated, your base revision is unknown or stale, or the change is large, `browser_act` returns a full snapshot instead (no `kind`, with `elements`). Call `browser_snapshot` any time you need the whole page again.
+- **Navigation inside a batch:** a click on a link, a submit button, or `press Enter` in a form field that loads a new page makes `browser_act` wait for the new document and run the remaining actions there; `completedSteps` counts only actions that actually ran.
+- **Late renders:** the diff is taken once the DOM has been quiet for a short moment. Content that appears later (lazy panels, delayed fetches) can be missing from it: add a `waitFor` action for the element you expect, or call `browser_snapshot`.
 
 ---
 

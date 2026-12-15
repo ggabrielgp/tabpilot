@@ -19,6 +19,10 @@ interface FakeBrowserOptions {
   dropReplyAfterDelivery?: boolean;
   /** When true `scripting.executeScript({ files })` never actually loads the content script. */
   neverLoadScript?: boolean;
+  /** Ms between a click on "go-late" and the moment the new document replaces the old one. */
+  commitDelayMs?: number;
+  /** Ms between a click on "submit" and the `loading` event of the navigation it starts (never when negative). */
+  submitNavigationDelayMs?: number;
 }
 
 /** No listener in the tab at send time: the message was never delivered. */
@@ -44,17 +48,21 @@ function installFakeBrowser(options: FakeBrowserOptions = {}) {
   let injections = 0;
   let docId = 0;
   let scriptDocId = -1;
+  /** `document.readyState` of the document that is current right now. */
+  let docState = "complete";
 
   const fireUpdated = (info: { status?: string; url?: string }) => {
     for (const listener of [...updated]) listener(tab.id, info, tab);
   };
   const startNavigation = (url: string) => {
     docId++;
+    docState = "loading";
     tab.status = "loading";
     fireUpdated({ status: "loading" });
     if (options.hangNavigation) return;
     setTimeout(() => {
       tab.url = url;
+      docState = "complete";
       tab.status = "complete";
       fireUpdated({ status: "complete" });
     }, 20);
@@ -78,6 +86,7 @@ function installFakeBrowser(options: FakeBrowserOptions = {}) {
     if (scriptDocId !== docId) throw new Error(DISCONNECT);
     const actions = msg.actions as LiveAction[];
     actMessages.push(actions);
+    let navigationLikely = false;
     for (let i = 0; i < actions.length; i++) {
       const action = actions[i]!;
       if (action.op === "goto") {
@@ -96,13 +105,54 @@ function installFakeBrowser(options: FakeBrowserOptions = {}) {
         startNavigation(NEXT_URL);
         throw new Error(POST_DELIVERY);
       }
+      if (action.op === "click" && action.ref === "go-late") {
+        // The navigation was announced (`loading`) but the old document stays current, answering pings
+        // and probes, until the new one commits; its reply never reaches the extension.
+        for (const listener of [...messages]) {
+          listener({ type: "tabpilot:live-progress", progressId: msg.progressId, completedSteps: i + 1 }, { tab: { id: tab.id } });
+        }
+        tab.status = "loading";
+        fireUpdated({ status: "loading" });
+        setTimeout(() => {
+          docId++;
+          docState = "loading";
+          tab.url = NEXT_URL;
+          fireUpdated({ url: NEXT_URL });
+          setTimeout(() => {
+            docState = "complete";
+            tab.status = "complete";
+            fireUpdated({ status: "complete" });
+          }, 20);
+        }, options.commitDelayMs ?? 60);
+        return new Promise(() => {});
+      }
+      if (action.op === "click" && action.ref === "abort-go") {
+        // A navigation starts and is cancelled (e.g. a download): the document is never replaced.
+        tab.status = "loading";
+        fireUpdated({ status: "loading" });
+        setTimeout(() => {
+          tab.status = "complete";
+          fireUpdated({ status: "complete" });
+        }, 30);
+      }
+      if (action.op === "click" && action.ref === "submit") {
+        // A link or submit button: the page does not unload yet, the browser starts the navigation later.
+        const delay = options.submitNavigationDelayMs ?? 250;
+        if (delay >= 0) setTimeout(() => startNavigation(NEXT_URL), delay);
+        if (i < actions.length - 1) {
+          return { ok: true, completedSteps: i + 1, navigationLikely: true, remainingActions: actions.slice(i + 1) };
+        }
+        navigationLikely = true;
+      }
       if (action.op === "click" && action.ref === "slow-go") {
         // The navigation is already under way when the reply is sent, but its event has not reached the
         // background yet: only the tab status says so.
         docId++;
+        docState = "loading";
         tab.status = "loading";
         setTimeout(() => {
           tab.url = NEXT_URL;
+          docState = "complete";
           tab.status = "complete";
           fireUpdated({ status: "complete" });
         }, 20);
@@ -112,6 +162,7 @@ function installFakeBrowser(options: FakeBrowserOptions = {}) {
     return {
       ok: true,
       completedSteps: actions.length,
+      ...(navigationLikely ? { navigationLikely: true } : {}),
       ...(msg.snapshotAfter !== false
         ? { snapshot: { untrustedPageData: true, url: tab.url, title: tab.title, elements: [], elementCount: 0, truncated: false } }
         : {}),
@@ -139,13 +190,20 @@ function installFakeBrowser(options: FakeBrowserOptions = {}) {
       onUpdated: { addListener: (l: Listener) => updated.add(l), removeListener: (l: Listener) => updated.delete(l) },
     },
     scripting: {
-      executeScript: async (details: { files?: string[]; func?: unknown }) => {
+      executeScript: async (details: { files?: string[]; func?: unknown; world?: string }) => {
         if (details.files) {
           injections++;
           if (!options.neverLoadScript) scriptDocId = docId;
           return [];
         }
-        return [{ result: tab.status === "complete" ? "complete" : "loading" }];
+        // The page-world permission hook has no result; the readiness probe reports the document it ran in.
+        if ((details as { world?: string }).world === "MAIN") return [{ result: undefined }];
+        // The readiness probe reads `document.readyState` of the current document; a probe that also looks for
+        // the live script (it names the flag) reports whether this document runs it.
+        if (String(details.func).includes("__tabpilotLive")) {
+          return [{ result: { state: docState, live: scriptDocId === docId } }];
+        }
+        return [{ result: docState }];
       },
     },
   };
@@ -476,5 +534,179 @@ describe("firefox adapter: content script is injected once per document (S5)", (
     const res = await acting;
 
     expect(res).toMatchObject({ ok: true, result: { url: NEXT_URL, snapshot: { url: NEXT_URL } } });
+  });
+});
+
+/** Resolves to "hung" when `promise` has not settled within `ms`, so a hang fails fast instead of timing out. */
+const within = <T>(promise: Promise<T>, ms: number): Promise<T | "hung"> =>
+  Promise.race([promise, new Promise<"hung">((resolve) => setTimeout(() => resolve("hung"), ms))]);
+
+describe("firefox adapter: a navigation the old document still answers during (B1)", () => {
+  beforeEach(() => {
+    vi.unstubAllGlobals();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("resumes [click, scroll] on the new document instead of waiting for a reply the old one never sends", async () => {
+    const fake = installFakeBrowser({ commitDelayMs: 80 });
+    const space = await openShop();
+
+    const res = await within(
+      space.execute({ action: "act", actions: [{ op: "click", ref: "go-late" }, { op: "scroll", direction: "down" }], snapshotAfter: false }),
+      4_000,
+    );
+
+    expect(res).not.toBe("hung");
+    // The click ran once on the old page; the scroll ran on the page the click led to, not before.
+    expect(fake.executed).toEqual([
+      { op: "click", url: START_URL },
+      { op: "scroll", url: NEXT_URL },
+    ]);
+    expect(res).toMatchObject({ ok: true, result: { url: NEXT_URL, completedSteps: 2 } });
+    expect(fake.actMessages).toHaveLength(2);
+  });
+
+  it("returns a snapshot of the new page when the navigating click is the last action", async () => {
+    const fake = installFakeBrowser({ commitDelayMs: 80 });
+    const space = await openShop();
+
+    const res = await within(space.execute({ action: "act", actions: [{ op: "click", ref: "go-late" }] }), 4_000);
+
+    expect(res).not.toBe("hung");
+    expect(fake.executed).toEqual([{ op: "click", url: START_URL }]);
+    expect(res).toMatchObject({ ok: true, result: { url: NEXT_URL, completedSteps: 1, snapshot: { url: NEXT_URL } } });
+  });
+
+  it("keeps the batch honest when the old document dies without ever committing the new one", async () => {
+    vi.useFakeTimers();
+    installFakeBrowser({ commitDelayMs: 1_000_000 });
+    const space = createAgentSpace(createFirefoxAgentAdapter());
+    const opening = space.execute({ action: "open", url: START_URL });
+    await vi.advanceTimersByTimeAsync(100);
+    expect((await opening).ok).toBe(true);
+
+    const acting = space.execute({
+      action: "act",
+      actions: [{ op: "click", ref: "go-late" }, { op: "fill", ref: "e2", value: "x" }],
+      snapshotAfter: false,
+    });
+    await vi.advanceTimersByTimeAsync(31_000);
+    const res = await acting;
+
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error.message).toMatch(/Confirmed completed: 1 of 2 actions/);
+  });
+
+  it("does not re-run actions when the navigation is cancelled and the same document replies", async () => {
+    const fake = installFakeBrowser();
+    const space = await openShop();
+
+    const res = await within(
+      space.execute({ action: "act", actions: [{ op: "click", ref: "abort-go" }, { op: "scroll", direction: "down" }], snapshotAfter: false }),
+      4_000,
+    );
+
+    expect(res).not.toBe("hung");
+    expect(fake.executed).toEqual([
+      { op: "click", url: START_URL },
+      { op: "scroll", url: START_URL },
+    ]);
+    expect(res).toMatchObject({ ok: true, result: { url: START_URL, completedSteps: 2 } });
+    expect(fake.actMessages).toHaveLength(1);
+  });
+});
+
+describe("firefox adapter: a click or Enter whose navigation starts after the reply (S1)", () => {
+  beforeEach(() => {
+    vi.unstubAllGlobals();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("waits for a navigation that starts 250 ms after a link/submit click and runs the trailing actions on the new page", async () => {
+    const fake = installFakeBrowser({ submitNavigationDelayMs: 250 });
+    const space = await openShop();
+
+    const res = await within(
+      space.execute({
+        action: "act",
+        actions: [{ op: "fill", ref: "e2", value: "q" }, { op: "click", ref: "submit" }, { op: "scroll", direction: "down" }],
+        snapshotAfter: false,
+      }),
+      4_000,
+    );
+
+    expect(res).not.toBe("hung");
+    expect(fake.executed).toEqual([
+      { op: "fill", url: START_URL },
+      { op: "click", url: START_URL },
+      { op: "scroll", url: NEXT_URL },
+    ]);
+    expect(res).toMatchObject({ ok: true, result: { url: NEXT_URL, completedSteps: 3 } });
+  });
+
+  it("answers with a snapshot of the new page when the submit click is the last action and the navigation comes 250 ms later", async () => {
+    installFakeBrowser({ submitNavigationDelayMs: 250 });
+    const space = await openShop();
+
+    const res = await within(space.execute({ action: "act", actions: [{ op: "click", ref: "submit" }] }), 4_000);
+
+    expect(res).not.toBe("hung");
+    expect(res).toMatchObject({ ok: true, result: { url: NEXT_URL, completedSteps: 1, snapshot: { url: NEXT_URL } } });
+  });
+
+  it("stops waiting after a bounded window when the navigation never comes, then keeps going on the same page", async () => {
+    const fake = installFakeBrowser({ submitNavigationDelayMs: -1 });
+    const space = await openShop();
+
+    const started = Date.now();
+    const res = await within(
+      space.execute({
+        action: "act",
+        actions: [{ op: "click", ref: "submit" }, { op: "fill", ref: "e2", value: "x" }],
+        snapshotAfter: false,
+      }),
+      4_000,
+    );
+    const elapsed = Date.now() - started;
+
+    expect(res).not.toBe("hung");
+    expect(elapsed).toBeLessThan(1_500);
+    expect(fake.executed).toEqual([
+      { op: "click", url: START_URL },
+      { op: "fill", url: START_URL },
+    ]);
+    expect(res).toMatchObject({ ok: true, result: { url: START_URL, completedSteps: 2 } });
+  });
+
+  it("replies within the window when the loading event comes later, and the next call lands on the new page", async () => {
+    installFakeBrowser({ submitNavigationDelayMs: 1_200 });
+    const space = await openShop();
+
+    const started = Date.now();
+    const res = await within(space.execute({ action: "act", actions: [{ op: "click", ref: "submit" }], snapshotAfter: false }), 4_000);
+    const elapsed = Date.now() - started;
+    expect(res).toMatchObject({ ok: true, result: { completedSteps: 1 } });
+    expect(elapsed).toBeLessThan(1_000);
+
+    await new Promise((r) => setTimeout(r, 1_300 - elapsed));
+    const next = await within(space.execute({ action: "snapshot" }), 4_000);
+    expect(next).toMatchObject({ ok: true, result: { url: NEXT_URL } });
+  });
+
+  it("does not wait for a click the content script did not flag", async () => {
+    installFakeBrowser({ submitNavigationDelayMs: 250 });
+    const space = await openShop();
+
+    const started = Date.now();
+    const res = await space.execute({ action: "act", actions: [{ op: "click", ref: "e1" }], snapshotAfter: false });
+
+    expect(res).toMatchObject({ ok: true, result: { completedSteps: 1 } });
+    expect(Date.now() - started).toBeLessThan(100);
   });
 });
