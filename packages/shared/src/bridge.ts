@@ -155,6 +155,59 @@ export const HostResponseSchema = z.discriminatedUnion("ok", [
   z.strictObject({ id: RequestId, type: z.literal("host_response"), ok: z.literal(false), error: BridgeErrorSchema }),
 ]);
 
+/** Extension -> native host push event carrying a live DOM snapshot for an owned Agent Space tab. */
+export const PageStatePushEventSchema = z.strictObject({
+  type: z.literal("page_state"),
+  tabId: z.int().nonnegative(),
+  seq: z.int().nonnegative(),
+  timestamp: z.int().nonnegative(),
+  snapshot: z.record(z.string(), z.unknown()),
+});
+
+/** Extension -> native host push event emitted when an owned Agent Space tab closes or is released. */
+export const PageClosedPushEventSchema = z.strictObject({
+  type: z.literal("page_closed"),
+  tabId: z.int().nonnegative(),
+  timestamp: z.int().nonnegative(),
+});
+
+export const ExtensionPushEventSchema = z.discriminatedUnion("type", [
+  PageStatePushEventSchema,
+  PageClosedPushEventSchema,
+]);
+
+/** MCP server -> native host query for the latest cached live page state (optionally scoped to a tab). */
+export const LiveStateRequestSchema = z.strictObject({
+  id: RequestId,
+  type: z.literal("get_live_state"),
+  tabId: z.int().nonnegative().optional(),
+});
+
+/** MCP server -> native host request to subscribe to reactive live page state events over the bridge. */
+export const SubscribeStateRequestSchema = z.strictObject({
+  id: RequestId,
+  type: z.literal("subscribe_state"),
+  tabId: z.int().nonnegative().optional(),
+});
+
+/** Native host -> subscribed MCP client push notification for live page state changes. */
+export const StateStreamEventSchema = z.discriminatedUnion("event", [
+  z.strictObject({
+    type: z.literal("state_event"),
+    event: z.literal("page_state"),
+    tabId: z.int().nonnegative(),
+    seq: z.int().nonnegative(),
+    timestamp: z.int().nonnegative(),
+    snapshot: z.record(z.string(), z.unknown()),
+  }),
+  z.strictObject({
+    type: z.literal("state_event"),
+    event: z.literal("page_closed"),
+    tabId: z.int().nonnegative(),
+    timestamp: z.int().nonnegative(),
+  }),
+]);
+
 export type RunRequest = z.infer<typeof RunRequestSchema>;
 export type NativeRun = z.infer<typeof NativeRunSchema>;
 export type BrowserRequest = z.infer<typeof BrowserRequestSchema>;
@@ -172,3 +225,9 @@ export type IdentifyRequest = z.infer<typeof IdentifyRequestSchema>;
 export type HostEntry = z.infer<typeof HostEntrySchema>;
 export type HostRequest = z.infer<typeof HostRequestSchema>;
 export type HostResponse = z.infer<typeof HostResponseSchema>;
+export type PageStatePushEvent = z.infer<typeof PageStatePushEventSchema>;
+export type PageClosedPushEvent = z.infer<typeof PageClosedPushEventSchema>;
+export type ExtensionPushEvent = z.infer<typeof ExtensionPushEventSchema>;
+export type LiveStateRequest = z.infer<typeof LiveStateRequestSchema>;
+export type SubscribeStateRequest = z.infer<typeof SubscribeStateRequestSchema>;
+export type StateStreamEvent = z.infer<typeof StateStreamEventSchema>;

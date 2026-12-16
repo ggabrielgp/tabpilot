@@ -279,7 +279,7 @@ describe("BrowserCommandSchema", () => {
     expect(BrowserCommandSchema.safeParse({ action: "get_trace", extra: true }).success).toBe(false);
   });
 
-  it("exports LIVE_TOOL_NAMES with all 11 built-in tools", () => {
+  it("exports LIVE_TOOL_NAMES with all 12 built-in tools", () => {
     expect(LIVE_TOOL_NAMES).toEqual([
       "browser_browsers",
       "browser_open",
@@ -292,6 +292,7 @@ describe("BrowserCommandSchema", () => {
       "browser_wait_for_human",
       "browser_get_trace",
       "browser_save_recipe",
+      "browser_run_goal",
     ]);
   });
 });

@@ -219,6 +219,7 @@ export const LIVE_TOOL_NAMES = [
   "browser_wait_for_human",
   "browser_get_trace",
   "browser_save_recipe",
+  "browser_run_goal",
 ] as const;
 
 export const LocaleSchema = z.enum(["en", "es"]);

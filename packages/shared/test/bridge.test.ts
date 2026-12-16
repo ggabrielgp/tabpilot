@@ -3,17 +3,23 @@ import {
   BrowserRequestSchema,
   BrowserInfoSchema,
   DeleteRecipeRequestSchema,
+  ExtensionPushEventSchema,
   GetConfigRequestSchema,
   HostEntrySchema,
   HostRequestSchema,
   HostResponseSchema,
   ListRecipesRequestSchema,
+  LiveStateRequestSchema,
   NativeBrowserSchema,
   NativeRunSchema,
+  PageClosedPushEventSchema,
+  PageStatePushEventSchema,
   RunRequestSchema,
   RunResponseSchema,
   SaveRecipeRequestSchema,
   SetConfigRequestSchema,
+  StateStreamEventSchema,
+  SubscribeStateRequestSchema,
 } from "../src/index.js";
 
 const recipe = {
@@ -265,5 +271,101 @@ describe("bridge protocol", () => {
     expect(HostEntrySchema.safeParse({ ...entry, hostId: "0123456789ABCDEF" }).success).toBe(false);
     expect(HostEntrySchema.safeParse({ ...entry, pid: 0 }).success).toBe(false);
     expect(HostEntrySchema.safeParse({ ...entry, extra: true }).success).toBe(false);
+  });
+
+  it("validates extension push events (page_state and page_closed) strictly", () => {
+    const pageState = {
+      type: "page_state" as const,
+      tabId: 0,
+      seq: 0,
+      timestamp: 0,
+      snapshot: { url: "https://example.com", elements: [] },
+    };
+    expect(PageStatePushEventSchema.parse(pageState)).toEqual(pageState);
+    expect(ExtensionPushEventSchema.parse(pageState)).toEqual(pageState);
+
+    const pageClosed = {
+      type: "page_closed" as const,
+      tabId: 12,
+      timestamp: 1_700_000_000_000,
+    };
+    expect(PageClosedPushEventSchema.parse(pageClosed)).toEqual(pageClosed);
+    expect(ExtensionPushEventSchema.parse(pageClosed)).toEqual(pageClosed);
+
+    // Bounds & types
+    expect(PageStatePushEventSchema.safeParse({ ...pageState, tabId: -1 }).success).toBe(false);
+    expect(PageStatePushEventSchema.safeParse({ ...pageState, tabId: 1.5 }).success).toBe(false);
+    expect(PageStatePushEventSchema.safeParse({ ...pageState, seq: -1 }).success).toBe(false);
+    expect(PageStatePushEventSchema.safeParse({ ...pageState, seq: 0.5 }).success).toBe(false);
+    expect(PageStatePushEventSchema.safeParse({ ...pageState, timestamp: -1 }).success).toBe(false);
+    expect(PageStatePushEventSchema.safeParse({ ...pageState, snapshot: "bad" }).success).toBe(false);
+    expect(PageStatePushEventSchema.safeParse({ ...pageState, extra: true }).success).toBe(false);
+
+    expect(PageClosedPushEventSchema.safeParse({ ...pageClosed, tabId: -1 }).success).toBe(false);
+    expect(PageClosedPushEventSchema.safeParse({ ...pageClosed, timestamp: -1 }).success).toBe(false);
+    expect(PageClosedPushEventSchema.safeParse({ ...pageClosed, extra: 1 }).success).toBe(false);
+
+    expect(ExtensionPushEventSchema.safeParse({ type: "other", tabId: 1, timestamp: 1 }).success).toBe(false);
+  });
+
+  it("validates get_live_state and subscribe_state requests strictly", () => {
+    expect(LiveStateRequestSchema.parse({ id: "ls1", type: "get_live_state" })).toEqual({
+      id: "ls1",
+      type: "get_live_state",
+    });
+    expect(LiveStateRequestSchema.parse({ id: "ls2", type: "get_live_state", tabId: 0 })).toEqual({
+      id: "ls2",
+      type: "get_live_state",
+      tabId: 0,
+    });
+    expect(LiveStateRequestSchema.safeParse({ id: "", type: "get_live_state" }).success).toBe(false);
+    expect(LiveStateRequestSchema.safeParse({ id: "ls1", type: "get_live_state", tabId: -1 }).success).toBe(false);
+    expect(LiveStateRequestSchema.safeParse({ id: "ls1", type: "get_live_state", tabId: 2.5 }).success).toBe(false);
+    expect(LiveStateRequestSchema.safeParse({ id: "ls1", type: "get_live_state", extra: true }).success).toBe(false);
+
+    expect(SubscribeStateRequestSchema.parse({ id: "sub1", type: "subscribe_state" })).toEqual({
+      id: "sub1",
+      type: "subscribe_state",
+    });
+    expect(SubscribeStateRequestSchema.parse({ id: "sub2", type: "subscribe_state", tabId: 7 })).toEqual({
+      id: "sub2",
+      type: "subscribe_state",
+      tabId: 7,
+    });
+    expect(SubscribeStateRequestSchema.safeParse({ id: "", type: "subscribe_state" }).success).toBe(false);
+    expect(SubscribeStateRequestSchema.safeParse({ id: "sub1", type: "subscribe_state", tabId: -1 }).success).toBe(
+      false,
+    );
+    expect(SubscribeStateRequestSchema.safeParse({ id: "sub1", type: "subscribe_state", extra: 1 }).success).toBe(
+      false,
+    );
+  });
+
+  it("validates state_event stream payloads discriminated by event strictly", () => {
+    const stateEv = {
+      type: "state_event" as const,
+      event: "page_state" as const,
+      tabId: 5,
+      seq: 3,
+      timestamp: 1_700_000_001_000,
+      snapshot: { title: "Demo" },
+    };
+    expect(StateStreamEventSchema.parse(stateEv)).toEqual(stateEv);
+
+    const closedEv = {
+      type: "state_event" as const,
+      event: "page_closed" as const,
+      tabId: 5,
+      timestamp: 1_700_000_002_000,
+    };
+    expect(StateStreamEventSchema.parse(closedEv)).toEqual(closedEv);
+
+    expect(StateStreamEventSchema.safeParse({ ...stateEv, type: "other" }).success).toBe(false);
+    expect(StateStreamEventSchema.safeParse({ ...stateEv, event: "unknown" }).success).toBe(false);
+    expect(StateStreamEventSchema.safeParse({ ...stateEv, seq: -1 }).success).toBe(false);
+    expect(StateStreamEventSchema.safeParse({ ...stateEv, extra: true }).success).toBe(false);
+    expect(StateStreamEventSchema.safeParse({ ...closedEv, tabId: -1 }).success).toBe(false);
+    expect(StateStreamEventSchema.safeParse({ ...closedEv, seq: 1 }).success).toBe(false);
+    expect(StateStreamEventSchema.safeParse({ ...closedEv, extra: true }).success).toBe(false);
   });
 });
