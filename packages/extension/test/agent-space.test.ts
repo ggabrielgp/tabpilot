@@ -1683,4 +1683,55 @@ describe("createAgentSpace: ownership survives navigation (S5)", () => {
     space.onTabRemoved(10); // the browser event that follows the close
     expect(await space.execute({ action: "snapshot" })).toMatchObject({ ok: false, error: { code: "invalid_request" } });
   });
+
+  it("propagates afterPendingNavigation only on the round following navigationLikely without navigated", async () => {
+    let round = 0;
+    const seenMessages: Array<Extract<LiveContentMessage, { action: "act" }>> = [];
+    const { adapter } = createFakeAdapter({
+      onLiveMessage(_tabId, msg) {
+        if (msg.action !== "act") return { ok: true };
+        seenMessages.push(msg);
+        round++;
+        if (round === 1) {
+          // Flagged click timed out without navigating yet: next round must carry afterPendingNavigation: true
+          return {
+            ok: true,
+            completedSteps: 1,
+            navigationLikely: true,
+            remainingActions: msg.actions.slice(1),
+          } satisfies BatchResult;
+        }
+        if (round === 2) {
+          // Confirmed navigation: next round must NOT carry afterPendingNavigation
+          return {
+            ok: true,
+            completedSteps: 1,
+            navigated: true,
+            navigationLikely: true,
+            remainingActions: msg.actions.slice(1),
+          } satisfies BatchResult;
+        }
+        return { ok: true, completedSteps: msg.actions.length } satisfies BatchResult;
+      },
+    });
+
+    const space = createAgentSpace(adapter);
+    await space.execute({ action: "open", url: "https://example.com/start" });
+
+    const res = await space.execute({
+      action: "act",
+      actions: [
+        { op: "click", ref: "e1" },
+        { op: "click", ref: "e2" },
+        { op: "scroll", direction: "down" },
+      ],
+      snapshotAfter: false,
+    });
+
+    expect(res).toMatchObject({ ok: true, result: { completedSteps: 3 } });
+    expect(seenMessages).toHaveLength(3);
+    expect(seenMessages[0]!.afterPendingNavigation).toBeUndefined();
+    expect(seenMessages[1]!.afterPendingNavigation).toBe(true);
+    expect(seenMessages[2]!.afterPendingNavigation).toBeUndefined();
+  });
 });

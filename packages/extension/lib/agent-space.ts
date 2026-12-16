@@ -51,6 +51,8 @@ export type LiveContentMessage =
       locale?: Locale;
       /** Set by the browser adapter so the content script can report progress before a navigation unloads it. */
       progressId?: string;
+      /** Set when continuing a batch after a navigation-likely action timed out without navigating yet. */
+      afterPendingNavigation?: boolean;
     } & SnapshotOptions)
   | { type: "tabpilot:live"; action: "pause" }
   | { type: "tabpilot:live"; action: "set_standby"; text?: string; locale?: Locale }
@@ -643,6 +645,7 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
           let completedOffset = 0;
           let lastSnapshot: unknown;
           let currentTab = initialLive.tab;
+          let afterPendingNavigation = false;
           const maxRounds = command.actions.length + 1;
           const effectiveVisual = config.showVisualOverlay ? command.visual : false;
 
@@ -691,7 +694,9 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
               ...(command.snapshotAfter !== undefined ? { snapshotAfter: command.snapshotAfter } : {}),
               ...pickSnapshotOptions(command),
               ...(base !== undefined ? { snapshotBase: base } : {}),
+              ...(afterPendingNavigation ? { afterPendingNavigation: true } : {}),
             })) as BatchResult | undefined;
+            afterPendingNavigation = false;
 
             if (!reply || typeof reply !== "object") {
               return failure("step_failed", "The page did not respond during action execution.");
@@ -733,6 +738,9 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
               // page stopped the batch after an action that may navigate and the adapter found it did
               // not: the adapter already waited for the new page where there is one, so run the rest
               // of the batch there.
+              afterPendingNavigation = Boolean(
+                !reply.navigated && reply.navigationLikely && (reply.remainingActions?.length ?? 0) > 0,
+              );
               remaining = reply.remainingActions ?? [];
               continue;
             }

@@ -19,6 +19,11 @@ const INTERACTIVE_PROBE_INTERVAL_MS = 150;
  */
 const NAVIGATION_START_WINDOW_MS = 400;
 /**
+ * Longer window when trailing actions remain in the same batch: resuming them on the old document
+ * while a delayed navigation is about to start would execute them against the wrong page.
+ */
+const NAVIGATION_START_WINDOW_WITH_TRAILING_MS = 1_000;
+/**
  * How long a navigation that turned out not to replace the document (cancelled, download) may take
  * before the old script's reply is given up on and the batch is reported as interrupted.
  */
@@ -257,6 +262,12 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
   const loadingAt = new Map<number, number>();
   const completeAt = new Map<number, number>();
   const loadingWaiters = new Set<(tabId: number) => void>();
+  /**
+   * Pending navigation-likely click/Enter whose settle window expired while trailing actions still
+   * remain. Carried into the next round so a delayed navigation arriving during handoff or round 1
+   * still waits for the new document instead of running trailing actions on the dying old one.
+   */
+  const pendingNav = new Map<number, { since: number; batchId: string }>();
 
   const loadingSince = (tabId: number, since: number): boolean => (loadingAt.get(tabId) ?? -1) > since;
   /** Whether a navigation that started after `since` (a `loading` event) has finished (a `complete` event after it). */
@@ -312,6 +323,7 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
     generations.delete(tabId);
     loadingAt.delete(tabId);
     completeAt.delete(tabId);
+    pendingNav.delete(tabId);
   };
 
   const ensureTracking = (): void => {
@@ -488,6 +500,7 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
     async navigate(tabId: number, url: string): Promise<AgentTabInfo> {
       ensureTracking();
       tabId = currentTabId(tabId);
+      pendingNav.delete(tabId);
       invalidate(tabId);
       const started = new Promise<void>((resolve) => {
         const timer = setTimeout(() => {
@@ -527,6 +540,7 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
 
     async closeTab(tabId: number): Promise<void> {
       tabId = currentTabId(tabId);
+      pendingNav.delete(tabId);
       await browser.tabs.remove(tabId);
       forget(tabId);
     },
@@ -534,6 +548,20 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
     async injectLiveScript(tabId: number): Promise<void> {
       ensureTracking();
       tabId = currentTabId(tabId);
+      const pending = pendingNav.get(tabId);
+      if (pending && (loadingSince(tabId, pending.since) || (await browser.tabs.get(tabId)).status === "loading")) {
+        pendingNav.delete(tabId);
+        const kind = await waitForReady(tabId, {
+          replaceLiveDocument: {
+            batchId: pending.batchId,
+            loadSettled: () => loadSettledSince(tabId, pending.since),
+          },
+        });
+        if (kind === "fresh") {
+          await injectNow(tabId);
+          return;
+        }
+      }
       const state = liveState.get(tabId);
       // Known alive in this document: nothing to probe or inject (the common case after the first action).
       if (state === "alive") return;
@@ -578,7 +606,22 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
       if (message.action === "snapshot") return sendWithReinject(tabId, message, true);
 
       if (message.action === "act") {
-        const mayNavigate = message.actions.some((a) => a.op === "click" || a.op === "press");
+        const carriedNav = message.afterPendingNavigation ? pendingNav.get(tabId) : undefined;
+        pendingNav.delete(tabId);
+        if (
+          carriedNav &&
+          (loadingSince(tabId, carriedNav.since) || (await browser.tabs.get(tabId)).status === "loading")
+        ) {
+          const kind = await waitForReady(tabId, {
+            replaceLiveDocument: {
+              batchId: carriedNav.batchId,
+              loadSettled: () => loadSettledSince(tabId, carriedNav.since),
+            },
+          });
+          if (kind === "fresh") await injectNow(tabId);
+        }
+
+        const mayNavigate = Boolean(carriedNav) || message.actions.some((a) => a.op === "click" || a.op === "press");
         // Only waitFor never changes the page, so only a batch of waitFors may be re-sent after a
         // disconnect that happened once the message had been delivered.
         const onlyWaits = message.actions.every((a) => a.op === "waitFor");
@@ -689,11 +732,18 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
             | undefined;
           if (!reply?.ok || reply.navigateTo || !mayNavigate) return reply;
 
+          const hasTrailing = (reply.remainingActions?.length ?? 0) > 0;
           let navigating = loadingSince(tabId, since) || (await browser.tabs.get(tabId)).status === "loading";
           if (!navigating && reply.navigationLikely) {
-            navigating = await awaitLoading(tabId, since, NAVIGATION_START_WINDOW_MS).done;
+            const windowMs = hasTrailing ? NAVIGATION_START_WINDOW_WITH_TRAILING_MS : NAVIGATION_START_WINDOW_MS;
+            navigating = await awaitLoading(tabId, since, windowMs).done;
           }
-          if (!navigating) return reply;
+          if (!navigating) {
+            if (reply.navigationLikely && hasTrailing && progress) {
+              pendingNav.set(tabId, { since, batchId: progress.progressId });
+            }
+            return reply;
+          }
 
           let kind: ReadyDocument;
           try {
@@ -761,7 +811,12 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
             return await settleReply(raced, since);
           } catch (err) {
             removeNavListener();
-            if (!retried && undelivered(err)) return redeliver();
+            if (!retried && undelivered(err)) {
+              if (mayNavigate && loadingSince(tabId, since)) {
+                return resumeAfterNav(since, undefined, redeliver);
+              }
+              return redeliver();
+            }
             if (DISCONNECT_RE.test(String(err))) {
               if (mayNavigate) {
                 return resumeAfterNav(since);

@@ -72,6 +72,21 @@ function installFakeBrowser(options: FakeBrowserOptions = {}) {
       fireUpdated({ status: "complete" });
     }, 20);
   };
+  const startLateNavigation = (url: string) => {
+    tab.status = "loading";
+    fireUpdated({ status: "loading" });
+    setTimeout(() => {
+      docId++;
+      docState = "loading";
+      tab.url = url;
+      fireUpdated({ url });
+      setTimeout(() => {
+        docState = "complete";
+        tab.status = "complete";
+        fireUpdated({ status: "complete" });
+      }, 20);
+    }, options.commitDelayMs ?? 60);
+  };
 
   const removed = new Set<Listener>();
 
@@ -245,6 +260,8 @@ function installFakeBrowser(options: FakeBrowserOptions = {}) {
     pings: () => sent.filter((a) => a === "ping").length,
     /** Full reload of the same URL: new document, content script gone, `loading` event fired. */
     reload: () => startNavigation(tab.url),
+    /** Starts a navigation where the old document stays current until `commitDelayMs` elapses. */
+    startLateNavigation,
     /** The document is replaced without any event reaching the extension (e.g. a missed or late event). */
     dropScriptSilently: () => {
       docId++;
@@ -735,6 +752,100 @@ describe("firefox adapter: a click or Enter whose navigation starts after the re
 
     expect(res).toMatchObject({ ok: true, result: { completedSteps: 1 } });
     expect(Date.now() - started).toBeLessThan(100);
+  });
+
+  it("waits past 400 ms for a flagged click with trailing actions whose navigation starts at 650 ms (B2)", async () => {
+    const fake = installFakeBrowser({ submitNavigationDelayMs: 650 });
+    const space = await openShop();
+
+    const res = await within(
+      space.execute({
+        action: "act",
+        actions: [{ op: "click", ref: "submit" }, { op: "scroll", direction: "down" }],
+        snapshotAfter: false,
+      }),
+      4_000,
+    );
+
+    expect(res).not.toBe("hung");
+    expect(fake.executed).toEqual([
+      { op: "click", url: START_URL },
+      { op: "scroll", url: NEXT_URL },
+    ]);
+    expect(res).toMatchObject({ ok: true, result: { url: NEXT_URL, completedSteps: 2 } });
+  });
+
+  it("runs trailing non-click actions on the new page when navigation starts right after the window expires during handoff (B2)", async () => {
+    vi.useFakeTimers();
+    const fake = installFakeBrowser({ submitNavigationDelayMs: -1, commitDelayMs: 80 });
+    const space = createAgentSpace(createFirefoxAgentAdapter());
+    const opening = space.execute({ action: "open", url: START_URL });
+    await vi.advanceTimersByTimeAsync(100);
+    expect((await opening).ok).toBe(true);
+
+    // Trigger a late-committing navigation right during the round-0 -> round-1 handoff
+    // (after the settle window expires, before injectLiveScript / sendLiveMessage for round 1).
+    let triggered = false;
+    const origContains = browser.permissions.contains;
+    browser.permissions.contains = async (perms) => {
+      if (!triggered && fake.actMessages.length === 1) {
+        triggered = true;
+        fake.startLateNavigation(NEXT_URL);
+      }
+      return origContains(perms);
+    };
+
+    const acting = space.execute({
+      action: "act",
+      actions: [{ op: "click", ref: "submit" }, { op: "scroll", direction: "down" }],
+      snapshotAfter: false,
+    });
+    await vi.advanceTimersByTimeAsync(2_000);
+    const res = await acting;
+
+    expect(triggered).toBe(true);
+    expect(fake.executed).toEqual([
+      { op: "click", url: START_URL },
+      { op: "scroll", url: NEXT_URL },
+    ]);
+    expect(res).toMatchObject({ ok: true, result: { url: NEXT_URL, completedSteps: 2 } });
+  });
+
+  it("resumes trailing non-click actions on the new page when delayed navigation arrives mid-round-1 (B2)", async () => {
+    vi.useFakeTimers();
+    const fake = installFakeBrowser({ submitNavigationDelayMs: -1, commitDelayMs: 80 });
+    const space = createAgentSpace(createFirefoxAgentAdapter());
+    const opening = space.execute({ action: "open", url: START_URL });
+    await vi.advanceTimersByTimeAsync(100);
+    expect((await opening).ok).toBe(true);
+
+    // Trigger a late-committing navigation right as round-1's scroll message is being sent,
+    // causing an undelivered disconnect while the old document is still current.
+    let triggered = false;
+    const origSend = browser.tabs.sendMessage;
+    browser.tabs.sendMessage = async (tabId: number, msg: any) => {
+      if (!triggered && msg?.action === "act" && fake.actMessages.length === 1) {
+        triggered = true;
+        fake.startLateNavigation(NEXT_URL);
+        throw new Error(DISCONNECT);
+      }
+      return origSend(tabId, msg);
+    };
+
+    const acting = space.execute({
+      action: "act",
+      actions: [{ op: "click", ref: "submit" }, { op: "scroll", direction: "down" }],
+      snapshotAfter: false,
+    });
+    await vi.advanceTimersByTimeAsync(2_000);
+    const res = await acting;
+
+    expect(triggered).toBe(true);
+    expect(fake.executed).toEqual([
+      { op: "click", url: START_URL },
+      { op: "scroll", url: NEXT_URL },
+    ]);
+    expect(res).toMatchObject({ ok: true, result: { url: NEXT_URL, completedSteps: 2 } });
   });
 });
 
