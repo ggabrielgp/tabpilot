@@ -10,6 +10,8 @@ import {
   createHostClient,
   detectBrowserIdentity,
   handleNativeMessage,
+  pushPageClosed,
+  pushPageState,
   type ManagedPort,
 } from "@/lib/native-bridge";
 import { createRecorderSession, type RecorderContentEvent, type SidebarCommand } from "@/lib/recorder-session";
@@ -34,11 +36,16 @@ export default defineBackground(() => {
   // `connection` is created below; the host client only calls this once a request is made.
   const hostClient = createHostClient(() => connection.getPort());
 
+  const liveStateSeq = new Map<number, number>();
   let session: ReturnType<typeof createRecorderSession> | undefined;
   const agentSpace = createAgentSpace(firefoxAgentAdapter, {
     config: currentConfig,
     onStatusChange() {
       session?.onAgentStatusChange();
+    },
+    onTabReleasedOrClosed(tabId) {
+      liveStateSeq.delete(tabId);
+      pushPageClosed(connection.getPort(), tabId);
     },
   });
 
@@ -201,6 +208,7 @@ export default defineBackground(() => {
           promptType?: unknown;
           origin?: unknown;
           action?: unknown;
+          snapshot?: unknown;
         } & Partial<Omit<RecorderContentEvent, "event">>)
       | null;
     if (!msg || typeof msg !== "object") return undefined;
@@ -222,6 +230,18 @@ export default defineBackground(() => {
 
     if (msg.type === "tabpilot:recorder-event" && typeof sender.tab?.id === "number" && msg.event) {
       session?.onRecorderEvent(sender.tab.id, msg as RecorderContentEvent);
+      return undefined;
+    }
+
+    if (msg.type === "tabpilot:live-state" && typeof sender.tab?.id === "number") {
+      // Security (S5): strictly ignore live state pushes from non-owned tabs.
+      if (!agentSpace.isTabOwned(sender.tab.id)) return undefined;
+      if (!msg.snapshot || typeof msg.snapshot !== "object" || Array.isArray(msg.snapshot)) return undefined;
+      const port = connection.getPort();
+      if (!port) return undefined;
+      const nextSeq = (liveStateSeq.get(sender.tab.id) ?? 0) + 1;
+      liveStateSeq.set(sender.tab.id, nextSeq);
+      pushPageState(port, sender.tab.id, nextSeq, msg.snapshot as Record<string, unknown>);
       return undefined;
     }
 
@@ -273,6 +293,7 @@ export default defineBackground(() => {
   });
 
   browser.tabs.onReplaced?.addListener((addedTabId, removedTabId) => {
+    liveStateSeq.delete(removedTabId);
     agentSpace.onTabReplaced(addedTabId, removedTabId);
   });
 

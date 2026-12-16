@@ -3,6 +3,8 @@ import {
   HostResponseSchema,
   NativeBrowserSchema,
   NativeRunSchema,
+  PageClosedPushEventSchema,
+  PageStatePushEventSchema,
   RecipeSchema,
   UserConfigSchema,
   type BrowserInfo,
@@ -55,6 +57,58 @@ export async function handleNativeMessage(
 
 export interface NativePortLike {
   postMessage(message: unknown): void;
+}
+
+/**
+ * Validates and posts a fire-and-forget live DOM snapshot push event to the native host (S2, S5).
+ * Returns true if posted, false if no port is connected, validation fails, or posting throws.
+ */
+export function pushPageState(
+  port: NativePortLike | undefined,
+  tabId: number,
+  seq: number,
+  snapshot: Record<string, unknown>,
+  timestamp = Date.now(),
+): boolean {
+  if (!port) return false;
+  const parsed = PageStatePushEventSchema.safeParse({
+    type: "page_state",
+    tabId,
+    seq,
+    timestamp,
+    snapshot,
+  });
+  if (!parsed.success) return false;
+  try {
+    port.postMessage(parsed.data);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validates and posts a fire-and-forget owned-tab closed/released push event to the native host (S2, S5).
+ * Returns true if posted, false if no port is connected, validation fails, or posting throws.
+ */
+export function pushPageClosed(
+  port: NativePortLike | undefined,
+  tabId: number,
+  timestamp = Date.now(),
+): boolean {
+  if (!port) return false;
+  const parsed = PageClosedPushEventSchema.safeParse({
+    type: "page_closed",
+    tabId,
+    timestamp,
+  });
+  if (!parsed.success) return false;
+  try {
+    port.postMessage(parsed.data);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export interface HostClient {

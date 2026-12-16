@@ -1,5 +1,6 @@
 import { LIVE_PROGRESS_MESSAGE_TYPE } from "@tabpilot/shared";
 import type { LiveContentMessage } from "@/lib/agent-space";
+import { createDomStream, type DomStream } from "@/lib/dom-stream";
 import { normalizeLocale } from "@/lib/i18n";
 import { createLiveActor } from "@/lib/live-actor";
 import { normalizePillCorner } from "@/lib/live-overlay";
@@ -19,6 +20,7 @@ export default defineContentScript({
     if (scope[flag]) return;
     scope[flag] = true;
 
+    let domStream: DomStream | null = null;
     const actor = createLiveActor(document, {
       animationMs: 100,
       onPause: () => {
@@ -27,6 +29,7 @@ export default defineContentScript({
           .catch(() => {});
       },
       onRelease: () => {
+        domStream?.stop();
         permissionBridge?.clear();
         void browser.runtime
           .sendMessage({ type: "tabpilot:live-event", event: "release_tab" })
@@ -39,6 +42,21 @@ export default defineContentScript({
       },
     });
     let permissionBridge: PermissionBridge | null = null;
+
+    domStream = createDomStream(
+      document,
+      () => actor.snapshot({ includeText: true }) as unknown as Record<string, unknown>,
+      (snapshot) => {
+        void browser.runtime.sendMessage({ type: "tabpilot:live-state", snapshot }).catch(() => {});
+      },
+    );
+    domStream.start();
+
+    const stopDomStream = () => {
+      domStream?.stop();
+    };
+    window.addEventListener("pagehide", stopDomStream);
+    window.addEventListener("beforeunload", stopDomStream);
 
     browser.runtime.onMessage.addListener((raw: unknown) => {
       const msg = raw as LiveContentMessage | null;

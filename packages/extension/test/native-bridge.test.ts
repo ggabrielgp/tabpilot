@@ -7,6 +7,8 @@ import {
   detectBrowserIdentity,
   handleNativeMessage,
   nextReconnectDelay,
+  pushPageClosed,
+  pushPageState,
   type ConnectionState,
 } from "../lib/native-bridge.js";
 import { fakeDriver } from "./fake-driver.js";
@@ -538,5 +540,60 @@ describe("createConnectionManager", () => {
     const t = setupManager();
     expect(t.manager.getState().status).toBe("unavailable");
     expect(t.ports).toHaveLength(0);
+  });
+});
+
+describe("pushPageState and pushPageClosed", () => {
+  it("posts a validated PageStatePushEvent when a port is connected", () => {
+    const posted: unknown[] = [];
+    const port = { postMessage: (msg: unknown) => posted.push(msg) };
+    const snapshot = { url: "https://example.com/", title: "Example", elements: [] };
+
+    const ok = pushPageState(port, 7, 3, snapshot, 1_700_000_000_000);
+    expect(ok).toBe(true);
+    expect(posted).toEqual([
+      {
+        type: "page_state",
+        tabId: 7,
+        seq: 3,
+        timestamp: 1_700_000_000_000,
+        snapshot,
+      },
+    ]);
+  });
+
+  it("posts a validated PageClosedPushEvent when a port is connected", () => {
+    const posted: unknown[] = [];
+    const port = { postMessage: (msg: unknown) => posted.push(msg) };
+
+    const ok = pushPageClosed(port, 7, 1_700_000_000_500);
+    expect(ok).toBe(true);
+    expect(posted).toEqual([
+      {
+        type: "page_closed",
+        tabId: 7,
+        timestamp: 1_700_000_000_500,
+      },
+    ]);
+  });
+
+  it("returns false and does not throw when port is undefined, throws, or payload fails schema validation", () => {
+    const posted: unknown[] = [];
+    const port = { postMessage: (msg: unknown) => posted.push(msg) };
+    const throwingPort = {
+      postMessage() {
+        throw new Error("port disconnected");
+      },
+    };
+
+    expect(pushPageState(undefined, 1, 1, { url: "https://example.com/" })).toBe(false);
+    expect(pushPageClosed(undefined, 1)).toBe(false);
+    expect(pushPageState(port, -1, 1, { url: "https://example.com/" })).toBe(false);
+    expect(pushPageState(port, 1, -2, { url: "https://example.com/" })).toBe(false);
+    expect(pushPageClosed(port, -1)).toBe(false);
+    expect(posted).toEqual([]);
+
+    expect(pushPageState(throwingPort, 1, 1, { url: "https://example.com/" })).toBe(false);
+    expect(pushPageClosed(throwingPort, 1)).toBe(false);
   });
 });

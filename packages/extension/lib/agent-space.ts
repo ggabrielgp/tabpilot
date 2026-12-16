@@ -92,12 +92,14 @@ export interface AgentBrowserAdapter {
 
 export interface AgentSpaceOptions {
   onStatusChange?: (status: AgentSpaceStatus) => void;
+  onTabReleasedOrClosed?: (tabId: number) => void;
   locale?: Locale;
   config?: UserConfigInput;
 }
 
 export interface AgentSpace {
   execute(command: BrowserCommand): Promise<RunOutcome>;
+  isTabOwned(tabId: number): boolean;
   pause(): Promise<void>;
   resumeHuman(): Promise<void>;
   releaseTab(tabId: number): Promise<void>;
@@ -274,6 +276,7 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
       }
     }
     emitStatus();
+    options.onTabReleasedOrClosed?.(tabId);
   };
 
   const followReplaced = (tabId: number): number => {
@@ -981,6 +984,9 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
       ),
     );
     setStatus("idle");
+    for (const id of ids) {
+      options.onTabReleasedOrClosed?.(id);
+    }
   };
 
   const onHandoffResumed = async (tabId: number): Promise<void> => {
@@ -1260,10 +1266,16 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
       await adapter.closeTab(id).catch(() => {});
     }
     setStatus("idle");
+    for (const id of ids) {
+      options.onTabReleasedOrClosed?.(id);
+    }
   };
+
+  const isTabOwned = (tabId: number): boolean => ownedTabs.has(tabId);
 
   return {
     execute,
+    isTabOwned,
     pause,
     resumeHuman,
     releaseTab,
