@@ -66,11 +66,22 @@ export function isAllowedHostEndpoint(endpoint: string, hostId: string, run: str
  */
 async function readHostEntryFile(file: string, hostId: string, run: string): Promise<HostEntry | undefined> {
   let handle;
-  try {
-    handle = await openRegularFile(file);
-  } catch {
-    return undefined;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      handle = await openRegularFile(file);
+      break;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      // On Windows, concurrent atomic rename(tmp, target) by a live host can transiently return
+      // EPERM/EBUSY/EACCES/ENOENT for a few milliseconds; retry briefly before skipping the entry.
+      if (attempt < 3 && (code === "EPERM" || code === "EBUSY" || code === "EACCES" || code === "ENOENT")) {
+        await new Promise((r) => setTimeout(r, 10));
+        continue;
+      }
+      return undefined;
+    }
   }
+  if (!handle) return undefined;
   try {
     const buffer = Buffer.alloc(MAX_ENTRY_FILE_BYTES + 1);
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
@@ -297,6 +308,9 @@ export class BridgeClient {
   private readonly subscriptions = new Set<() => void>();
   /** When this client last routed a call to each host: it counts as activity before the host's own entry catches up. */
   private readonly lastUsed = new Map<string, number>();
+  /** Monotonic routing order within this client so same-tick activity (e.g. Windows 15.6 ms clock) breaks ties cleanly. */
+  private readonly lastUsedOrder = new Map<string, number>();
+  private useSeq = 0;
   /** Bumped by `close()` so a connection attempt that was in flight is discarded. */
   private epoch = 0;
   /** Calls pick their browser one at a time, in call order, so requests reach a host in the order they were made. */
@@ -569,10 +583,14 @@ export class BridgeClient {
     return Math.max(entry.lastActiveAt, this.lastUsed.get(entry.hostId) ?? 0);
   }
 
-  /** Most recently active first; ties go to the newer host, then to the lower id, so the order is stable. */
+  /** Most recently active first; ties go to this client's most recently routed host, then newer host, then lower id. */
   private rank(entries: HostEntry[]): HostEntry[] {
     return [...entries].sort(
-      (a, b) => this.activity(b) - this.activity(a) || b.startedAt - a.startedAt || a.hostId.localeCompare(b.hostId),
+      (a, b) =>
+        this.activity(b) - this.activity(a) ||
+        (this.lastUsedOrder.get(b.hostId) ?? 0) - (this.lastUsedOrder.get(a.hostId) ?? 0) ||
+        b.startedAt - a.startedAt ||
+        a.hostId.localeCompare(b.hostId),
     );
   }
 
@@ -648,6 +666,7 @@ export class BridgeClient {
       if ("socket" in result) {
         const maxActivity = entries.reduce((max, entry) => Math.max(max, this.activity(entry)), 0);
         this.lastUsed.set(next.hostId, Math.max(Date.now(), maxActivity + 1));
+        this.lastUsedOrder.set(next.hostId, ++this.useSeq);
         return { socket: result.socket, hostId: next.hostId };
       }
       if (result.stale) {
@@ -685,6 +704,7 @@ export class BridgeClient {
       if (result instanceof Connection) {
         const maxActivity = entries.reduce((max, entry) => Math.max(max, this.activity(entry)), 0);
         this.lastUsed.set(next.hostId, Math.max(Date.now(), maxActivity + 1));
+        this.lastUsedOrder.set(next.hostId, ++this.useSeq);
         return result;
       }
       if (result.stale) {

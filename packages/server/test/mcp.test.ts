@@ -4,7 +4,9 @@ import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
-import { LIVE_TOOL_NAMES, type BrowserCommand, type RunResponse } from "@tabpilot/shared";
+import { LIVE_TOOL_NAMES, type BrowserCommand, type GoalResult, type RunResponse } from "@tabpilot/shared";
+import type { LiveStateQueryResult, StateSubscription as BridgeStateSubscription } from "../src/bridge-client.js";
+import type { BrainBridge } from "../src/brain/index.js";
 import { createMcpServer } from "../src/mcp.js";
 import { saveRecipe } from "../src/recipes.js";
 import { echoRecipe, isWindows, symlinksAvailable, tempDirs, writeRecipe } from "./helpers.js";
@@ -968,6 +970,266 @@ describe("live browser_* MCP tools", () => {
       const badBrowser = await cli.callTool({ name: "browser_tabs", arguments: { browser: "   " } });
       expect(badBrowser.isError).toBe(true);
       expect(JSON.parse(text(badBrowser))).toMatchObject({ ok: false, error: { code: "invalid_request" } });
+    } finally {
+      await cli.close();
+      await srv.close();
+    }
+  });
+
+  it("T5 (S2-S7): lists browser_run_goal with schema, executes via runGoalFn, handles done/handoff_required/error and redacts secrets", async () => {
+    const { tools } = await liveClient.listTools();
+    const runGoalTool = tools.find((t) => t.name === "browser_run_goal");
+    expect(runGoalTool).toBeDefined();
+    expect(runGoalTool!.description).toMatch(/handoff_required/i);
+    expect(runGoalTool!.inputSchema.required).toEqual(["goal"]);
+    const props = runGoalTool!.inputSchema.properties as Record<string, unknown>;
+    expect(props.goal).toBeDefined();
+    expect(props.url).toBeDefined();
+    expect(props.tabId).toBeDefined();
+    expect(props.browser).toBeDefined();
+    expect(props.maxTurns).toBeDefined();
+    expect(props.maxSeconds).toBeDefined();
+    expect(props.provider).toBeDefined();
+    expect(props.model).toBeDefined();
+
+    const runGoalFn = vi.fn();
+    const goalServer = createMcpServer({
+      recipesDir: dirs.recipes,
+      run,
+      browser,
+      runGoalFn,
+    });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    const goalClient = new Client({ name: "goal-test", version: "0.0.1" });
+    await Promise.all([goalServer.connect(st), goalClient.connect(ct)]);
+
+    try {
+      // 1. done result
+      const doneResult: GoalResult = {
+        status: "done",
+        summary: "Found flight price $199",
+        tabId: 7,
+        url: "https://example.com/flights",
+        turns: 2,
+        stepsExecuted: 3,
+        elapsedMs: 420,
+        provider: "gemini",
+        model: "gemini-2.5-flash",
+        actions: [{ turn: 1, line: 'click @"Search"', outcome: "ok" }],
+      };
+      runGoalFn.mockResolvedValueOnce(doneResult);
+
+      const doneRes = await goalClient.callTool({
+        name: "browser_run_goal",
+        arguments: { goal: "Find cheapest flight", url: "https://example.com/flights", maxTurns: 5 },
+      });
+      expect(doneRes.isError).toBeFalsy();
+      expect(JSON.parse(text(doneRes))).toEqual(doneResult);
+      expect(runGoalFn).toHaveBeenCalledWith(
+        { goal: "Find cheapest flight", url: "https://example.com/flights", maxTurns: 5 },
+        expect.objectContaining({ bridge: expect.any(Object) }),
+      );
+
+      // 2. handoff_required result (structured JSON, not isError)
+      const handoffResult: GoalResult = {
+        status: "handoff_required",
+        summary: "Blocked filling sensitive password or payment field: human handoff required",
+        reason: "Blocked filling sensitive password or payment field: human handoff required",
+        tabId: 7,
+        url: "https://example.com/login",
+        turns: 1,
+        stepsExecuted: 0,
+        elapsedMs: 110,
+        provider: "openai",
+        model: "gpt-4o-mini",
+        actions: [{ turn: 1, line: 'fill @"Password" "x"', outcome: "handoff" }],
+      };
+      runGoalFn.mockResolvedValueOnce(handoffResult);
+
+      const handoffRes = await goalClient.callTool({
+        name: "browser_run_goal",
+        arguments: { goal: "Sign in" },
+      });
+      expect(handoffRes.isError).toBeFalsy();
+      expect(JSON.parse(text(handoffRes))).toEqual(handoffResult);
+
+      // 3. status === "error" returns isError: true with valid JSON and redacted secrets
+      const errGoalResult: GoalResult = {
+        status: "error",
+        summary: "Provider failed with key sk-proj-secret1234567890",
+        turns: 1,
+        stepsExecuted: 0,
+        elapsedMs: 50,
+        provider: "openai",
+        model: "gpt-4o-mini",
+        actions: [],
+      };
+      runGoalFn.mockResolvedValueOnce(errGoalResult);
+
+      const errStatusRes = await goalClient.callTool({
+        name: "browser_run_goal",
+        arguments: { goal: "Check status" },
+      });
+      expect(errStatusRes.isError).toBe(true);
+      const parsedErrStatus = JSON.parse(text(errStatusRes));
+      expect(parsedErrStatus.status).toBe("error");
+      expect(parsedErrStatus.summary).not.toContain("sk-proj-secret1234567890");
+      expect(parsedErrStatus.summary).toContain("[REDACTED]");
+
+      // 4. Thrown provider error returns valid JSON with isError: true and redacted secrets
+      runGoalFn.mockRejectedValueOnce(new Error("HTTP 401 Authorization: Bearer my-super-secret-token-value"));
+      const thrownRes = await goalClient.callTool({
+        name: "browser_run_goal",
+        arguments: { goal: "Trigger failure" },
+      });
+      expect(thrownRes.isError).toBe(true);
+      const parsedThrown = JSON.parse(text(thrownRes));
+      expect(parsedThrown).toMatchObject({ ok: false, error: { code: "internal" } });
+      expect(parsedThrown.error.message).not.toContain("my-super-secret-token-value");
+      expect(parsedThrown.error.message).toContain("[REDACTED]");
+
+      // 5. Invalid arguments rejected before calling runGoalFn
+      runGoalFn.mockClear();
+      const missingGoal = await goalClient.callTool({ name: "browser_run_goal", arguments: {} });
+      expect(missingGoal.isError).toBe(true);
+      expect(JSON.parse(text(missingGoal))).toMatchObject({ ok: false, error: { code: "invalid_request" } });
+
+      const badUrl = await goalClient.callTool({
+        name: "browser_run_goal",
+        arguments: { goal: "Open local", url: "javascript:alert(1)" },
+      });
+      expect(badUrl.isError).toBe(true);
+      expect(JSON.parse(text(badUrl))).toMatchObject({ ok: false, error: { code: "invalid_request" } });
+
+      const extraKey = await goalClient.callTool({
+        name: "browser_run_goal",
+        arguments: { goal: "Test", unknownKey: 123 },
+      });
+      expect(extraKey.isError).toBe(true);
+      expect(JSON.parse(text(extraKey))).toMatchObject({ ok: false, error: { code: "invalid_request" } });
+      expect(runGoalFn).not.toHaveBeenCalled();
+    } finally {
+      await goalClient.close();
+      await goalServer.close();
+    }
+  });
+
+  it("T5 (S2, S5, S6): BrainBridge adapter wires open, snapshot, act, getLiveState, subscribeState, and handoff", async () => {
+    const calls: Array<{ command: BrowserCommand; options?: { browser?: string } }> = [];
+    const adapterBrowser = vi.fn(async (command: BrowserCommand, options?: { browser?: string }): Promise<RunResponse> => {
+      calls.push({ command, options });
+      if (command.action === "open") {
+        return { id: "o1", ok: true, result: { tabId: 42, url: "https://example.com/start" } };
+      }
+      if (command.action === "snapshot") {
+        return { id: "s1", ok: true, result: { url: "https://example.com/start", elements: [{ ref: "e1", role: "button", name: "Go" }] } };
+      }
+      if (command.action === "act") {
+        return { id: "a1", ok: true, result: { completedSteps: 1, snapshot: { url: "https://example.com/next", elements: [] } } };
+      }
+      if (command.action === "wait_for_human") {
+        return { id: "h1", ok: true, result: { waiting: true, tabId: 42, mode: "notify" } };
+      }
+      return { id: "x", ok: true, result: {} };
+    });
+
+    const getLiveState = vi.fn(async (): Promise<LiveStateQueryResult> => ({
+      entry: {
+        tabId: 42,
+        seq: 5,
+        timestamp: 1000,
+        updatedAt: 1001,
+        snapshot: { url: "https://example.com/live", elements: [] },
+      },
+      tabs: [],
+    }));
+
+    const closeSub = vi.fn();
+    const waitForNext = vi.fn(async () => ({
+      type: "state_event" as const,
+      event: "page_state" as const,
+      tabId: 42,
+      seq: 6,
+      timestamp: 1002,
+      snapshot: { url: "https://example.com/pushed", elements: [] },
+    }));
+    const subscribeState = vi.fn(async (): Promise<BridgeStateSubscription> => ({
+      current: {
+        tabId: 42,
+        seq: 5,
+        timestamp: 1000,
+        updatedAt: 1001,
+        snapshot: { url: "https://example.com/live", elements: [] },
+      },
+      waitForNext,
+      close: closeSub,
+    }));
+
+    let capturedBridge: BrainBridge | undefined;
+    const runGoalFn = vi.fn(async (_input, deps: { bridge: BrainBridge }): Promise<GoalResult> => {
+      capturedBridge = deps.bridge;
+      const opened = await deps.bridge.open("https://example.com/start", { browser: "firefox" });
+      expect(opened).toEqual({ tabId: 42, url: "https://example.com/start" });
+
+      const snap = await deps.bridge.snapshot({ tabId: 42, browser: "firefox", includeText: true });
+      expect(snap).toMatchObject({ url: "https://example.com/start" });
+
+      const actRes = await deps.bridge.act([{ op: "click", ref: "e1" }], { tabId: 42, browser: "firefox", snapshotAfter: false });
+      expect(actRes).toMatchObject({ completedSteps: 1 });
+
+      const live = await deps.bridge.getLiveState?.(42, "firefox");
+      expect(live).toEqual({ seq: 5, snapshot: { url: "https://example.com/live", elements: [] } });
+
+      const sub = await deps.bridge.subscribeState?.({ tabId: 42, browser: "firefox" });
+      expect(sub?.current).toEqual({ seq: 5, snapshot: { url: "https://example.com/live", elements: [] } });
+      const next = await sub?.waitForNext({ tabId: 42, afterSeq: 5, timeoutMs: 500 });
+      expect(next).toEqual({ event: "page_state", seq: 6, snapshot: { url: "https://example.com/pushed", elements: [] } });
+      sub?.close();
+
+      await deps.bridge.handoff?.("Password field detected", { tabId: 42, browser: "firefox" });
+
+      return {
+        status: "done",
+        summary: "Adapter verified",
+        tabId: 42,
+        url: "https://example.com/pushed",
+        turns: 1,
+        stepsExecuted: 1,
+        elapsedMs: 10,
+        provider: "gemini",
+        model: "gemini-2.5-flash",
+        actions: [],
+      };
+    });
+
+    const srv = createMcpServer({
+      recipesDir: dirs.recipes,
+      run,
+      browser: adapterBrowser,
+      getLiveState,
+      subscribeState,
+      runGoalFn,
+    });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    const cli = new Client({ name: "adapter-test", version: "0.0.1" });
+    await Promise.all([srv.connect(st), cli.connect(ct)]);
+
+    try {
+      const res = await cli.callTool({
+        name: "browser_run_goal",
+        arguments: { goal: "Verify adapter", browser: "firefox" },
+      });
+      expect(res.isError).toBeFalsy();
+      expect(capturedBridge).toBeDefined();
+      expect(getLiveState).toHaveBeenCalledWith(42, "firefox");
+      expect(subscribeState).toHaveBeenCalledWith({ tabId: 42, browser: "firefox" });
+      expect(closeSub).toHaveBeenCalledTimes(1);
+      expect(calls).toEqual([
+        { command: { action: "open", url: "https://example.com/start" }, options: { browser: "firefox" } },
+        { command: { action: "snapshot", tabId: 42, includeText: true }, options: { browser: "firefox" } },
+        { command: { action: "act", tabId: 42, actions: [{ op: "click", ref: "e1" }], snapshotAfter: false }, options: { browser: "firefox" } },
+        { command: { action: "wait_for_human", tabId: 42, reason: "Password field detected", mode: "notify" }, options: { browser: "firefox" } },
+      ]);
     } finally {
       await cli.close();
       await srv.close();

@@ -5,7 +5,9 @@ import {
   BrowserCommandSchema,
   LIVE_TOOL_NAMES,
   RecipeSchema,
+  RunGoalInputSchema,
   fillTemplate,
+  httpUrlProblem,
   isHostInDomain,
   navigationUrlProblem,
   recipeArgsSchema,
@@ -15,9 +17,22 @@ import {
   type Param,
   type Recipe,
   type RunResponse,
+  type StateStreamEvent,
   type Step,
 } from "@tabpilot/shared";
-import type { BrowserSummary, RouteOptions } from "./bridge-client.js";
+import {
+  redactSecrets,
+  runGoal,
+  type BrainBridge,
+  type LiveStateSnapshot,
+  type StateSubscription as BrainStateSubscription,
+} from "./brain/index.js";
+import type {
+  BrowserSummary,
+  LiveStateQueryResult,
+  RouteOptions,
+  StateSubscription as BridgeStateSubscription,
+} from "./bridge-client.js";
 import { loadConfig } from "./config.js";
 import {
   RecipeLoadError,
@@ -39,6 +54,16 @@ export interface McpOptions {
   browser?: (command: BrowserCommand, options?: RouteOptions) => Promise<RunResponse>;
   /** Lists all currently connected browsers (most recently active first). */
   listBrowsers?: () => Promise<BrowserSummary[]>;
+  /** Queries the host's in-RAM cached live page state (zero extension round-trip). */
+  getLiveState?: (tabId?: number, selector?: string) => Promise<LiveStateQueryResult>;
+  /** Subscribes to reactive live page state push events from the host. */
+  subscribeState?: (options?: {
+    tabId?: number;
+    browser?: string;
+    onEvent?: (event: StateStreamEvent) => void;
+  }) => Promise<BridgeStateSubscription>;
+  /** Optional Brain goal runner override (defaults to `runGoal`) for deterministic tests. */
+  runGoalFn?: typeof runGoal;
   /** Clock override for deterministic polling detection in tests. */
   now?: () => number;
   warn?: (message: string) => void;
@@ -345,6 +370,60 @@ const LIVE_BROWSER_TOOLS: readonly Tool[] = [
     },
     annotations: { title: "browser_save_recipe", readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   },
+  {
+    name: "browser_run_goal" satisfies LiveToolName,
+    description:
+      'Run a multi-step browser goal autonomously in real time using TabPilot\'s local streaming Brain over live DOM push state (eliminating turn-by-turn MCP latency). Streams compact DSL actions as the model generates them and stops automatically with status: "handoff_required" on passwords, 2FA/OTP/CAPTCHA challenges, or irreversible payment/purchase/account-deletion actions. Requires a Brain LLM API key in the environment (GEMINI_API_KEY, OPENAI_API_KEY, or ANTHROPIC_API_KEY).',
+    inputSchema: {
+      type: "object",
+      properties: {
+        goal: {
+          type: "string",
+          minLength: 1,
+          maxLength: 4000,
+          description: "Natural-language goal for the local streaming Brain to complete in the browser.",
+        },
+        url: {
+          type: "string",
+          minLength: 1,
+          maxLength: 2048,
+          description: "Optional starting http(s) URL to open in Agent Space before running the goal.",
+        },
+        tabId: {
+          type: "integer",
+          minimum: 0,
+          description: "Optional owned Agent Space tab ID to operate on.",
+        },
+        ...BROWSER_SELECTOR_PROPERTY,
+        maxTurns: {
+          type: "integer",
+          minimum: 1,
+          maximum: 40,
+          description: "Maximum Brain turns (1-40, default 12).",
+        },
+        maxSeconds: {
+          type: "integer",
+          minimum: 5,
+          maximum: 300,
+          description: "Maximum wall-clock seconds before timeout (5-300, default 120).",
+        },
+        provider: {
+          type: "string",
+          enum: ["gemini", "openai", "anthropic"],
+          description: "Optional Brain LLM provider override (defaults to TABPILOT_BRAIN_PROVIDER or first configured API key).",
+        },
+        model: {
+          type: "string",
+          minLength: 1,
+          maxLength: 128,
+          description: "Optional Brain model override (defaults to TABPILOT_BRAIN_MODEL or provider default).",
+        },
+      },
+      required: ["goal"],
+      additionalProperties: false,
+    },
+    annotations: { title: "browser_run_goal", readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+  },
 ];
 
 /** JSON Schema for a param; every v0 param is required. */
@@ -584,7 +663,121 @@ async function matchingRecipesForUrl(
     }));
 }
 
-export function createMcpServer({ recipesDir, configPath, run, browser, listBrowsers, now = () => Date.now(), warn }: McpOptions): Server {
+function createBrainBridge(
+  browser: NonNullable<McpOptions["browser"]>,
+  getLiveState?: McpOptions["getLiveState"],
+  subscribeState?: McpOptions["subscribeState"],
+): BrainBridge {
+  return {
+    async open(url, options) {
+      const response = await browser(
+        { action: "open", url },
+        options?.browser ? { browser: options.browser } : undefined,
+      );
+      if (!response.ok) {
+        throw new Error(`${response.error.code}: ${response.error.message}`);
+      }
+      const res =
+        response.result && typeof response.result === "object" && !Array.isArray(response.result)
+          ? (response.result as Record<string, unknown>)
+          : {};
+      if (typeof res.tabId !== "number") {
+        throw new Error("browser_open did not return a tabId");
+      }
+      return {
+        tabId: res.tabId,
+        url: typeof res.url === "string" && res.url ? res.url : url,
+      };
+    },
+    async snapshot(options) {
+      const command: BrowserCommand = {
+        action: "snapshot",
+        ...(options?.tabId !== undefined && options.tabId > 0 ? { tabId: options.tabId } : {}),
+        ...(options?.includeText !== undefined ? { includeText: options.includeText } : {}),
+      };
+      const response = await browser(command, options?.browser ? { browser: options.browser } : undefined);
+      if (!response.ok) {
+        throw new Error(`${response.error.code}: ${response.error.message}`);
+      }
+      return (
+        response.result && typeof response.result === "object" && !Array.isArray(response.result)
+          ? response.result
+          : {}
+      ) as Record<string, unknown>;
+    },
+    async act(actions, options) {
+      const command: BrowserCommand = {
+        action: "act",
+        actions,
+        ...(options?.tabId !== undefined && options.tabId > 0 ? { tabId: options.tabId } : {}),
+        ...(options?.snapshotAfter !== undefined ? { snapshotAfter: options.snapshotAfter } : {}),
+      };
+      const response = await browser(command, options?.browser ? { browser: options.browser } : undefined);
+      if (!response.ok) {
+        return { ok: false, error: `${response.error.code}: ${response.error.message}` };
+      }
+      return (
+        response.result && typeof response.result === "object" && !Array.isArray(response.result)
+          ? response.result
+          : {}
+      ) as Record<string, unknown>;
+    },
+    ...(getLiveState
+      ? {
+          async getLiveState(tabId?: number, browserName?: string): Promise<LiveStateSnapshot | null> {
+            const state = await getLiveState(tabId, browserName);
+            if (!state.entry) return null;
+            return { snapshot: state.entry.snapshot, seq: state.entry.seq };
+          },
+        }
+      : {}),
+    ...(subscribeState
+      ? {
+          async subscribeState(options?: { tabId?: number; browser?: string }): Promise<BrainStateSubscription> {
+            const sub = await subscribeState({
+              ...(options?.tabId !== undefined ? { tabId: options.tabId } : {}),
+              ...(options?.browser ? { browser: options.browser } : {}),
+            });
+            return {
+              get current() {
+                return sub.current ? { snapshot: sub.current.snapshot, seq: sub.current.seq } : null;
+              },
+              waitForNext: async (waitOpts) => {
+                const ev = await sub.waitForNext(waitOpts);
+                if (!ev) return null;
+                if (ev.event === "page_closed") return { event: "page_closed" };
+                return { event: "page_state", snapshot: ev.snapshot, seq: ev.seq };
+              },
+              close: () => sub.close(),
+            };
+          },
+        }
+      : {}),
+    async handoff(reason, options) {
+      const safeReason = (reason.trim() || "Human handoff required").slice(0, 300);
+      const command: BrowserCommand = {
+        action: "wait_for_human",
+        reason: safeReason,
+        mode: "notify",
+        ...(options?.tabId !== undefined && options.tabId > 0 ? { tabId: options.tabId } : {}),
+      };
+      await browser(command, options?.browser ? { browser: options.browser } : undefined).catch(() => {});
+    },
+  };
+}
+
+export function createMcpServer({
+  recipesDir,
+  configPath,
+  run,
+  browser,
+  listBrowsers,
+  getLiveState,
+  subscribeState,
+  runGoalFn = runGoal,
+  now = () => Date.now(),
+  warn,
+}: McpOptions): Server {
   const resolvedConfigPath = configPath ?? path.join(path.dirname(recipesDir), "config.json");
   const pollTracker = createPollTracker(now);
   const server = new Server(
@@ -625,6 +818,52 @@ export function createMcpServer({ recipesDir, configPath, run, browser, listBrow
       }
       const browsers = listBrowsers ? await listBrowsers() : [];
       return { content: [{ type: "text", text: JSON.stringify({ browsers }) }] };
+    }
+
+    if (browser && request.params.name === "browser_run_goal") {
+      const rawArgs = request.params.arguments ?? {};
+      if (typeof rawArgs !== "object" || rawArgs === null || Array.isArray(rawArgs)) {
+        return errorResult("invalid_request", "invalid arguments: expected an object");
+      }
+      const parsed = RunGoalInputSchema.safeParse(rawArgs);
+      if (!parsed.success) {
+        const details = parsed.error.issues
+          .map((i) => {
+            const where = i.path.join(".") || (i.code === "unrecognized_keys" ? i.keys.join(", ") : "(arguments)");
+            return `${where}: ${i.message}`;
+          })
+          .join("; ");
+        return errorResult("invalid_request", `invalid arguments: ${details}`);
+      }
+      if (parsed.data.url !== undefined) {
+        const problem = httpUrlProblem(parsed.data.url);
+        if (problem) {
+          return errorResult("invalid_request", `invalid arguments: url: ${problem}`);
+        }
+      }
+      const browserKey = parsed.data.browser?.toLowerCase() ?? "__default__";
+      pollTracker.resetBrowser(browserKey);
+
+      const brainBridge = createBrainBridge(browser, getLiveState, subscribeState);
+      try {
+        const result = await runGoalFn(parsed.data, { bridge: brainBridge });
+        if (result.status === "error") {
+          const safeResult = {
+            ...result,
+            summary: redactSecrets(result.summary),
+            ...(result.reason !== undefined ? { reason: redactSecrets(result.reason) } : {}),
+          };
+          return {
+            isError: true,
+            content: [{ type: "text", text: JSON.stringify(safeResult) }],
+          };
+        }
+        return {
+          content: [{ type: "text", text: JSON.stringify(result) }],
+        };
+      } catch (error) {
+        return errorResult("internal", redactSecrets(error instanceof Error ? error.message : String(error)));
+      }
     }
 
     if (browser && request.params.name === "browser_save_recipe") {
@@ -880,7 +1119,7 @@ export function createMcpServer({ recipesDir, configPath, run, browser, listBrow
     }
     return formatBridgeError(response);
     } catch (error) {
-      return errorResult("internal", error instanceof Error ? error.message : String(error));
+      return errorResult("internal", redactSecrets(error instanceof Error ? error.message : String(error)));
     }
   });
 

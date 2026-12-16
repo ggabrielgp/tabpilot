@@ -256,6 +256,28 @@ Add `tabpilot` as a `stdio` MCP server in **Claude Code**, **Cursor**, **Claude 
 | `browser_wait_for_human` | Raise the browser window and switch the aura/badge to amber for login, 2FA, CAPTCHA, or confirmation | `reason`, `mode?` (`"notify"` \| `"block"`), `tabId?`, `timeoutMs?` |
 | `browser_get_trace` | Retrieve recorded multi-locator steps and `hasSelections` from an Agent Space tab | `tabId?` |
 | `browser_save_recipe` | Validate and save a parameterized JIT workflow (`read-only` or `side-effects`), enforcing LRU & emitting `tools/list_changed` | `recipe` |
+| `browser_run_goal` | Run a multi-step browser goal autonomously in real time via the local streaming Brain over live DOM push state (eliminating turn-by-turn MCP latency) | `goal`, `url?`, `tabId?`, `browser?`, `maxTurns?`, `maxSeconds?`, `provider?`, `model?` |
+
+### Real-Time DOM Push & Local Streaming Brain (`browser_run_goal`)
+
+For multi-step tasks where turn-by-turn MCP round-trips feel slow, owned Agent Space tabs continuously push structural DOM updates (guarded by an owned-tab-only `ChangeGate` and debounce) into the native host's in-RAM live state store. Calling `browser_run_goal` runs TabPilot's local streaming Brain directly over that live push stream: it streams compact single-line DSL actions as the model generates tokens, dispatches them sequentially while the model continues streaming, and waits reactively on push events between turns instead of polling.
+
+**Provider configuration (environment variables only — never stored in config files, never echoed in logs or errors):**
+
+| Environment variable | Purpose |
+|----------------------|---------|
+| `GEMINI_API_KEY` | Google Gemini API key (default model: `gemini-2.5-flash`, sent via `x-goog-api-key` header) |
+| `OPENAI_API_KEY` | OpenAI-compatible API key (default model: `gpt-4o-mini`, sent via `Authorization: Bearer` header) |
+| `ANTHROPIC_API_KEY` | Anthropic API key (default model: `claude-3-5-haiku-latest`, sent via `x-api-key` header) |
+| `TABPILOT_BRAIN_PROVIDER` | Optional explicit provider (`gemini`, `openai`, or `anthropic`; auto-detected from the first configured API key when omitted) |
+| `TABPILOT_BRAIN_MODEL` | Optional model override for the selected provider |
+| `TABPILOT_BRAIN_BASE_URL` | Optional `http(s)` base URL for OpenAI-compatible endpoints (e.g., OpenRouter, Ollama, LM Studio) |
+
+**Mechanical safety gate (always enforced in code before every turn and every action):**
+- **Passwords & payment fields:** Refuses filling password, PIN, CVV/CVC, or card inputs and stops immediately with `status: "handoff_required"`.
+- **2FA / OTP / CAPTCHA:** Detects verification and anti-bot challenges on the live page before calling the model and pauses with `handoff_required`.
+- **Irreversible payments & account deletions:** Blocks clicking or submitting checkout/payment/account-deletion buttons (EN & ES) and raises the browser handoff alert with `handoff_required`.
+- **URL & prompt-injection boundaries:** Enforces `http(s)`-only navigation and wraps all page content in `<<<UNTRUSTED PAGE DATA>>>` fences.
 
 ### Snapshots: compact, stable refs, diffs by default
 

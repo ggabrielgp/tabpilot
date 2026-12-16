@@ -39,6 +39,16 @@ const server = createMcpServer({
     if (!resolved.ok) return [];
     return bridgeFor(resolved.path).listBrowsers();
   },
+  getLiveState: async (tabId, selector) => {
+    const resolved = resolveRunDir();
+    if (!resolved.ok) return { entry: null, tabs: [] };
+    return bridgeFor(resolved.path).getLiveState(tabId, selector);
+  },
+  subscribeState: async (options) => {
+    const resolved = resolveRunDir();
+    if (!resolved.ok) throw new Error(resolved.message);
+    return bridgeFor(resolved.path).subscribeState(options);
+  },
   run: async (name, args, options) => {
     const resolved = resolveRunDir();
     if (!resolved.ok) return { id: "?", ok: false, error: { code: "bridge_unavailable", message: resolved.message } };
