@@ -48,6 +48,8 @@ export const BridgeErrorCodeSchema = z.enum([
   "permission_required",
   "domain_mismatch",
   "tab_not_owned",
+  "tab_lost",
+  "screenshot_failed",
   "handoff_required",
   "paused_by_user",
   "step_failed",

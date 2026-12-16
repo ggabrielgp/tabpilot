@@ -140,6 +140,9 @@ export default defineContentScript({
         case "check_pending_prompt":
           if (!permissionBridge) return Promise.resolve({ pending: null });
           return permissionBridge.getPending().then((pending) => ({ pending }));
+
+        case "wait_for_paint":
+          return actor.waitForPaint(msg.quietMs, msg.timeoutMs);
       }
     });
   },

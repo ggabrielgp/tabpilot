@@ -145,6 +145,8 @@ export interface LiveActor {
   isPaused(): boolean;
   waitForHuman(reason: string, timeoutMs?: number): Promise<HumanWaitResult>;
   resumeHuman(): void;
+  /** Waits until DOM is quiet for quietMs and two animation frames paint, or until timeoutMs expires (S6). */
+  waitForPaint(quietMs: number, timeoutMs: number): Promise<{ ok: true; painted: boolean }>;
   runBatch(actions: LiveActionInput[], options?: RunBatchOptions): Promise<BatchResult>;
   destroy(): void;
 }
@@ -715,6 +717,97 @@ export function createLiveActor(doc: Document, options: LiveActorOptions = {}): 
     resumeHuman(): void {
       bannerHandoffActive = false;
       overlay.resumeHandoff();
+    },
+
+    waitForPaint(quietMs: number, timeoutMs: number): Promise<{ ok: true; painted: boolean }> {
+      const clampedTimeout = Math.max(1, Math.min(timeoutMs, 10_000));
+      const clampedQuiet = Math.max(0, Math.min(quietMs, clampedTimeout));
+      const root = doc.body ?? doc.documentElement;
+      const ObserverCtor = doc.defaultView?.MutationObserver ?? globalThis.MutationObserver;
+      const raf =
+        doc.defaultView?.requestAnimationFrame?.bind(doc.defaultView) ??
+        (typeof globalThis.requestAnimationFrame === "function"
+          ? globalThis.requestAnimationFrame.bind(globalThis)
+          : (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 16) as unknown as number);
+      const cancelRaf =
+        doc.defaultView?.cancelAnimationFrame?.bind(doc.defaultView) ??
+        (typeof globalThis.cancelAnimationFrame === "function"
+          ? globalThis.cancelAnimationFrame.bind(globalThis)
+          : (id: number) => clearTimeout(id as unknown as ReturnType<typeof setTimeout>));
+
+      return new Promise((resolve) => {
+        let done = false;
+        let quietTimer: ReturnType<typeof setTimeout> | null = null;
+        let maxTimer: ReturnType<typeof setTimeout> | null = null;
+        let raf1: number | null = null;
+        let raf2: number | null = null;
+        let observer: MutationObserver | null = null;
+
+        const cancelFrames = () => {
+          if (raf1 !== null) {
+            cancelRaf(raf1);
+            raf1 = null;
+          }
+          if (raf2 !== null) {
+            cancelRaf(raf2);
+            raf2 = null;
+          }
+        };
+
+        const finish = (painted: boolean) => {
+          if (done) return;
+          done = true;
+          observer?.disconnect();
+          observer = null;
+          if (quietTimer !== null) {
+            clearTimeout(quietTimer);
+            quietTimer = null;
+          }
+          if (maxTimer !== null) {
+            clearTimeout(maxTimer);
+            maxTimer = null;
+          }
+          cancelFrames();
+          resolve({ ok: true, painted });
+        };
+
+        const scheduleFrames = () => {
+          if (done) return;
+          cancelFrames();
+          raf1 = raf(() => {
+            raf1 = null;
+            if (done) return;
+            raf2 = raf(() => {
+              raf2 = null;
+              finish(true);
+            });
+          });
+        };
+
+        const resetQuiet = () => {
+          if (done) return;
+          cancelFrames();
+          if (quietTimer !== null) clearTimeout(quietTimer);
+          quietTimer = setTimeout(() => {
+            quietTimer = null;
+            scheduleFrames();
+          }, clampedQuiet);
+        };
+
+        maxTimer = setTimeout(() => finish(false), clampedTimeout);
+
+        if (root && typeof ObserverCtor === "function") {
+          observer = new ObserverCtor((records) => {
+            if (done) return;
+            if (records.some(isNonOverlayMutation)) {
+              resetQuiet();
+            }
+          });
+          observer.observe(root, { childList: true, subtree: true, characterData: true, attributes: true });
+        }
+
+        resetQuiet();
+      });
     },
 
     async waitForHuman(reason: string, timeoutMs?: number): Promise<HumanWaitResult> {

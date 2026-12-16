@@ -208,6 +208,7 @@ export const LiveProgressMessageSchema = z.strictObject({
 });
 
 export const LIVE_TOOL_NAMES = [
+  "browser_browsers",
   "browser_open",
   "browser_tabs",
   "browser_close",

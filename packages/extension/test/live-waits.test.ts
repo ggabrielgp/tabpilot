@@ -403,3 +403,40 @@ describe("S9: select-like controls show the chosen option as value", () => {
     expect(el.options).toEqual(["Normal", "Express"]);
   });
 });
+
+describe("waitForPaint (T2/T4 screenshot paint barrier)", () => {
+  it("resolves { ok: true, painted: true } once DOM is quiet and two animation frames pass", async () => {
+    const dom = new JSDOM("<!doctype html><html><body><div id='app'>Step 1</div></body></html>", {
+      url: "https://example.test/",
+    });
+    const actor = createLiveActor(dom.window.document, { animationMs: 0 });
+    try {
+      const pending = actor.waitForPaint(30, 500);
+      setTimeout(() => {
+        dom.window.document.getElementById("app")!.textContent = "Step 2";
+      }, 10);
+      const res = await pending;
+      expect(res).toEqual({ ok: true, painted: true });
+    } finally {
+      actor.destroy();
+    }
+  });
+
+  it("resolves { ok: true, painted: false } when DOM keeps changing until timeoutMs", async () => {
+    const dom = new JSDOM("<!doctype html><html><body><div id='app'>0</div></body></html>", {
+      url: "https://example.test/",
+    });
+    const actor = createLiveActor(dom.window.document, { animationMs: 0 });
+    let tick = 0;
+    const interval = setInterval(() => {
+      dom.window.document.getElementById("app")!.textContent = String(++tick);
+    }, 10);
+    try {
+      const res = await actor.waitForPaint(60, 120);
+      expect(res).toEqual({ ok: true, painted: false });
+    } finally {
+      clearInterval(interval);
+      actor.destroy();
+    }
+  });
+});

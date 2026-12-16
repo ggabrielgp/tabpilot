@@ -146,7 +146,7 @@ describe("bridge protocol", () => {
       }).success,
     ).toBe(false);
 
-    for (const code of ["handoff_required", "paused_by_user", "tab_not_owned"] as const) {
+    for (const code of ["handoff_required", "paused_by_user", "tab_not_owned", "tab_lost", "screenshot_failed"] as const) {
       expect(RunResponseSchema.parse({ id: "b1", ok: false, error: { code, message: "msg" } })).toEqual({
         id: "b1",
         ok: false,

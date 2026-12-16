@@ -9,6 +9,7 @@ import {
   isHostInDomain,
   navigationUrlProblem,
   recipeArgsSchema,
+  type BridgeError,
   type BrowserCommand,
   type LiveToolName,
   type Param,
@@ -16,6 +17,7 @@ import {
   type RunResponse,
   type Step,
 } from "@tabpilot/shared";
+import type { BrowserSummary, RouteOptions } from "./bridge-client.js";
 import { loadConfig } from "./config.js";
 import {
   RecipeLoadError,
@@ -32,9 +34,13 @@ export interface McpOptions {
   /** Optional path to user config JSON; defaults to `<dirname(recipesDir)>/config.json`. */
   configPath?: string;
   /** Runs a recipe in the browser (the bridge client in production). */
-  run: (name: string, args: Record<string, unknown>) => Promise<RunResponse>;
+  run: (name: string, args: Record<string, unknown>, options?: RouteOptions) => Promise<RunResponse>;
   /** Runs a live browser command in the Agent Space. Exposes built-in browser_* tools when provided. */
-  browser?: (command: BrowserCommand) => Promise<RunResponse>;
+  browser?: (command: BrowserCommand, options?: RouteOptions) => Promise<RunResponse>;
+  /** Lists all currently connected browsers (most recently active first). */
+  listBrowsers?: () => Promise<BrowserSummary[]>;
+  /** Clock override for deterministic polling detection in tests. */
+  now?: () => number;
   warn?: (message: string) => void;
 }
 
@@ -76,6 +82,15 @@ const TARGET_JSON_SCHEMA = {
   additionalProperties: false,
 };
 
+const BROWSER_SELECTOR_PROPERTY = {
+  browser: {
+    type: "string",
+    minLength: 1,
+    description:
+      'Optional target browser: a host id from browser_browsers or a browser name ("chrome", "edge", "firefox", ...). Defaults to the most recently active connected browser.',
+  },
+} as const;
+
 const LIVE_ACTION_JSON_SCHEMA = {
   type: "object",
   properties: {
@@ -87,8 +102,27 @@ const LIVE_ACTION_JSON_SCHEMA = {
     key: { type: "string", minLength: 1, maxLength: 32, description: "Keyboard key name (for press)." },
     direction: { type: "string", enum: ["up", "down", "top", "bottom"], description: "Scroll direction (for scroll)." },
     amount: { type: "integer", minimum: 1, maximum: 10_000, description: "Scroll pixel distance (for scroll)." },
-    text: { type: "string", minLength: 1, maxLength: 200, description: "Visible text to wait for (for waitFor)." },
-    timeoutMs: { type: "integer", minimum: 1, maximum: 30_000, description: "Timeout in milliseconds (for waitFor)." },
+    text: {
+      type: "string",
+      minLength: 1,
+      maxLength: 200,
+      description: "Visible text to wait for across the whole page, not just the capped snapshot text (for waitFor).",
+    },
+    gone: {
+      type: "boolean",
+      description: "When true, wait for the ref, target, or text to disappear instead of appear (for waitFor).",
+    },
+    settled: {
+      type: "boolean",
+      enum: [true],
+      description: "Wait until the page finishes loading and the DOM is quiet (for waitFor; use alone without ref, target, text, or gone).",
+    },
+    timeoutMs: {
+      type: "integer",
+      minimum: 1,
+      maximum: 30_000,
+      description: "Timeout in milliseconds for waitFor (default 5000 ms, or 10000 ms for settled; max 30000 ms).",
+    },
   },
   required: ["op"],
   additionalProperties: false,
@@ -122,11 +156,23 @@ const LIVE_SERVER_INSTRUCTIONS = [
   "4. Self-heal on failure: if a learned workflow fails because the site changed, fall back to live browser_* tools to finish the task, then overwrite the same auto workflow name via browser_save_recipe to self-heal it.",
   "5. Whenever you need a user decision, login, 2FA, CAPTCHA, form details, or final checkout/payment confirmation on a page, ALWAYS call browser_wait_for_human first so the browser badge visibly alerts the user in sync with your chat message.",
   "6. If browser_snapshot or browser_act returns handoff_required (for example, a password field or a native browser permission prompt such as geolocation or notifications), immediately inform the user in chat so they can respond in the browser before you retry.",
-  "7. Reading snapshots: browser_snapshot returns the full page (with a `revision`); browser_act returns by default a diff (`kind: \"diff\"`, `baseRevision`, `revision`, `added`, `removed`, `changed`) relative to the last snapshot you received for that tab, falling back to a full snapshot after navigation or large changes. Apply a diff to the snapshot you hold; element refs stay stable while the page document lives. Diffs do not repeat selectionFields (selects appear as elements). Snapshots are compact (interactive elements only, no bbox) unless you pass mode:\"full\", includeBbox or interactiveOnly:false.",
-  "8. Always release control when done: as soon as you finish the user's task (e.g., results are displayed or a form/cart is ready for human review or payment), ALWAYS call browser_release so the tab stays open for the user without overlay or agent control (or browser_close if the tab is no longer needed). Never leave an owned tab with an active or standby overlay after completing a task.",
+  "7. Reading snapshots & waiting: browser_snapshot returns the full page (with a `revision` and `loading: true` when the page is still loading or changing); browser_act returns by default a diff (`kind: \"diff\"`, `baseRevision`, `revision`, `added`, `removed`, `changed`, and `loading` when still loading) relative to the last snapshot you received for that tab, falling back to a full snapshot after navigation or large changes. Do NOT poll browser_snapshot in a loop to wait for content: use browser_act with waitFor ({ text, ref, target, gone: true, or settled: true }), which waits inside the page. Apply a diff to the snapshot you hold; element refs stay stable while the page document lives. Diffs do not repeat selectionFields (selects appear as elements). Snapshots are compact (interactive elements only, no bbox) unless you pass mode:\"full\", includeBbox or interactiveOnly:false.",
+  "8. Multiple browsers: several browsers can be connected at once. Call browser_browsers to list them and pass browser (host id or name like \"chrome\", \"edge\", \"firefox\") on any tool call to target a specific one; omitting browser uses the most recently active browser.",
+  "9. Always release control when done: as soon as you finish the user's task (e.g., results are displayed or a form/cart is ready for human review or payment), ALWAYS call browser_release so the tab stays open for the user without overlay or agent control (or browser_close if the tab is no longer needed). Never leave an owned tab with an active or standby overlay after completing a task.",
 ].join(" ");
 
 const LIVE_BROWSER_TOOLS: readonly Tool[] = [
+  {
+    name: "browser_browsers" satisfies LiveToolName,
+    description:
+      'List all browsers currently connected to TabPilot (most recently active first). Pass a browser id or name (e.g. "chrome", "edge", "firefox") as the optional browser parameter on any browser_* or recipe tool to target it.',
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+    annotations: { title: "browser_browsers", readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
   {
     name: "browser_open" satisfies LiveToolName,
     description:
@@ -134,6 +180,7 @@ const LIVE_BROWSER_TOOLS: readonly Tool[] = [
     inputSchema: {
       type: "object",
       properties: {
+        ...BROWSER_SELECTOR_PROPERTY,
         url: { type: "string", description: "Absolute http(s) URL to open." },
         newTab: { type: "boolean", description: "Open in a new Agent Space tab instead of reusing the current one." },
       },
@@ -147,7 +194,9 @@ const LIVE_BROWSER_TOOLS: readonly Tool[] = [
     description: "List tabs currently owned by the Agent Space.",
     inputSchema: {
       type: "object",
-      properties: {},
+      properties: {
+        ...BROWSER_SELECTOR_PROPERTY,
+      },
       additionalProperties: false,
     },
     annotations: { title: "browser_tabs", readOnlyHint: true, destructiveHint: false, openWorldHint: false },
@@ -159,6 +208,7 @@ const LIVE_BROWSER_TOOLS: readonly Tool[] = [
     inputSchema: {
       type: "object",
       properties: {
+        ...BROWSER_SELECTOR_PROPERTY,
         tabId: { type: "integer", minimum: 1, description: "Owned Agent Space tab ID to close." },
         force: {
           type: "boolean",
@@ -177,6 +227,7 @@ const LIVE_BROWSER_TOOLS: readonly Tool[] = [
     inputSchema: {
       type: "object",
       properties: {
+        ...BROWSER_SELECTOR_PROPERTY,
         tabId: {
           type: "integer",
           minimum: 1,
@@ -190,10 +241,11 @@ const LIVE_BROWSER_TOOLS: readonly Tool[] = [
   {
     name: "browser_snapshot" satisfies LiveToolName,
     description:
-      "Capture a prompt-injection-filtered FULL snapshot of the visible interactive elements (refs e1..eN, plus a `revision` number) in an Agent Space tab, with the visible page text. Compact by default: interactive elements only, no bbox, empty fields omitted; pass mode:\"full\" for headings, bbox and every field. It becomes the base for the diffs browser_act returns, so call it whenever you need the whole page again (for example after browser_act returned a diff you cannot follow).",
+      "Capture a prompt-injection-filtered FULL snapshot of the visible interactive elements (refs e1..eN, plus a `revision` number and `loading: true` while the page is still loading or changing) in an Agent Space tab, with the visible page text. Compact by default: interactive elements only, no bbox, empty fields omitted; pass mode:\"full\" for headings, bbox and every field. Do not poll browser_snapshot in a loop—use browser_act with waitFor instead. It becomes the base for the diffs browser_act returns, so call it whenever you need the whole page again (for example after browser_act returned a diff you cannot follow).",
     inputSchema: {
       type: "object",
       properties: {
+        ...BROWSER_SELECTOR_PROPERTY,
         tabId: { type: "integer", minimum: 1, description: "Target Agent Space tab ID (defaults to active Agent Space tab)." },
         ...SNAPSHOT_SHAPE_JSON_PROPERTIES,
       },
@@ -204,10 +256,11 @@ const LIVE_BROWSER_TOOLS: readonly Tool[] = [
   {
     name: "browser_act" satisfies LiveToolName,
     description:
-      "Execute a batch of 1-20 browser actions (goto, click, fill, select, press, scroll, waitFor) in an Agent Space tab. By default the reply carries a snapshot DIFF against the last snapshot you received for this tab (its `baseRevision`): `added` (full elements), `removed` (refs) and `changed` (ref + only the changed fields; null means the field is gone). Refs not mentioned are unchanged and still valid. If the page navigated, your base is unknown or stale, or the change is large, the reply is a full snapshot instead (no `kind`, has `elements`). A diff carries no page text; call browser_snapshot (or pass includeText:true) to read it. Use snapshotAfter:\"full\" to force a full snapshot, or false to skip the snapshot when you do not need it.",
+      "Execute a batch of 1-20 browser actions (goto, click, fill, select, press, scroll, waitFor) in an Agent Space tab. waitFor ({ text | ref | target, gone?, settled?, timeoutMs? }) runs inside the page instead of a polling loop: `text` searches all visible page text (uncapped), `gone: true` waits for it to disappear, `{ settled: true }` waits until the page is loaded and DOM-quiet (default 5 s, 10 s for settled, max 30 s). Snapshots and diffs include `loading: true` while the page is still loading or changing. By default the reply carries a snapshot DIFF against the last snapshot you received for this tab (its `baseRevision`): `added` (full elements), `removed` (refs) and `changed` (ref + only the changed fields; null means the field is gone). Refs not mentioned are unchanged and still valid. If the page navigated, your base is unknown or stale, or the change is large, the reply is a full snapshot instead (no `kind`, has `elements`). A diff carries no page text; call browser_snapshot (or pass includeText:true) to read it. Use snapshotAfter:\"full\" to force a full snapshot, or false to skip the snapshot when you do not need it.",
     inputSchema: {
       type: "object",
       properties: {
+        ...BROWSER_SELECTOR_PROPERTY,
         tabId: { type: "integer", minimum: 1, description: "Target Agent Space tab ID (defaults to active Agent Space tab)." },
         actions: { type: "array", items: LIVE_ACTION_JSON_SCHEMA, minItems: 1, maxItems: 20 },
         visual: { type: "boolean", description: "Show smooth cursor and status overlay while executing actions." },
@@ -229,6 +282,7 @@ const LIVE_BROWSER_TOOLS: readonly Tool[] = [
     inputSchema: {
       type: "object",
       properties: {
+        ...BROWSER_SELECTOR_PROPERTY,
         tabId: { type: "integer", minimum: 1, description: "Target Agent Space tab ID (defaults to active Agent Space tab)." },
         quality: { type: "integer", minimum: 20, maximum: 95, description: "JPEG quality (20-95)." },
       },
@@ -243,6 +297,7 @@ const LIVE_BROWSER_TOOLS: readonly Tool[] = [
     inputSchema: {
       type: "object",
       properties: {
+        ...BROWSER_SELECTOR_PROPERTY,
         tabId: { type: "integer", minimum: 1, description: "Target Agent Space tab ID (defaults to active Agent Space tab)." },
         reason: { type: "string", minLength: 1, maxLength: 300, description: "Short explanation shown to the user." },
         mode: {
@@ -265,6 +320,7 @@ const LIVE_BROWSER_TOOLS: readonly Tool[] = [
     inputSchema: {
       type: "object",
       properties: {
+        ...BROWSER_SELECTOR_PROPERTY,
         tabId: { type: "integer", minimum: 1, description: "Target Agent Space tab ID (defaults to active Agent Space tab)." },
       },
       additionalProperties: false,
@@ -303,12 +359,17 @@ export function toolFromRecipe(recipe: Recipe, liveMode = false): Tool {
     !readOnly && liveMode
       ? `${recipe.description} [Guided Agent Space playbook: before running (especially when repeating multiple times or when selection choices exist), ask the user whether to use the same/test data for all runs or customize each one differently and pick each selection individually. Always confirm with browser_wait_for_human before final submit/payment.]`
       : recipe.description;
+  const paramProperties = Object.fromEntries(Object.entries(recipe.params).map(([name, p]) => [name, paramJsonSchema(p)]));
+  const properties =
+    liveMode && !Object.hasOwn(recipe.params, "browser")
+      ? { ...paramProperties, ...BROWSER_SELECTOR_PROPERTY }
+      : paramProperties;
   return {
     name: recipe.name,
     description,
     inputSchema: {
       type: "object",
-      properties: Object.fromEntries(Object.entries(recipe.params).map(([name, p]) => [name, paramJsonSchema(p)])),
+      properties,
       required: Object.keys(recipe.params),
       additionalProperties: false,
     },
@@ -329,7 +390,7 @@ const SINGLE_PLACEHOLDER_RE = /^\{([A-Za-z_][A-Za-z0-9_]*)\}$/;
 function buildGuidedPlaybook(
   recipe: Recipe,
   args: Record<string, unknown>,
-): { ok: true; playbook: Record<string, unknown> } | { ok: false; error: string } {
+): { ok: true; playbook: Record<string, unknown> } | { ok: false; code: BridgeError["code"]; message: string } {
   const resolvedSteps: Step[] = [];
   const selectionFields: GuidedSelectionField[] = [];
   const seenParams = new Set<string>();
@@ -351,7 +412,7 @@ function buildGuidedPlaybook(
       const url = fillTemplate(step.url, args, { encode: true });
       const problem = navigationUrlProblem(url, recipe.domain);
       if (problem) {
-        return { ok: false, error: `domain_mismatch: step ${i} (goto) rejected: ${problem}` };
+        return { ok: false, code: "domain_mismatch", message: `step ${i} (goto) rejected: ${problem}` };
       }
       resolvedSteps.push({ op: "goto", url });
     } else if (step.op === "fill") {
@@ -393,12 +454,91 @@ function buildGuidedPlaybook(
   };
 }
 
-const errorResult = (text: string): CallToolResult => ({ isError: true, content: [{ type: "text", text }] });
+/** S4: Every error response is valid JSON with a machine-readable code and isError: true. */
+function errorResult(
+  code: BridgeError["code"],
+  message: string,
+  extra?: { step?: BridgeError["step"]; hint?: string },
+): CallToolResult {
+  const error: Record<string, unknown> = { code, message };
+  if (extra?.step) error.step = extra.step;
+  if (extra?.hint) error.hint = extra.hint;
+  return {
+    isError: true,
+    content: [{ type: "text", text: JSON.stringify({ ok: false, error }) }],
+  };
+}
 
-function formatBridgeError(response: Extract<RunResponse, { ok: false }>): CallToolResult {
+function formatBridgeError(response: Extract<RunResponse, { ok: false }>, hint?: string): CallToolResult {
   const { code, message, step } = response.error;
-  const where = step ? ` (step ${step.index}, ${step.op}, locators tried: ${JSON.stringify(step.locatorsTried)})` : "";
-  return errorResult(`${code}: ${message}${where}`);
+  return errorResult(code, message, { ...(step ? { step } : {}), ...(hint ? { hint } : {}) });
+}
+
+/** S8: Warn when an agent polls browser_snapshot repeatedly with no page changes. */
+const POLL_WINDOW_MS = 10_000;
+const POLL_WARN_THRESHOLD = 5;
+
+interface PollTracker {
+  recordSnapshot(browserKey: string, tabKey: string, snapshot: Record<string, unknown>): string | undefined;
+  resetBrowser(browserKey: string): void;
+}
+
+function createPollTracker(now: () => number): PollTracker {
+  const streaks = new Map<string, { fingerprint: string; timestamps: number[] }>();
+
+  return {
+    recordSnapshot(browserKey, tabKey, snapshot) {
+      const key = `${browserKey}:${tabKey}`;
+      const fingerprint = JSON.stringify({
+        url: snapshot.url,
+        title: snapshot.title,
+        text: snapshot.text,
+        elements: snapshot.elements,
+        selectionFields: snapshot.selectionFields,
+        loading: snapshot.loading,
+      });
+      const currentTime = now();
+      const cutoff = currentTime - POLL_WINDOW_MS;
+      const existing = streaks.get(key);
+      let timestamps: number[];
+      if (existing && existing.fingerprint === fingerprint) {
+        timestamps = existing.timestamps.filter((t) => t >= cutoff);
+        timestamps.push(currentTime);
+        existing.timestamps = timestamps;
+      } else {
+        timestamps = [currentTime];
+        streaks.set(key, { fingerprint, timestamps });
+      }
+      if (timestamps.length < POLL_WARN_THRESHOLD) return undefined;
+
+      const elapsedSec = Math.max(0.1, Number(((currentTime - timestamps[0]!) / 1000).toFixed(1)));
+      if (snapshot.loading === true) {
+        return `Excessive polling detected (${timestamps.length} unchanged browser_snapshot calls in ${elapsedSec}s). The page still reports loading: true; stop polling in a loop and use browser_act with waitFor { settled: true } (or waitFor { text/ref/target }) instead.`;
+      }
+      return `Excessive polling detected (${timestamps.length} unchanged browser_snapshot calls in ${elapsedSec}s). Stop polling in a loop and use browser_act with waitFor ({ text, ref, target, gone: true, or settled: true }) instead, or verify whether the expected content exists on this page.`;
+    },
+    resetBrowser(browserKey) {
+      const prefix = `${browserKey}:`;
+      for (const key of streaks.keys()) {
+        if (key.startsWith(prefix)) streaks.delete(key);
+      }
+    },
+  };
+}
+
+function extractBrowserSelector(
+  rawArgs: Record<string, unknown>,
+  allowSelector: boolean,
+): { ok: true; browser?: string; rest: Record<string, unknown> } | { ok: false; message: string } {
+  if (!allowSelector || !Object.hasOwn(rawArgs, "browser")) {
+    return { ok: true, rest: rawArgs };
+  }
+  const { browser: rawBrowser, ...rest } = rawArgs;
+  if (rawBrowser === undefined) return { ok: true, rest };
+  if (typeof rawBrowser !== "string" || rawBrowser.trim().length === 0) {
+    return { ok: false, message: "invalid arguments: browser: expected a non-empty string" };
+  }
+  return { ok: true, browser: rawBrowser.trim(), rest };
 }
 
 function formatScreenshotResult(result: unknown): CallToolResult {
@@ -444,8 +584,9 @@ async function matchingRecipesForUrl(
     }));
 }
 
-export function createMcpServer({ recipesDir, configPath, run, browser, warn }: McpOptions): Server {
+export function createMcpServer({ recipesDir, configPath, run, browser, listBrowsers, now = () => Date.now(), warn }: McpOptions): Server {
   const resolvedConfigPath = configPath ?? path.join(path.dirname(recipesDir), "config.json");
+  const pollTracker = createPollTracker(now);
   const server = new Server(
     { name: "tabpilot", version: "0.1.0" },
     {
@@ -472,28 +613,42 @@ export function createMcpServer({ recipesDir, configPath, run, browser, warn }: 
   });
 
   server.setRequestHandler(CallToolRequestSchema, async (request): Promise<CallToolResult> => {
+    try {
+    if (browser && request.params.name === "browser_browsers") {
+      const rawArgs = request.params.arguments ?? {};
+      if (typeof rawArgs !== "object" || rawArgs === null || Array.isArray(rawArgs)) {
+        return errorResult("invalid_request", "invalid arguments: expected an object");
+      }
+      const extraKeys = Object.keys(rawArgs);
+      if (extraKeys.length > 0) {
+        return errorResult("invalid_request", `invalid arguments: ${extraKeys.join(", ")}: Unrecognized key`);
+      }
+      const browsers = listBrowsers ? await listBrowsers() : [];
+      return { content: [{ type: "text", text: JSON.stringify({ browsers }) }] };
+    }
+
     if (browser && request.params.name === "browser_save_recipe") {
       const rawArgs = request.params.arguments ?? {};
       if (typeof rawArgs !== "object" || rawArgs === null || Array.isArray(rawArgs)) {
-        return errorResult("invalid arguments: expected an object");
+        return errorResult("invalid_request", "invalid arguments: expected an object");
       }
       const extraKeys = Object.keys(rawArgs).filter((k) => k !== "recipe");
       if (extraKeys.length > 0) {
-        return errorResult(`invalid arguments: ${extraKeys.join(", ")}: Unrecognized key`);
+        return errorResult("invalid_request", `invalid arguments: ${extraKeys.join(", ")}: Unrecognized key`);
       }
       if (!Object.hasOwn(rawArgs, "recipe")) {
-        return errorResult("invalid arguments: recipe: Required");
+        return errorResult("invalid_request", "invalid arguments: recipe: Required");
       }
       const rawRecipeInput = (rawArgs as { recipe: unknown }).recipe;
       if (typeof rawRecipeInput !== "object" || rawRecipeInput === null || Array.isArray(rawRecipeInput)) {
-        return errorResult("invalid_recipe: recipe must be an object");
+        return errorResult("invalid_recipe", "recipe must be an object");
       }
 
       // Validate optional caller meta shape while always forcing source: "auto" rules.
       const rawObj = rawRecipeInput as Record<string, unknown>;
       if (Object.hasOwn(rawObj, "meta") && rawObj.meta !== undefined) {
         if (typeof rawObj.meta !== "object" || rawObj.meta === null || Array.isArray(rawObj.meta)) {
-          return errorResult("invalid_recipe: meta: expected an object");
+          return errorResult("invalid_recipe", "meta: expected an object");
         }
       }
       const nowIso = new Date().toISOString();
@@ -511,10 +666,10 @@ export function createMcpServer({ recipesDir, configPath, run, browser, warn }: 
         const details = parsedRecipe.error.issues
           .map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`)
           .join("; ");
-        return errorResult(`invalid_recipe: ${details}`);
+        return errorResult("invalid_recipe", details);
       }
       if (BUILTIN_TOOL_SET.has(parsedRecipe.data.name)) {
-        return errorResult(`invalid_recipe: recipe name cannot shadow built-in tool "${parsedRecipe.data.name}"`);
+        return errorResult("invalid_recipe", `recipe name cannot shadow built-in tool "${parsedRecipe.data.name}"`);
       }
 
       const userConfig = await loadConfig(resolvedConfigPath).catch(() => ({ autoLearnRecipes: true }));
@@ -542,7 +697,8 @@ export function createMcpServer({ recipesDir, configPath, run, browser, warn }: 
       }
       if (existing !== null && existing.meta?.source !== "auto") {
         return errorResult(
-          `invalid_recipe: cannot overwrite manual recipe "${parsedRecipe.data.name}" via browser_save_recipe`,
+          "invalid_recipe",
+          `cannot overwrite manual recipe "${parsedRecipe.data.name}" via browser_save_recipe`,
         );
       }
       const repaired = existing !== null;
@@ -562,7 +718,7 @@ export function createMcpServer({ recipesDir, configPath, run, browser, warn }: 
       try {
         saved = await saveRecipe(toSave, recipesDir);
       } catch (error) {
-        if (error instanceof RecipeLoadError) return errorResult(`${error.code}: ${error.message}`);
+        if (error instanceof RecipeLoadError) return errorResult(error.code, error.message);
         throw error;
       }
       const { pruned } = await pruneAutoRecipes(recipesDir, { warn }).catch(() => ({ pruned: [] as string[] }));
@@ -590,13 +746,17 @@ export function createMcpServer({ recipesDir, configPath, run, browser, warn }: 
     const liveAction = browser ? LIVE_TOOL_ACTION.get(request.params.name) : undefined;
     if (browser && liveAction) {
       const rawArgs = request.params.arguments ?? {};
-      if (typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
-        return errorResult("invalid arguments: expected an object");
+      if (typeof rawArgs !== "object" || rawArgs === null || Array.isArray(rawArgs)) {
+        return errorResult("invalid_request", "invalid arguments: expected an object");
       }
       if (Object.hasOwn(rawArgs, "action")) {
-        return errorResult("invalid arguments: action: Unrecognized key");
+        return errorResult("invalid_request", "invalid arguments: action: Unrecognized key");
       }
-      const parsed = BrowserCommandSchema.safeParse({ ...rawArgs, action: liveAction });
+      const extracted = extractBrowserSelector(rawArgs as Record<string, unknown>, true);
+      if (!extracted.ok) {
+        return errorResult("invalid_request", extracted.message);
+      }
+      const parsed = BrowserCommandSchema.safeParse({ ...extracted.rest, action: liveAction });
       if (!parsed.success) {
         const details = parsed.error.issues
           .map((i) => {
@@ -604,16 +764,33 @@ export function createMcpServer({ recipesDir, configPath, run, browser, warn }: 
             return `${where}: ${i.message}`;
           })
           .join("; ");
-        return errorResult(`invalid arguments: ${details}`);
+        return errorResult("invalid_request", `invalid arguments: ${details}`);
       }
 
       const command: BrowserCommand =
         parsed.data.action === "wait_for_human" && parsed.data.mode === undefined
           ? { ...parsed.data, mode: "notify" }
           : parsed.data;
-      const response = await browser(command);
+      const browserKey = extracted.browser?.toLowerCase() ?? "__default__";
+      if (liveAction === "open" || liveAction === "act" || liveAction === "close" || liveAction === "release") {
+        pollTracker.resetBrowser(browserKey);
+      }
+      const response = extracted.browser ? await browser(command, { browser: extracted.browser }) : await browser(command);
       if (!response.ok) return formatBridgeError(response);
       if (liveAction === "screenshot") return formatScreenshotResult(response.result);
+      if (liveAction === "snapshot" && response.result && typeof response.result === "object" && !Array.isArray(response.result)) {
+        const snap = response.result as Record<string, unknown>;
+        const tabKey =
+          typeof snap.tabId === "number"
+            ? String(snap.tabId)
+            : "tabId" in command && typeof command.tabId === "number"
+              ? String(command.tabId)
+              : "active";
+        const warning = pollTracker.recordSnapshot(browserKey, tabKey, snap);
+        if (warning) {
+          return { content: [{ type: "text", text: JSON.stringify({ ...snap, warning }) }] };
+        }
+      }
       if (liveAction === "open" && response.result && typeof response.result === "object" && !Array.isArray(response.result)) {
         const openedUrl = (response.result as { url?: unknown }).url;
         const targetUrl = typeof openedUrl === "string" && openedUrl ? openedUrl : command.action === "open" ? command.url : "";
@@ -641,11 +818,23 @@ export function createMcpServer({ recipesDir, configPath, run, browser, warn }: 
     try {
       recipe = await loadRecipe(recipesDir, request.params.name);
     } catch (error) {
-      if (error instanceof RecipeLoadError) return errorResult(`${error.code}: ${error.message}`);
+      if (error instanceof RecipeLoadError) return errorResult(error.code, error.message);
       throw error;
     }
 
-    const args = recipeArgsSchema(recipe).safeParse(request.params.arguments ?? {});
+    const rawRecipeArgs = request.params.arguments ?? {};
+    if (typeof rawRecipeArgs !== "object" || rawRecipeArgs === null || Array.isArray(rawRecipeArgs)) {
+      return errorResult("invalid_request", "invalid arguments: expected an object");
+    }
+    const extracted = extractBrowserSelector(
+      rawRecipeArgs as Record<string, unknown>,
+      Boolean(browser) && !Object.hasOwn(recipe.params, "browser"),
+    );
+    if (!extracted.ok) {
+      return errorResult("invalid_request", extracted.message);
+    }
+
+    const args = recipeArgsSchema(recipe).safeParse(extracted.rest);
     if (!args.success) {
       const details = args.error.issues
         .map((i) => {
@@ -653,17 +842,19 @@ export function createMcpServer({ recipesDir, configPath, run, browser, warn }: 
           return `${where}: ${i.message}`;
         })
         .join("; ");
-      return errorResult(`invalid arguments: ${details}`);
+      return errorResult("invalid_request", `invalid arguments: ${details}`);
     }
 
     if (browser && recipe.effects === "side-effects") {
       const built = buildGuidedPlaybook(recipe, args.data);
-      if (!built.ok) return errorResult(built.error);
+      if (!built.ok) return errorResult(built.code, built.message);
       await recordRecipeSuccess(recipesDir, recipe.name).catch(() => {});
       return { content: [{ type: "text", text: JSON.stringify(built.playbook) }] };
     }
 
-    const response = await run(recipe.name, args.data);
+    const response = extracted.browser
+      ? await run(recipe.name, args.data, { browser: extracted.browser })
+      : await run(recipe.name, args.data);
     if (response.ok) {
       if (browser) {
         await recordRecipeSuccess(recipesDir, recipe.name).catch(() => {});
@@ -672,22 +863,25 @@ export function createMcpServer({ recipesDir, configPath, run, browser, warn }: 
     }
     if (browser && (response.error.code === "step_failed" || response.error.code === "domain_mismatch")) {
       const recorded = await recordRecipeFailure(recipesDir, recipe.name).catch(() => ({ pruned: false, failCount: 0 }));
-      const base = formatBridgeError(response);
-      const baseText = base.content.map((c) => (c.type === "text" ? c.text : "")).join("");
       if (recorded.pruned) {
         await server.sendToolListChanged().catch(() => {});
-        return errorResult(
-          `${baseText} — This auto-learned workflow was automatically pruned after repeated failures. Fall back to live browser_* tools to complete the task and save a repaired workflow via browser_save_recipe.`,
+        return formatBridgeError(
+          response,
+          "This auto-learned workflow was automatically pruned after repeated failures. Fall back to live browser_* tools to complete the task and save a repaired workflow via browser_save_recipe.",
         );
       }
       if (recipe.meta?.source === "auto") {
-        return errorResult(
-          `${baseText} — Fall back to live browser_* tools to complete the task, then overwrite "${recipe.name}" via browser_save_recipe to self-heal it.`,
+        return formatBridgeError(
+          response,
+          `Fall back to live browser_* tools to complete the task, then overwrite "${recipe.name}" via browser_save_recipe to self-heal it.`,
         );
       }
-      return errorResult(`${baseText} — Fall back to live browser_* tools to complete the task.`);
+      return formatBridgeError(response, "Fall back to live browser_* tools to complete the task.");
     }
     return formatBridgeError(response);
+    } catch (error) {
+      return errorResult("internal", error instanceof Error ? error.message : String(error));
+    }
   });
 
   return server;

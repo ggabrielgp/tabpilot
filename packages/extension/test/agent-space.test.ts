@@ -731,7 +731,7 @@ describe("createAgentSpace", () => {
         reason: "Please log in to Starken",
         mode: "notify",
         nextStep:
-          "Inform the user in chat what decision or input is needed. They can either click 'Continue agent' in Firefox or reply in chat; your next browser_snapshot or browser_act will resume automatically.",
+          "Inform the user in chat what decision or input is needed. They can either click 'Continue agent' in the browser or reply in chat; your next browser_snapshot or browser_act will resume automatically.",
       },
     });
     expect(space.getStatus()).toMatchObject({

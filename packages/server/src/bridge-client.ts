@@ -398,7 +398,8 @@ export class BridgeClient {
       tried.add(next.hostId);
       const result = await this.connectTo(next, epoch);
       if (result instanceof Connection) {
-        this.lastUsed.set(next.hostId, Date.now());
+        const maxActivity = entries.reduce((max, entry) => Math.max(max, this.activity(entry)), 0);
+        this.lastUsed.set(next.hostId, Math.max(Date.now(), maxActivity + 1));
         return result;
       }
       if (result.stale) {

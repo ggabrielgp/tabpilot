@@ -97,14 +97,17 @@ describe("tools/call", () => {
     expect(run).not.toHaveBeenCalled();
   });
 
-  it("reports an unknown tool without running anything", async () => {
+  it("reports an unknown tool as JSON without running anything", async () => {
     const result = await client.callTool({ name: "nope", arguments: {} });
     expect(result.isError).toBe(true);
-    expect(text(result)).toBe('recipe_not_found: no recipe named "nope"');
+    expect(JSON.parse(text(result))).toEqual({
+      ok: false,
+      error: { code: "recipe_not_found", message: 'no recipe named "nope"' },
+    });
     expect(run).not.toHaveBeenCalled();
   });
 
-  it("reports a bridge error with its code and the failing step", async () => {
+  it("reports a bridge error as JSON with its code and the failing step", async () => {
     run.mockResolvedValueOnce({
       id: "x",
       ok: false,
@@ -112,7 +115,14 @@ describe("tools/call", () => {
     });
     const result = await client.callTool({ name: "spike_echo", arguments: goodArgs });
     expect(result.isError).toBe(true);
-    expect(text(result)).toBe('step_failed: element not found (step 2, click, locators tried: [{"css":".go"}])');
+    expect(JSON.parse(text(result))).toEqual({
+      ok: false,
+      error: {
+        code: "step_failed",
+        message: "element not found",
+        step: { index: 2, op: "click", locatorsTried: [{ css: ".go" }] },
+      },
+    });
   });
 });
 
@@ -383,7 +393,10 @@ describe("live browser_* MCP tools", () => {
     });
     const res = await liveClient.callTool({ name: "browser_close", arguments: { tabId: 99 } });
     expect(res.isError).toBe(true);
-    expect(text(res)).toBe("tab_not_owned: tab 99 is not in Agent Space");
+    expect(JSON.parse(text(res))).toEqual({
+      ok: false,
+      error: { code: "tab_not_owned", message: "tab 99 is not in Agent Space" },
+    });
   });
 
   it("forwards browser_get_trace to the browser handler with optional tabId", async () => {
@@ -469,7 +482,10 @@ describe("live browser_* MCP tools", () => {
         arguments: { recipe: { ...echoRecipe, name: builtinName } },
       });
       expect(shadowRes.isError).toBe(true);
-      expect(text(shadowRes)).toContain("invalid_recipe: recipe name cannot shadow built-in tool");
+      expect(JSON.parse(text(shadowRes))).toMatchObject({
+        ok: false,
+        error: { code: "invalid_recipe", message: expect.stringContaining("recipe name cannot shadow built-in tool") },
+      });
       expect(text(shadowRes)).toContain(builtinName);
       await expect(stat(path.join(dirs.recipes, `${builtinName}.json`))).rejects.toMatchObject({ code: "ENOENT" });
     }
@@ -832,5 +848,129 @@ describe("live browser_* MCP tools", () => {
     });
     expect(selectPii.isError).toBe(true);
     expect(text(selectPii)).toContain("invalid_recipe");
+  });
+
+  it("S4: returns structured JSON with error code and isError for every failure type", async () => {
+    for (const code of ["step_failed", "tab_lost", "screenshot_failed", "timeout", "bridge_unavailable"] as const) {
+      browser.mockResolvedValueOnce({ id: `err-${code}`, ok: false, error: { code, message: `boom ${code}` } });
+      const res = await liveClient.callTool({ name: "browser_snapshot", arguments: {} });
+      expect(res.isError).toBe(true);
+      expect(JSON.parse(text(res))).toEqual({ ok: false, error: { code, message: `boom ${code}` } });
+    }
+
+    const badArgs = await liveClient.callTool({ name: "browser_open", arguments: { url: "file:///etc/passwd" } });
+    expect(badArgs.isError).toBe(true);
+    expect(JSON.parse(text(badArgs))).toMatchObject({
+      ok: false,
+      error: { code: "invalid_request", message: expect.stringContaining("invalid arguments") },
+    });
+  });
+
+  it("S8: warns on excessive unchanged browser_snapshot polling and resets on change or browser_act", async () => {
+    let clock = 10_000;
+    const pollBrowser = vi.fn(async (cmd: BrowserCommand): Promise<RunResponse> => {
+      if (cmd.action === "snapshot") {
+        return {
+          id: "snap",
+          ok: true,
+          result: { tabId: 1, revision: 1, url: "https://example.com", title: "Ex", text: "Hello", elements: [], loading: true },
+        };
+      }
+      return { id: "act", ok: true, result: { tabId: 1, completedSteps: 1 } };
+    });
+    const pollServer = createMcpServer({
+      recipesDir: dirs.recipes,
+      run,
+      browser: pollBrowser,
+      now: () => clock,
+    });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    const pollClient = new Client({ name: "poll-test", version: "0.0.1" });
+    await Promise.all([pollServer.connect(st), pollClient.connect(ct)]);
+
+    try {
+      for (let i = 0; i < 4; i++) {
+        clock += 100;
+        const r = await pollClient.callTool({ name: "browser_snapshot", arguments: {} });
+        const parsed = JSON.parse(text(r));
+        expect(parsed.loading).toBe(true);
+        expect(parsed.warning).toBeUndefined();
+      }
+      clock += 100;
+      const fifth = await pollClient.callTool({ name: "browser_snapshot", arguments: {} });
+      const fifthParsed = JSON.parse(text(fifth));
+      expect(fifthParsed.warning).toMatch(/polling/i);
+      expect(fifthParsed.warning).toMatch(/waitFor/i);
+
+      // An action resets the streak
+      clock += 100;
+      await pollClient.callTool({
+        name: "browser_act",
+        arguments: { actions: [{ op: "waitFor", settled: true }] },
+      });
+      clock += 100;
+      const afterAct = await pollClient.callTool({ name: "browser_snapshot", arguments: {} });
+      expect(JSON.parse(text(afterAct)).warning).toBeUndefined();
+
+      // Changing content also resets the streak
+      for (let i = 0; i < 3; i++) {
+        clock += 100;
+        await pollClient.callTool({ name: "browser_snapshot", arguments: {} });
+      }
+      pollBrowser.mockResolvedValueOnce({
+        id: "snap-changed",
+        ok: true,
+        result: { tabId: 1, revision: 9, url: "https://example.com", title: "Ex", text: "Changed!", elements: [] },
+      });
+      clock += 100;
+      const changed = await pollClient.callTool({ name: "browser_snapshot", arguments: {} });
+      expect(JSON.parse(text(changed)).warning).toBeUndefined();
+    } finally {
+      await pollClient.close();
+      await pollServer.close();
+    }
+  });
+
+  it("S3 & T1: exposes browser_browsers, forwards browser selector, and documents waitFor gone/settled", async () => {
+    const browsersList = [
+      { id: "aaaaaaaaaaaaaaaa", browser: { name: "chrome", version: "131" }, pid: 100, startedAt: 1, lastActiveAt: 20, isDefault: true },
+      { id: "bbbbbbbbbbbbbbbb", browser: { name: "edge", version: "131" }, pid: 200, startedAt: 1, lastActiveAt: 10, isDefault: false },
+    ];
+    const routedBrowser = vi.fn(async (): Promise<RunResponse> => ({ id: "r1", ok: true, result: { tabs: [] } }));
+    const routedRun = vi.fn(async (): Promise<RunResponse> => ({ id: "r2", ok: true, result: { ok: true } }));
+    const srv = createMcpServer({
+      recipesDir: dirs.recipes,
+      run: routedRun,
+      browser: routedBrowser,
+      listBrowsers: async () => browsersList,
+    });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    const cli = new Client({ name: "multi-test", version: "0.0.1" });
+    await Promise.all([srv.connect(st), cli.connect(ct)]);
+
+    try {
+      const { tools } = await cli.listTools();
+      const actTool = tools.find((t) => t.name === "browser_act");
+      const actionProps = ((actTool!.inputSchema.properties as Record<string, any>).actions.items.properties) as Record<string, unknown>;
+      expect(actionProps.gone).toBeDefined();
+      expect(actionProps.settled).toBeDefined();
+
+      const listed = await cli.callTool({ name: "browser_browsers", arguments: {} });
+      expect(listed.isError).toBeFalsy();
+      expect(JSON.parse(text(listed))).toEqual({ browsers: browsersList });
+
+      await cli.callTool({ name: "browser_tabs", arguments: { browser: "edge" } });
+      expect(routedBrowser).toHaveBeenCalledWith({ action: "tabs" }, { browser: "edge" });
+
+      await cli.callTool({ name: "spike_echo", arguments: { ...goodArgs, browser: "bbbbbbbbbbbbbbbb" } });
+      expect(routedRun).toHaveBeenCalledWith("spike_echo", goodArgs, { browser: "bbbbbbbbbbbbbbbb" });
+
+      const badBrowser = await cli.callTool({ name: "browser_tabs", arguments: { browser: "   " } });
+      expect(badBrowser.isError).toBe(true);
+      expect(JSON.parse(text(badBrowser))).toMatchObject({ ok: false, error: { code: "invalid_request" } });
+    } finally {
+      await cli.close();
+      await srv.close();
+    }
   });
 });

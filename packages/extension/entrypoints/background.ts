@@ -272,6 +272,10 @@ export default defineBackground(() => {
     agentSpace.onTabRemoved(tabId);
   });
 
+  browser.tabs.onReplaced?.addListener((addedTabId, removedTabId) => {
+    agentSpace.onTabReplaced(addedTabId, removedTabId);
+  });
+
   // Clicking the toolbar icon toggles the sidebar in Firefox (or opens sidePanel in Chromium).
   browser.action?.onClicked?.addListener((tab) => {
     const firefoxSidebar = (browser as unknown as { sidebarAction?: { toggle?: () => Promise<void> } }).sidebarAction;

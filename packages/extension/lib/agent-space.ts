@@ -838,7 +838,7 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
                 reason: command.reason,
                 mode: "notify",
                 nextStep:
-                  "Inform the user in chat what decision or input is needed. They can either click 'Continue agent' in Firefox or reply in chat; your next browser_snapshot or browser_act will resume automatically.",
+                  "Inform the user in chat what decision or input is needed. They can either click 'Continue agent' in the browser or reply in chat; your next browser_snapshot or browser_act will resume automatically.",
               },
             };
           } catch (err) {

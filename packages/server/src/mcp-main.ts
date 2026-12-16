@@ -1,5 +1,5 @@
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { BRIDGE_UNAVAILABLE_MESSAGE, BridgeClient } from "./bridge-client.js";
+import { BRIDGE_UNAVAILABLE_MESSAGE, BridgeClient, DEFAULT_TIMEOUT_MS } from "./bridge-client.js";
 import { createMcpServer } from "./mcp.js";
 import { recipesDir, runDir } from "./paths.js";
 
@@ -34,19 +34,34 @@ function bridgeFor(run: string): BridgeClient {
 const server = createMcpServer({
   recipesDir: recipesDir(),
   warn,
-  run: async (name, args) => {
+  listBrowsers: async () => {
     const resolved = resolveRunDir();
-    if (!resolved.ok) return { id: "?", ok: false, error: { code: "bridge_unavailable", message: resolved.message } };
-    return bridgeFor(resolved.path).runRecipe(name, args);
+    if (!resolved.ok) return [];
+    return bridgeFor(resolved.path).listBrowsers();
   },
-  browser: async (command) => {
+  run: async (name, args, options) => {
     const resolved = resolveRunDir();
     if (!resolved.ok) return { id: "?", ok: false, error: { code: "bridge_unavailable", message: resolved.message } };
-    const timeoutMs =
-      command.action === "wait_for_human"
-        ? Math.max((command.timeoutMs ?? 120_000) + 10_000, 130_000)
-        : undefined;
-    return bridgeFor(resolved.path).runBrowserCommand(command, timeoutMs ? { timeoutMs } : undefined);
+    return bridgeFor(resolved.path).runRecipe(name, args, options);
+  },
+  browser: async (command, options) => {
+    const resolved = resolveRunDir();
+    if (!resolved.ok) return { id: "?", ok: false, error: { code: "bridge_unavailable", message: resolved.message } };
+    let timeoutMs: number | undefined;
+    if (command.action === "wait_for_human") {
+      timeoutMs = Math.max((command.timeoutMs ?? 120_000) + 10_000, 130_000);
+    } else if (command.action === "act") {
+      const waitBudget = command.actions.reduce(
+        (sum, action) =>
+          action.op === "waitFor" ? sum + (action.timeoutMs ?? (action.settled ? 10_000 : 5_000)) : sum,
+        0,
+      );
+      if (waitBudget > 0) timeoutMs = Math.max(DEFAULT_TIMEOUT_MS, waitBudget + 30_000);
+    }
+    return bridgeFor(resolved.path).runBrowserCommand(command, {
+      ...(options?.browser ? { browser: options.browser } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    });
   },
 });
 
