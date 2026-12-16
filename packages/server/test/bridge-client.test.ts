@@ -836,3 +836,88 @@ describe.skipIf(!process.env.TABPILOT_BENCH)("round-trip latency, per-call conne
     }
   });
 });
+
+describe("live state & reactive subscriptions (BridgeClient)", () => {
+  it("queries cached live state via getLiveState without contacting the extension", async () => {
+    const ext = fakeExtension();
+    host = await startHost({ input: ext.input, output: ext.output, runDir: dirs.run, recipesDir: dirs.recipes, log: () => {} });
+    const client = new BridgeClient(dirs.run);
+    try {
+      expect(await client.getLiveState()).toEqual({ entry: null, tabs: [] });
+
+      ext.reply({
+        type: "page_state",
+        tabId: 12,
+        seq: 1,
+        timestamp: 5_000,
+        snapshot: { url: "https://example.com/live", elements: [] },
+      });
+      await tick(30);
+
+      const res = await client.getLiveState(12);
+      expect(res.entry).toMatchObject({
+        tabId: 12,
+        seq: 1,
+        timestamp: 5_000,
+        snapshot: { url: "https://example.com/live", elements: [] },
+      });
+      expect(res.tabs).toHaveLength(1);
+      expect(ext.received).toEqual([]);
+    } finally {
+      client.close();
+    }
+  });
+
+  it("subscribes to live state events and resolves waitForNext reactively without polling", async () => {
+    const ext = fakeExtension();
+    host = await startHost({ input: ext.input, output: ext.output, runDir: dirs.run, recipesDir: dirs.recipes, log: () => {} });
+    const client = new BridgeClient(dirs.run);
+    try {
+      ext.reply({
+        type: "page_state",
+        tabId: 5,
+        seq: 1,
+        timestamp: 1_000,
+        snapshot: { url: "https://step1.test" },
+      });
+      await tick(30);
+
+      const seen: Array<{ event: string; tabId: number }> = [];
+      const sub = await client.subscribeState({
+        tabId: 5,
+        onEvent: (event) => seen.push({ event: event.event, tabId: event.tabId }),
+      });
+      expect(sub.current).toMatchObject({ tabId: 5, seq: 1, snapshot: { url: "https://step1.test" } });
+
+      // Start waiting reactively before the push arrives
+      const nextPromise = sub.waitForNext({ tabId: 5, afterSeq: 1, timeoutMs: 2_000 });
+      setTimeout(() => {
+        ext.reply({
+          type: "page_state",
+          tabId: 5,
+          seq: 2,
+          timestamp: 2_000,
+          snapshot: { url: "https://step2.test" },
+        });
+      }, 25);
+
+      const nextEvent = await nextPromise;
+      expect(nextEvent).toEqual({
+        type: "state_event",
+        event: "page_state",
+        tabId: 5,
+        seq: 2,
+        timestamp: 2_000,
+        snapshot: { url: "https://step2.test" },
+      });
+      expect(seen).toEqual([{ event: "page_state", tabId: 5 }]);
+
+      // Timeout returns null when no newer event arrives
+      expect(await sub.waitForNext({ tabId: 5, afterSeq: 2, timeoutMs: 60 })).toBeNull();
+
+      sub.close();
+    } finally {
+      client.close();
+    }
+  });
+});

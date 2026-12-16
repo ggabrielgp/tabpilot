@@ -7,13 +7,16 @@ import {
   LineDecoder,
   MAX_BROWSER_TO_HOST_BYTES,
   RunResponseSchema,
+  StateStreamEventSchema,
   encodeLine,
   type BridgeError,
   type BrowserCommand,
   type BrowserInfo,
   type HostEntry,
   type RunResponse,
+  type StateStreamEvent,
 } from "@tabpilot/shared";
+import type { LivePageEntry } from "./live-state.js";
 import { UnsafeSocketDirError, checkPrivateDir, hostSocketPath, hostsDir, isTabPilotPipeName } from "./paths.js";
 import { openRegularFile } from "./recipes.js";
 
@@ -253,6 +256,19 @@ export interface BrowserSummary {
   isDefault: boolean;
 }
 
+/** Cached live page state returned by `BridgeClient.getLiveState()`. */
+export interface LiveStateQueryResult {
+  entry: LivePageEntry | null;
+  tabs: LivePageEntry[];
+}
+
+/** Reactive live-state subscription returned by `BridgeClient.subscribeState()`. */
+export interface StateSubscription {
+  current: LivePageEntry | null;
+  close(): void;
+  waitForNext(options?: { tabId?: number; afterSeq?: number; timeoutMs?: number }): Promise<StateStreamEvent | null>;
+}
+
 type ConnectResult = Connection | { failure: Failure; stale: boolean };
 
 /**
@@ -278,6 +294,7 @@ type ConnectResult = Connection | { failure: Failure; stale: boolean };
 export class BridgeClient {
   private readonly connections = new Map<string, Connection>();
   private readonly connecting = new Map<string, Promise<ConnectResult>>();
+  private readonly subscriptions = new Set<() => void>();
   /** When this client last routed a call to each host: it counts as activity before the host's own entry catches up. */
   private readonly lastUsed = new Map<string, number>();
   /** Bumped by `close()` so a connection attempt that was in flight is discarded. */
@@ -296,6 +313,218 @@ export class BridgeClient {
   /** Sends one live browser command to the host and waits for the matching response. */
   runBrowserCommand(command: BrowserCommand, options: RouteOptions = {}): Promise<RunResponse> {
     return this.request((id) => ({ id, type: "browser", command }), options, "the browser command");
+  }
+
+  /** Queries the host's in-RAM cached live page state with zero extension round-trip. */
+  async getLiveState(tabId?: number, selector?: string): Promise<LiveStateQueryResult> {
+    const response = await this.request(
+      (id) => (tabId !== undefined ? { id, type: "get_live_state", tabId } : { id, type: "get_live_state" }),
+      selector !== undefined ? { browser: selector } : {},
+      "the live state query",
+    );
+    if (!response.ok || typeof response.result !== "object" || response.result === null) {
+      return { entry: null, tabs: [] };
+    }
+    const result = response.result as { entry?: LivePageEntry | null; tabs?: LivePageEntry[] };
+    return {
+      entry: result.entry ?? null,
+      tabs: Array.isArray(result.tabs) ? result.tabs : [],
+    };
+  }
+
+  /**
+   * Opens a persistent local IPC connection to the selected host and subscribes to reactive live page state events.
+   */
+  async subscribeState(options?: {
+    tabId?: number;
+    browser?: string;
+    onEvent?: (event: StateStreamEvent) => void;
+  }): Promise<StateSubscription> {
+    const connected = await this.connectDedicatedSocket(options?.browser);
+    if ("code" in connected) {
+      throw new Error(connected.message);
+    }
+    const { socket } = connected;
+    const decoder = new LineDecoder(MAX_BROWSER_TO_HOST_BYTES);
+    const id = randomUUID();
+
+    type Waiter = {
+      tabId: number | undefined;
+      afterSeq: number | undefined;
+      resolve: (event: StateStreamEvent | null) => void;
+      timer: ReturnType<typeof setTimeout> | undefined;
+    };
+
+    const waiters = new Set<Waiter>();
+    const latestStateByTab = new Map<number, Extract<StateStreamEvent, { event: "page_state" }>>();
+    let closed = false;
+    let current: LivePageEntry | null = null;
+    let handshakeResolved = false;
+    let resolveHandshake!: (initial: LivePageEntry | null) => void;
+    let rejectHandshake!: (error: Error) => void;
+    const handshake = new Promise<LivePageEntry | null>((resolve, reject) => {
+      resolveHandshake = resolve;
+      rejectHandshake = reject;
+    });
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      this.subscriptions.delete(cleanup);
+      for (const waiter of [...waiters]) {
+        waiters.delete(waiter);
+        if (waiter.timer) clearTimeout(waiter.timer);
+        waiter.resolve(null);
+      }
+      if (!handshakeResolved) {
+        handshakeResolved = true;
+        rejectHandshake(new Error(HOST_CLOSED_MESSAGE));
+      }
+      socket.destroy();
+    };
+    this.subscriptions.add(cleanup);
+
+    const matchesWaiter = (waiter: Waiter, event: StateStreamEvent): boolean => {
+      if (waiter.tabId !== undefined && event.tabId !== waiter.tabId) return false;
+      if (event.event === "page_closed") return true;
+      if (waiter.afterSeq !== undefined && event.seq <= waiter.afterSeq) return false;
+      return true;
+    };
+
+    const dispatchStateEvent = (event: StateStreamEvent) => {
+      if (event.event === "page_state") {
+        latestStateByTab.set(event.tabId, event);
+        if (options?.tabId === undefined || options.tabId === event.tabId) {
+          current = {
+            tabId: event.tabId,
+            seq: event.seq,
+            timestamp: event.timestamp,
+            updatedAt: Date.now(),
+            snapshot: event.snapshot,
+          };
+        }
+      } else {
+        latestStateByTab.delete(event.tabId);
+        if (current?.tabId === event.tabId) {
+          current = null;
+        }
+      }
+
+      if (options?.onEvent) {
+        try {
+          options.onEvent(event);
+        } catch {
+          // Isolate callback errors from socket stream handling.
+        }
+      }
+
+      for (const waiter of [...waiters]) {
+        if (!matchesWaiter(waiter, event)) continue;
+        waiters.delete(waiter);
+        if (waiter.timer) clearTimeout(waiter.timer);
+        waiter.resolve(event);
+      }
+      if (waiters.size === 0 && !closed) socket.unref();
+    };
+
+    socket.on("data", (chunk) => {
+      let messages: unknown[];
+      try {
+        messages = decoder.push(chunk);
+      } catch (error) {
+        if (!handshakeResolved) {
+          handshakeResolved = true;
+          rejectHandshake(new Error(`invalid reply from the native host: ${(error as Error).message}`));
+        }
+        cleanup();
+        return;
+      }
+      for (const message of messages) {
+        const parsedEvent = StateStreamEventSchema.safeParse(message);
+        if (parsedEvent.success) {
+          dispatchStateEvent(parsedEvent.data);
+          continue;
+        }
+        if (!handshakeResolved) {
+          const parsedRes = RunResponseSchema.safeParse(message);
+          if (parsedRes.success && parsedRes.data.id === id) {
+            handshakeResolved = true;
+            if (!parsedRes.data.ok) {
+              rejectHandshake(new Error(parsedRes.data.error.message));
+              cleanup();
+              return;
+            }
+            const result = parsedRes.data.result as { current?: LivePageEntry | null } | undefined;
+            current = result?.current ?? null;
+            socket.unref();
+            resolveHandshake(current);
+          }
+        }
+      }
+    });
+
+    socket.on("error", () => cleanup());
+    socket.on("close", () => cleanup());
+
+    const handshakeTimer = setTimeout(() => {
+      if (!handshakeResolved) {
+        handshakeResolved = true;
+        rejectHandshake(new Error(`subscribe_state did not finish within ${DEFAULT_TIMEOUT_MS} ms`));
+        cleanup();
+      }
+    }, DEFAULT_TIMEOUT_MS);
+
+    try {
+      socket.write(
+        encodeLine(options?.tabId !== undefined ? { id, type: "subscribe_state", tabId: options.tabId } : { id, type: "subscribe_state" }),
+      );
+      await handshake;
+    } finally {
+      clearTimeout(handshakeTimer);
+    }
+
+    return {
+      get current() {
+        return current;
+      },
+      set current(value: LivePageEntry | null) {
+        current = value;
+      },
+      close() {
+        cleanup();
+      },
+      waitForNext(waitOptions?: { tabId?: number; afterSeq?: number; timeoutMs?: number }): Promise<StateStreamEvent | null> {
+        if (closed) return Promise.resolve(null);
+        const targetTabId = waitOptions?.tabId ?? options?.tabId;
+        const afterSeq = waitOptions?.afterSeq;
+        if (afterSeq !== undefined) {
+          if (targetTabId !== undefined) {
+            const latest = latestStateByTab.get(targetTabId);
+            if (latest && latest.seq > afterSeq) return Promise.resolve(latest);
+          } else {
+            for (const latest of latestStateByTab.values()) {
+              if (latest.seq > afterSeq) return Promise.resolve(latest);
+            }
+          }
+        }
+        return new Promise<StateStreamEvent | null>((resolve) => {
+          const waiter: Waiter = {
+            tabId: targetTabId,
+            afterSeq,
+            resolve,
+            timer: undefined,
+          };
+          const timeoutMs = waitOptions?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+          waiter.timer = setTimeout(() => {
+            waiters.delete(waiter);
+            if (waiters.size === 0 && !closed) socket.unref();
+            resolve(null);
+          }, timeoutMs);
+          if (waiters.size === 0) socket.ref();
+          waiters.add(waiter);
+        });
+      },
+    };
   }
 
   /**
@@ -327,6 +556,10 @@ export class BridgeClient {
   /** Drops every connection (failing anything in flight). The client stays usable: the next call reconnects. */
   close(): void {
     this.epoch += 1;
+    for (const unsub of [...this.subscriptions]) {
+      unsub();
+    }
+    this.subscriptions.clear();
     for (const connection of [...this.connections.values()]) {
       connection.shutdown("bridge_unavailable", "the TabPilot bridge client was closed");
     }
@@ -378,6 +611,58 @@ export class BridgeClient {
         }
       });
     });
+  }
+
+  /** Opens a dedicated socket to the selected host using the same security & routing checks as `acquire`. */
+  private async connectDedicatedSocket(selector?: string): Promise<{ socket: net.Socket; hostId: string } | Failure> {
+    const epoch = this.epoch;
+    const problem = await unsafeRunDirProblem(this.runDir);
+    if (problem) return { code: "bridge_unavailable", message: problem };
+
+    const wanted = selector?.trim().toLowerCase();
+    let entries = await readHostEntries(this.runDir);
+    const tried = new Set<string>();
+    let failure: Failure | undefined;
+    for (;;) {
+      const next = this.rank(entries).find(
+        (entry) => !tried.has(entry.hostId) && (wanted === undefined || entry.hostId === wanted || entry.browser?.name === wanted),
+      );
+      if (!next) break;
+      tried.add(next.hostId);
+      const result = await new Promise<{ socket: net.Socket } | { failure: Failure; stale: boolean }>((resolve) => {
+        const socket = net.connect(next.endpoint);
+        const onError = (error: NodeJS.ErrnoException) => {
+          socket.destroy();
+          resolve({ failure: connectFailure(error), stale: error.code === "ENOENT" || error.code === "ECONNREFUSED" });
+        };
+        socket.once("error", onError);
+        socket.once("connect", () => {
+          socket.off("error", onError);
+          if (epoch !== this.epoch) {
+            socket.destroy();
+            return resolve({ failure: { code: "bridge_unavailable", message: "the TabPilot bridge client was closed" }, stale: false });
+          }
+          resolve({ socket });
+        });
+      });
+      if ("socket" in result) {
+        const maxActivity = entries.reduce((max, entry) => Math.max(max, this.activity(entry)), 0);
+        this.lastUsed.set(next.hostId, Math.max(Date.now(), maxActivity + 1));
+        return { socket: result.socket, hostId: next.hostId };
+      }
+      if (result.stale) {
+        await pruneHostEntry(this.runDir, next);
+        entries = entries.filter((entry) => entry.hostId !== next.hostId);
+      } else {
+        failure = result.failure;
+      }
+    }
+    if (failure) return failure;
+    if (entries.length === 0) return { code: "bridge_unavailable", message: BRIDGE_UNAVAILABLE_MESSAGE };
+    const connected = this.rank(entries)
+      .map((entry) => `${entry.browser ? `${entry.browser.name} ${entry.browser.version}` : "unidentified browser"} (id ${entry.hostId})`)
+      .join(", ");
+    return { code: "invalid_request", message: `no connected browser matches ${JSON.stringify(selector)}; connected browsers: ${connected}` };
   }
 
   /** Picks the browser for a call and returns its live connection, connecting if needed. */

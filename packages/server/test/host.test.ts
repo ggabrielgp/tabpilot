@@ -740,3 +740,124 @@ describe("user config storage and host get_config / set_config", () => {
     expect(await readFile(outside, "utf8")).toBe("keep");
   });
 });
+
+describe("native host live state push & subscriptions", () => {
+  it("caches page_state push events in RAM and answers get_live_state with zero extension round-trip", async () => {
+    const logs: string[] = [];
+    host = await startHost({
+      input: ext.input,
+      output: ext.output,
+      runDir: dirs.run,
+      recipesDir: dirs.recipes,
+      log: (m) => logs.push(m),
+    });
+
+    // Fire-and-forget push event (no id)
+    ext.reply({
+      type: "page_state",
+      tabId: 42,
+      seq: 1,
+      timestamp: 10_000,
+      snapshot: { url: "https://example.com", title: "Example" },
+    });
+    await tick(30);
+
+    // No response sent back to extension and no error logged
+    expect(ext.received).toEqual([]);
+    expect(logs.filter((l) => l.includes("ignoring") || l.includes("invalid"))).toEqual([]);
+
+    const client = await socketClient(host.endpoint);
+    client.send({ id: "ls-1", type: "get_live_state" });
+    const res = await client.next();
+    expect(res).toMatchObject({
+      id: "ls-1",
+      ok: true,
+      result: {
+        entry: { tabId: 42, seq: 1, timestamp: 10_000, snapshot: { url: "https://example.com", title: "Example" } },
+        tabs: [{ tabId: 42, seq: 1, timestamp: 10_000, snapshot: { url: "https://example.com", title: "Example" } }],
+      },
+    });
+    // Still zero messages sent to the extension
+    expect(ext.received).toEqual([]);
+    client.close();
+  });
+
+  it("streams page_state and page_closed events to subscribe_state clients and cleans up on socket close", async () => {
+    await start();
+    ext.reply({
+      type: "page_state",
+      tabId: 7,
+      seq: 1,
+      timestamp: 1_000,
+      snapshot: { url: "https://initial.test" },
+    });
+    await tick(30);
+
+    const subA = await socketClient(host!.endpoint);
+    const subB = await socketClient(host!.endpoint);
+
+    subA.send({ id: "sub-a", type: "subscribe_state", tabId: 7 });
+    expect(await subA.next()).toMatchObject({
+      id: "sub-a",
+      ok: true,
+      result: {
+        subscribed: true,
+        current: { tabId: 7, seq: 1, snapshot: { url: "https://initial.test" } },
+      },
+    });
+
+    subB.send({ id: "sub-b", type: "subscribe_state" });
+    expect(await subB.next()).toMatchObject({
+      id: "sub-b",
+      ok: true,
+      result: { subscribed: true, current: { tabId: 7, seq: 1 } },
+    });
+
+    // Push update for tab 7 -> both receive
+    ext.reply({
+      type: "page_state",
+      tabId: 7,
+      seq: 2,
+      timestamp: 2_000,
+      snapshot: { url: "https://updated.test" },
+    });
+    expect(await subA.next()).toEqual({
+      type: "state_event",
+      event: "page_state",
+      tabId: 7,
+      seq: 2,
+      timestamp: 2_000,
+      snapshot: { url: "https://updated.test" },
+    });
+    expect(await subB.next()).toEqual({
+      type: "state_event",
+      event: "page_state",
+      tabId: 7,
+      seq: 2,
+      timestamp: 2_000,
+      snapshot: { url: "https://updated.test" },
+    });
+
+    // Close subA, push page_closed for tab 7 -> subB still receives, no crash from closed subA
+    subA.close();
+    await waitUntil(() => subA.closed);
+    await tick(20);
+
+    ext.reply({ type: "page_closed", tabId: 7, timestamp: 3_000 });
+    expect(await subB.next()).toEqual({
+      type: "state_event",
+      event: "page_closed",
+      tabId: 7,
+      timestamp: 3_000,
+    });
+
+    // Live state for tab 7 is now cleared
+    subB.send({ id: "ls-after", type: "get_live_state", tabId: 7 });
+    expect(await subB.next()).toEqual({
+      id: "ls-after",
+      ok: true,
+      result: { entry: null, tabs: [] },
+    });
+    subB.close();
+  });
+});

@@ -5,12 +5,15 @@ import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import {
   BrowserRequestSchema,
+  ExtensionPushEventSchema,
   FramingError,
   HostRequestSchema,
   LineDecoder,
+  LiveStateRequestSchema,
   NativeMessageDecoder,
   RunRequestSchema,
   RunResponseSchema,
+  SubscribeStateRequestSchema,
   encodeLine,
   encodeNativeMessage,
   type BridgeError,
@@ -19,9 +22,11 @@ import {
   type NativeBrowser,
   type NativeRun,
   type RunResponse,
+  type StateStreamEvent,
 } from "@tabpilot/shared";
 import { readHostEntry } from "./bridge-client.js";
 import { ConfigError, loadConfig, saveConfig } from "./config.js";
+import { createLiveStateStore } from "./live-state.js";
 import { checkPrivateDir, hostSocketPath, hostsDir, newHostId, newPipeName } from "./paths.js";
 import { RecipeLoadError, deleteRecipe, listRecipes, loadRecipe, saveRecipe } from "./recipes.js";
 
@@ -72,6 +77,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
   let nextId = 0;
   const pending = new Map<string, { socket: net.Socket; clientId: string }>();
   const sockets = new Set<net.Socket>();
+  const liveState = createLiveStateStore();
+  const socketSubscriptions = new Map<net.Socket, Set<() => void>>();
 
   const send = (socket: net.Socket, response: RunResponse) => {
     if (!socket.destroyed) socket.write(encodeLine(response));
@@ -80,6 +87,63 @@ export async function startHost(options: HostOptions): Promise<Host> {
     send(socket, { id, ok: false, error: { code, message } });
 
   async function handleRequest(socket: net.Socket, message: unknown) {
+    if (typeof message === "object" && message !== null && (message as { type?: unknown }).type === "get_live_state") {
+      const parsedLive = LiveStateRequestSchema.safeParse(message);
+      if (!parsedLive.success) {
+        const id = typeof (message as { id?: unknown })?.id === "string" ? (message as { id: string }).id : "?";
+        fail(
+          socket,
+          id || "?",
+          "invalid_request",
+          `invalid live state request: ${parsedLive.error.issues[0]?.message ?? "unknown"}`,
+        );
+        return;
+      }
+      if (socket.destroyed) return;
+      send(socket, {
+        id: parsedLive.data.id,
+        ok: true,
+        result: {
+          entry: liveState.get(parsedLive.data.tabId),
+          tabs: liveState.list(),
+        },
+      });
+      return;
+    }
+
+    if (typeof message === "object" && message !== null && (message as { type?: unknown }).type === "subscribe_state") {
+      const parsedSub = SubscribeStateRequestSchema.safeParse(message);
+      if (!parsedSub.success) {
+        const id = typeof (message as { id?: unknown })?.id === "string" ? (message as { id: string }).id : "?";
+        fail(
+          socket,
+          id || "?",
+          "invalid_request",
+          `invalid subscribe state request: ${parsedSub.error.issues[0]?.message ?? "unknown"}`,
+        );
+        return;
+      }
+      if (socket.destroyed) return;
+      const unsubscribe = liveState.subscribe((stateEvent: StateStreamEvent) => {
+        if (!socket.destroyed) socket.write(encodeLine(stateEvent));
+      }, parsedSub.data.tabId);
+      let subs = socketSubscriptions.get(socket);
+      if (!subs) {
+        subs = new Set();
+        socketSubscriptions.set(socket, subs);
+      }
+      subs.add(unsubscribe);
+      send(socket, {
+        id: parsedSub.data.id,
+        ok: true,
+        result: {
+          subscribed: true,
+          current: liveState.get(parsedSub.data.tabId),
+        },
+      });
+      return;
+    }
+
     if (typeof message === "object" && message !== null && (message as { type?: unknown }).type === "browser") {
       const parsedBrowser = BrowserRequestSchema.safeParse(message);
       if (!parsedBrowser.success) {
@@ -164,6 +228,11 @@ export async function startHost(options: HostOptions): Promise<Host> {
     socket.on("error", () => {});
     socket.on("close", () => {
       sockets.delete(socket);
+      const subs = socketSubscriptions.get(socket);
+      if (subs) {
+        for (const unsub of subs) unsub();
+        socketSubscriptions.delete(socket);
+      }
       for (const [id, entry] of pending) if (entry.socket === socket) pending.delete(id);
     });
   });
@@ -357,6 +426,22 @@ export async function startHost(options: HostOptions): Promise<Host> {
       if (
         typeof message === "object" &&
         message !== null &&
+        ((message as { type?: unknown }).type === "page_state" || (message as { type?: unknown }).type === "page_closed")
+      ) {
+        const parsedPush = ExtensionPushEventSchema.safeParse(message);
+        if (parsedPush.success) {
+          if (parsedPush.data.type === "page_state") {
+            liveState.update(parsedPush.data);
+          } else {
+            liveState.closeTab(parsedPush.data);
+          }
+        }
+        continue;
+      }
+
+      if (
+        typeof message === "object" &&
+        message !== null &&
         typeof (message as { type?: unknown }).type === "string" &&
         HOST_REQUEST_TYPES.has((message as { type: string }).type)
       ) {
@@ -390,6 +475,11 @@ export async function startHost(options: HostOptions): Promise<Host> {
   function close(): Promise<void> {
     closing ??= (async () => {
       input.off("data", onNativeData);
+      liveState.clear();
+      for (const subs of socketSubscriptions.values()) {
+        for (const unsub of subs) unsub();
+      }
+      socketSubscriptions.clear();
       // Stop advertising first so new clients do not find a closing host. Only our own entry goes.
       entryRemoved = true;
       await writeChain;
