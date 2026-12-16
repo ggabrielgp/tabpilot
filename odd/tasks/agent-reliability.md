@@ -17,11 +17,11 @@ S9. Recommendation 9: "Mostrar la opción elegida en los selectores (antd y simi
 
 ## Tasks
 
-T1. Page reading and waiting in the extension: main-content page text, `waitFor` over all visible text, element/ref-gone/page-settled waits, loading flag in snapshots, antd-style select value (S1, S2, S7, S9 selects) — worker — commit: pending
-T2. Tab ownership after `goto`/navigation and consistent screenshots (S5, S6) — worker — commit: pending
-T3. Several browsers at once: per-browser host endpoints, listing and choosing a browser, Connect/Disconnect in the extension, real connection cause shown (S3) — worker — Risk: item 2 (local IPC endpoints) — commit: pending
-T4. MCP layer: JSON for every reply including errors with codes and `isError`, excessive-polling warning, tool schemas/descriptions for T1-T3, browser-neutral texts (S4, S8, S9 texts) — after T1-T3 — commit: pending
-T5. Live check on Firefox with local fixture pages reproducing the evaluation cases; final verify — after T4 — commit: n/a
+T1. Page reading and waiting in the extension: main-content page text, `waitFor` over all visible text, element/ref-gone/page-settled waits, loading flag in snapshots, antd-style select value (S1, S2, S7, S9 selects) — worker — commit: 096c3fc (done; S1 cause in jsdom: display:contents/zero-size wrappers dropped + cap filled from the top; to confirm on real Chrome). Follow-ups for T4: pass `loading`, document waitFor `{text|ref|target, gone?, settled?, timeoutMs?}` (5 s / 10 s settled / max 30 s); check adapter batch timeout vs 30 s settled wait
+T2. Tab ownership after `goto`/navigation and consistent screenshots (S5, S6) — worker — commit: e007862 (done; 85 tests in its files). Follow-ups for T4: background `tabs.onReplaced` -> `agentSpace.onTabReplaced`; `tab_lost`/`screenshot_failed` in shared BridgeErrorCodeSchema; content-script `wait_for_paint` handler (adapter falls back to 150 ms)
+T3. Several browsers at once: per-browser host endpoints, listing and choosing a browser, Connect/Disconnect in the extension, real connection cause shown (S3) — worker + inline TS fix — Risk: item 2 (local IPC endpoints) — commit: 231013d (done; typecheck + 799 tests pass)
+T4. MCP layer: JSON for every reply including errors with codes and `isError`, excessive-polling warning, tool schemas/descriptions for T1-T3, browser-neutral texts (S4, S8, S9 texts) — after T1-T3 — commit: a8be035 (done; includes T1/T2/T3 follow-ups: tab_lost/screenshot_failed codes, background tabs.onReplaced, live-actor waitForPaint, browser_browsers + browser selector, act waitFor timeout budget; 804 tests + typecheck + build pass)
+T5. Live check on Firefox with local fixture pages reproducing the evaluation cases; final verify — after T4 — compiled E2E smoke test passed (2 real hosts + real MCP stdio: multi-browser listing/routing, JSON `tab_lost`, `loading`, polling warning); live Firefox check blocked pending user authorization to write native host manifest outside the repo (`C:\Users\Guzman\AppData\Local\tabpilot` and `HKCU\Software\Mozilla\NativeMessagingHosts\tabpilot`) — commit: n/a
 
 ## Log
 
