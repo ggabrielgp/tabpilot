@@ -3,9 +3,8 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
-import { resolveBridgeEndpoint } from "../src/bridge-client.js";
-import { newPipeName } from "../src/paths.js";
-import { LineDecoder, NativeMessageDecoder, encodeLine, encodeNativeMessage } from "@tabpilot/shared";
+import { newHostId, newPipeName } from "../src/paths.js";
+import { LineDecoder, NativeMessageDecoder, encodeLine, encodeNativeMessage, type BrowserInfo, type HostEntry } from "@tabpilot/shared";
 
 export const echoRecipe = {
   version: 0,
@@ -45,9 +44,8 @@ export async function tempDirs() {
   return {
     root,
     recipes,
-    // The bridge endpoint locator: a socket path on POSIX, the endpoint file naming the host's
-    // random named pipe on Windows (see paths.ts socketPath).
-    socket: path.join(root, "run", isWindows ? "endpoint" : "host.sock"),
+    // The run directory: every host registers itself in `<run>/hosts/<hostId>.json` (see paths.ts runDir).
+    run: path.join(root, "run"),
     cleanup: () => rm(root, { recursive: true, force: true }),
   };
 }
@@ -81,11 +79,9 @@ export function fakeExtension() {
   };
 }
 
-/** A minimal NDJSON socket client like the MCP server's bridge client. */
+/** A minimal NDJSON socket client like the MCP server's bridge client; `endpoint` is a host's pipe or socket. */
 export async function socketClient(endpoint: string) {
-  const target = await resolveBridgeEndpoint(endpoint);
-  if (!target) throw Object.assign(new Error(`no TabPilot host is published at ${endpoint}`), { code: "ENOENT" });
-  const socket = net.connect(target);
+  const socket = net.connect(endpoint);
   await new Promise<void>((resolve, reject) => socket.once("connect", resolve).once("error", reject));
   const decoder = new LineDecoder();
   const received: any[] = [];
@@ -118,6 +114,17 @@ export async function socketClient(endpoint: string) {
   };
 }
 
+/** `<run>/hosts`: where every host registers itself. */
+export const hostsPath = (runDir: string) => path.join(runDir, "hosts");
+
+/** Writes `<run>/hosts/<hostId>.json` the way a host would (without the atomic rename); returns the file. */
+export async function writeHostEntryFile(runDir: string, entry: HostEntry): Promise<string> {
+  await mkdir(hostsPath(runDir), { recursive: true, mode: 0o700 });
+  const file = path.join(hostsPath(runDir), `${entry.hostId}.json`);
+  await writeFile(file, JSON.stringify(entry));
+  return file;
+}
+
 export const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
 
 /** Polls `condition` until it holds (named-pipe teardown is slower than a fixed 20 ms tick). */
@@ -133,7 +140,7 @@ export async function waitUntil(condition: () => boolean, timeoutMs = 2000): Pro
  * lets a test answer, delay, reorder or drop at will. `stop()` + `start()` simulates a host restart
  * (on Windows the restarted host listens on a NEW random pipe name).
  */
-export function fakeBridgeHost(endpoint: string) {
+export function fakeBridgeHost(runDir: string, options: { browser?: BrowserInfo; lastActiveAt?: number } = {}) {
   interface FakeConnection {
     socket: net.Socket;
     /** Parsed request lines, in arrival order. */
@@ -148,9 +155,11 @@ export function fakeBridgeHost(endpoint: string) {
   const sockets = new Set<net.Socket>();
   let server: net.Server | undefined;
   let address = "";
+  let entryFile = "";
+  let hostId = "";
 
   async function start(): Promise<void> {
-    await mkdir(path.dirname(endpoint), { recursive: true, mode: 0o700 });
+    await mkdir(hostsPath(runDir), { recursive: true, mode: 0o700 });
     server = net.createServer((socket) => {
       sockets.add(socket);
       const decoder = new LineDecoder();
@@ -179,15 +188,20 @@ export function fakeBridgeHost(endpoint: string) {
       socket.on("error", () => {});
       socket.on("close", () => sockets.delete(socket));
     });
-    if (isWindows) {
-      address = newPipeName();
-      await new Promise<void>((resolve, reject) => server!.once("error", reject).listen(address, resolve));
-      await writeFile(endpoint, `${address}\n`);
-    } else {
-      address = endpoint;
-      await rm(endpoint, { force: true });
-      await new Promise<void>((resolve, reject) => server!.once("error", reject).listen(endpoint, resolve));
-    }
+    hostId = newHostId();
+    address = isWindows ? newPipeName() : path.join(runDir, `${hostId}.sock`);
+    await new Promise<void>((resolve, reject) => server!.once("error", reject).listen(address, resolve));
+    // Like the real host: the entry is published once the endpoint accepts. stop() leaves it behind
+    // (a crashed host); a test that wants a clean shutdown calls `unregister()`.
+    const now = Date.now();
+    entryFile = await writeHostEntryFile(runDir, {
+      hostId,
+      endpoint: address,
+      ...(options.browser ? { browser: options.browser } : {}),
+      pid: process.pid,
+      startedAt: now,
+      lastActiveAt: options.lastActiveAt ?? now,
+    });
   }
 
   async function stop(): Promise<void> {
@@ -201,6 +215,11 @@ export function fakeBridgeHost(endpoint: string) {
   return {
     start,
     stop,
+    /** Removes the registry entry, like a host that closed cleanly. */
+    unregister: () => rm(entryFile, { force: true }),
+    get hostId() {
+      return hostId;
+    },
     connections,
     /** The pipe name (Windows) or socket path the host currently listens on. */
     get address() {

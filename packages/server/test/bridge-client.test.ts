@@ -1,12 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { chmod, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { MAX_BROWSER_TO_HOST_BYTES, encodeNativeMessage } from "@tabpilot/shared";
-import { BridgeClient, readEndpointFile, resolveBridgeEndpoint, runBrowserCommand, runRecipe } from "../src/bridge-client.js";
+import { MAX_BROWSER_TO_HOST_BYTES, encodeNativeMessage, type HostEntry } from "@tabpilot/shared";
+import { BRIDGE_UNAVAILABLE_MESSAGE, BridgeClient, runBrowserCommand, runRecipe } from "../src/bridge-client.js";
 import { startHost, type Host } from "../src/host.js";
-import { echoRecipe, fakeBridgeHost, fakeExtension, isWindows, symlinksAvailable, tempDirs, tick, waitUntil, writeRecipe } from "./helpers.js";
+import { echoRecipe, fakeBridgeHost, fakeExtension, hostsPath, isWindows, symlinksAvailable, tempDirs, tick, waitUntil, writeHostEntryFile, writeRecipe } from "./helpers.js";
+
+const unavailable = { ok: false, error: { code: "bridge_unavailable", message: BRIDGE_UNAVAILABLE_MESSAGE } };
 
 let dirs: Awaited<ReturnType<typeof tempDirs>>;
 let host: Host | undefined;
@@ -23,17 +26,17 @@ afterEach(async () => {
 
 describe("bridge client", () => {
   it("reports a missing host clearly", async () => {
-    expect(await runRecipe(dirs.socket, "spike_echo", {})).toEqual({
+    expect(await runRecipe(dirs.run, "spike_echo", {})).toEqual({
       id: expect.any(String),
       ok: false,
-      error: { code: "bridge_unavailable", message: "TabPilot is not running: open Firefox with the TabPilot extension enabled" },
+      error: { code: "bridge_unavailable", message: BRIDGE_UNAVAILABLE_MESSAGE },
     });
   });
 
   it("completes a round trip through the host and the extension", async () => {
     const ext = fakeExtension();
-    host = await startHost({ input: ext.input, output: ext.output, socketPath: dirs.socket, recipesDir: dirs.recipes, log: () => {} });
-    const pending = runRecipe(dirs.socket, "spike_echo", { q: "hola" });
+    host = await startHost({ input: ext.input, output: ext.output, runDir: dirs.run, recipesDir: dirs.recipes, log: () => {} });
+    const pending = runRecipe(dirs.run, "spike_echo", { q: "hola" });
     const run = await ext.next();
     ext.reply({ id: run.id, ok: true, result: { echoed: run.args.q } });
     expect(await pending).toMatchObject({ ok: true, result: { echoed: "hola" } });
@@ -41,34 +44,34 @@ describe("bridge client", () => {
 
   it("times out when the extension never answers", async () => {
     const ext = fakeExtension();
-    host = await startHost({ input: ext.input, output: ext.output, socketPath: dirs.socket, recipesDir: dirs.recipes, log: () => {} });
+    host = await startHost({ input: ext.input, output: ext.output, runDir: dirs.run, recipesDir: dirs.recipes, log: () => {} });
     const started = Date.now();
-    const response = await runRecipe(dirs.socket, "spike_echo", { q: "x" }, { timeoutMs: 150 });
+    const response = await runRecipe(dirs.run, "spike_echo", { q: "x" }, { timeoutMs: 150 });
     expect(response).toMatchObject({ ok: false, error: { code: "timeout", message: "the recipe did not finish within 150 ms" } });
     expect(Date.now() - started).toBeLessThan(1000);
   });
 
   it("reports the host closing mid-run as extension_unavailable", async () => {
     const ext = fakeExtension();
-    host = await startHost({ input: ext.input, output: ext.output, socketPath: dirs.socket, recipesDir: dirs.recipes, log: () => {} });
-    const pending = runRecipe(dirs.socket, "spike_echo", { q: "x" });
+    host = await startHost({ input: ext.input, output: ext.output, runDir: dirs.run, recipesDir: dirs.recipes, log: () => {} });
+    const pending = runRecipe(dirs.run, "spike_echo", { q: "x" });
     await ext.next();
     ext.input.end();
     expect(await pending).toMatchObject({ ok: false, error: { code: "extension_unavailable" } });
   });
 
   it("reports a missing host for runBrowserCommand", async () => {
-    expect(await runBrowserCommand(dirs.socket, { action: "tabs" })).toEqual({
+    expect(await runBrowserCommand(dirs.run, { action: "tabs" })).toEqual({
       id: expect.any(String),
       ok: false,
-      error: { code: "bridge_unavailable", message: "TabPilot is not running: open Firefox with the TabPilot extension enabled" },
+      error: { code: "bridge_unavailable", message: BRIDGE_UNAVAILABLE_MESSAGE },
     });
   });
 
   it("completes a browser command round trip through host and extension", async () => {
     const ext = fakeExtension();
-    host = await startHost({ input: ext.input, output: ext.output, socketPath: dirs.socket, recipesDir: dirs.recipes, log: () => {} });
-    const pending = runBrowserCommand(dirs.socket, { action: "open", url: "https://example.com", newTab: true });
+    host = await startHost({ input: ext.input, output: ext.output, runDir: dirs.run, recipesDir: dirs.recipes, log: () => {} });
+    const pending = runBrowserCommand(dirs.run, { action: "open", url: "https://example.com", newTab: true });
     const msg = await ext.next();
     expect(msg).toMatchObject({
       type: "browser",
@@ -80,17 +83,17 @@ describe("bridge client", () => {
 
   it("times out a browser command when the extension never answers", async () => {
     const ext = fakeExtension();
-    host = await startHost({ input: ext.input, output: ext.output, socketPath: dirs.socket, recipesDir: dirs.recipes, log: () => {} });
+    host = await startHost({ input: ext.input, output: ext.output, runDir: dirs.run, recipesDir: dirs.recipes, log: () => {} });
     const started = Date.now();
-    const response = await runBrowserCommand(dirs.socket, { action: "tabs" }, { timeoutMs: 150 });
+    const response = await runBrowserCommand(dirs.run, { action: "tabs" }, { timeoutMs: 150 });
     expect(response).toMatchObject({ ok: false, error: { code: "timeout" } });
     expect(Date.now() - started).toBeLessThan(1000);
   });
 
   it("reports the host closing mid-browser-command as extension_unavailable", async () => {
     const ext = fakeExtension();
-    host = await startHost({ input: ext.input, output: ext.output, socketPath: dirs.socket, recipesDir: dirs.recipes, log: () => {} });
-    const pending = runBrowserCommand(dirs.socket, { action: "snapshot" });
+    host = await startHost({ input: ext.input, output: ext.output, runDir: dirs.run, recipesDir: dirs.recipes, log: () => {} });
+    const pending = runBrowserCommand(dirs.run, { action: "snapshot" });
     await ext.next();
     ext.input.end();
     expect(await pending).toMatchObject({ ok: false, error: { code: "extension_unavailable" } });
@@ -98,8 +101,8 @@ describe("bridge client", () => {
 
   it("accepts a >1 MiB browser_screenshot reply end-to-end over the bridge endpoint", async () => {
     const ext = fakeExtension();
-    host = await startHost({ input: ext.input, output: ext.output, socketPath: dirs.socket, recipesDir: dirs.recipes, log: () => {} });
-    const pending = runBrowserCommand(dirs.socket, { action: "screenshot" });
+    host = await startHost({ input: ext.input, output: ext.output, runDir: dirs.run, recipesDir: dirs.recipes, log: () => {} });
+    const pending = runBrowserCommand(dirs.run, { action: "screenshot" });
     const msg = await ext.next();
     expect(msg).toMatchObject({ type: "browser", command: { action: "screenshot" } });
 
@@ -136,160 +139,376 @@ describe("bridge client", () => {
   });
 });
 
-// POSIX-only: a Windows named pipe has no directory, owner or mode to verify.
-describe.skipIf(isWindows)("bridge client refuses an unsafe socket directory (POSIX)", () => {
-  it("does not connect when the socket directory is writable by other users", async () => {
-    const dir = path.dirname(dirs.socket);
-    await mkdir(dir);
-    await chmod(dir, 0o777);
-    let connections = 0;
-    const impostor = net.createServer(() => {
-      connections += 1;
-    });
-    await new Promise<void>((resolve) => impostor.listen(dirs.socket, resolve));
+const DEAD_HOST_ID = "0123456789abcdef";
+const endpointFor = (hostId: string) => (isWindows ? `\\\\.\\pipe\\tabpilot-${hostId.repeat(2)}` : path.join(dirs.run, `${hostId}.sock`));
+/** An endpoint inside TabPilot's naming rules that nothing listens on (a host that crashed). */
+const deadEntry = (hostId = DEAD_HOST_ID, lastActiveAt = Date.now()): HostEntry => ({
+  hostId,
+  endpoint: endpointFor(hostId),
+  browser: { name: "edge", version: "1" },
+  pid: process.pid,
+  startedAt: lastActiveAt,
+  lastActiveAt,
+});
+/** Something that is NOT a TabPilot endpoint but accepts connections: it must never be talked to. */
+const foreignEndpoint = () => (isWindows ? String.raw`\\.\pipe\tabpilot-test-impostor-` + process.pid : path.join(dirs.root, "impostor.sock"));
+const listenImpostor = async (name: string) => {
+  let connections = 0;
+  const server = net.createServer((socket) => {
+    connections += 1;
+    socket.on("error", () => {});
+  });
+  await new Promise<void>((resolve, reject) => server.once("error", reject).listen(name, resolve));
+  return { connections: () => connections, close: () => new Promise<void>((resolve) => server.close(() => resolve())) };
+};
+const entryFiles = async () => (await readdir(hostsPath(dirs.run)).catch(() => [] as string[])).sort();
+
+describe("host registry security (BridgeClient)", () => {
+  let client: BridgeClient;
+  beforeEach(() => {
+    client = new BridgeClient(dirs.run);
+  });
+  afterEach(() => client.close());
+
+  it("never connects to an entry naming an endpoint that is not one of ours", async () => {
+    const impostor = await listenImpostor(foreignEndpoint());
     try {
-      const response = await runRecipe(dirs.socket, "spike_echo", {});
-      expect(response).toMatchObject({ ok: false, error: { code: "bridge_unavailable" } });
-      expect((response as { error: { message: string } }).error.message).toContain("writable by other users");
-      await tick(20);
-      expect(connections).toBe(0);
+      await writeHostEntryFile(dirs.run, { ...deadEntry(), endpoint: foreignEndpoint() });
+      expect(await client.listBrowsers()).toEqual([]);
+      expect(await client.runRecipe("spike_echo", {})).toMatchObject(unavailable);
+      expect(await client.runBrowserCommand({ action: "tabs" })).toMatchObject(unavailable);
+      await tick(50);
+      expect(impostor.connections()).toBe(0);
     } finally {
-      impostor.close();
+      await impostor.close();
     }
   });
 
-  it("does not follow a symlinked socket directory", async () => {
-    const real = path.join(dirs.root, "real-run");
-    await mkdir(real, { mode: 0o700 });
-    await symlink(real, path.dirname(dirs.socket));
-    expect(await runBrowserCommand(dirs.socket, { action: "tabs" })).toMatchObject({
-      ok: false,
-      error: { code: "bridge_unavailable" },
-    });
-  });
-});
-
-const PIPE_A = String.raw`\\.\pipe\tabpilot-0123456789abcdef0123456789abcdef`;
-
-describe("endpoint file (readEndpointFile; pure file logic, runs on every OS)", () => {
-  const endpointFile = () => path.join(dirs.root, "run", "endpoint");
-  const publish = async (text: string) => {
-    await mkdir(path.dirname(endpointFile()), { recursive: true });
-    await writeFile(endpointFile(), text);
-  };
-
-  it("returns the pipe name, ignoring a trailing newline", async () => {
-    await publish(`${PIPE_A}\n`);
-    expect(await readEndpointFile(endpointFile())).toBe(PIPE_A);
-    await publish(PIPE_A);
-    expect(await readEndpointFile(endpointFile())).toBe(PIPE_A);
+  it("refuses the old single endpoint file and a predictable pipe name", async () => {
+    const predictable = isWindows ? String.raw`\\.\pipe\tabpilot-` + os.userInfo().username.toLowerCase() : path.join(dirs.run, "host.sock");
+    const impostor = await listenImpostor(predictable);
+    try {
+      await writeHostEntryFile(dirs.run, { ...deadEntry(), endpoint: predictable });
+      await writeFile(path.join(dirs.run, "endpoint"), `${predictable}\n`);
+      expect(await client.runBrowserCommand({ action: "tabs" })).toMatchObject(unavailable);
+      await tick(50);
+      expect(impostor.connections()).toBe(0);
+    } finally {
+      await impostor.close();
+    }
   });
 
-  it("treats a missing file as not running", async () => {
-    expect(await readEndpointFile(endpointFile())).toBeUndefined();
+  it("ignores an entry whose id does not match its file name", async () => {
+    const fake = fakeBridgeHost(dirs.run);
+    await fake.start();
+    try {
+      await rename(path.join(hostsPath(dirs.run), `${fake.hostId}.json`), path.join(hostsPath(dirs.run), `${DEAD_HOST_ID}.json`));
+      expect(await client.listBrowsers()).toEqual([]);
+      expect(await client.runBrowserCommand({ action: "tabs" })).toMatchObject(unavailable);
+      await tick(30);
+      expect(fake.connections).toHaveLength(0);
+    } finally {
+      await fake.stop();
+    }
   });
 
   it.each([
-    ["the old predictable name", String.raw`\\.\pipe\tabpilot-ana`],
-    ["somebody else's pipe", String.raw`\\.\pipe\other`],
-    ["a remote pipe", String.raw`\\evil\pipe\tabpilot-0123456789abcdef0123456789abcdef`],
-    ["garbage", "not a pipe\n"],
-    ["empty", ""],
-    ["two lines", `${PIPE_A}\n${PIPE_A}\n`],
-  ])("refuses a file naming %s", async (_label, text) => {
-    await publish(text);
-    expect(await readEndpointFile(endpointFile())).toBeUndefined();
+    ["not JSON", "garbage"],
+    ["an unknown key", JSON.stringify({ ...deadEntry(), extra: true })],
+    ["a path-like host id", JSON.stringify({ ...deadEntry(), hostId: "../../evil" })],
+    ["a larger file than any entry", " ".repeat(8192) + JSON.stringify(deadEntry())],
+  ])("ignores an entry that is %s", async (_name, text) => {
+    await mkdir(hostsPath(dirs.run), { recursive: true });
+    await writeFile(path.join(hostsPath(dirs.run), `${DEAD_HOST_ID}.json`), text);
+    expect(await client.listBrowsers()).toEqual([]);
+    expect(await client.runBrowserCommand({ action: "tabs" })).toMatchObject(unavailable);
   });
 
-  it("refuses a directory in place of the file", async () => {
-    await mkdir(endpointFile(), { recursive: true });
-    expect(await readEndpointFile(endpointFile())).toBeUndefined();
+  it("ignores a directory named like an entry, files that are not entries, and keeps them", async () => {
+    await mkdir(path.join(hostsPath(dirs.run), `${DEAD_HOST_ID}.json`), { recursive: true });
+    await writeFile(path.join(hostsPath(dirs.run), "notes.txt"), "keep");
+    expect(await client.listBrowsers()).toEqual([]);
+    expect(await entryFiles()).toEqual([`${DEAD_HOST_ID}.json`, "notes.txt"]);
   });
 
-  it.skipIf(!symlinksAvailable)("refuses a symlink in place of the file", async () => {
-    const real = path.join(dirs.root, "real-endpoint");
-    await writeFile(real, PIPE_A);
-    await mkdir(path.dirname(endpointFile()), { recursive: true });
-    await symlink(real, endpointFile());
-    expect(await readEndpointFile(endpointFile())).toBeUndefined();
+  it.skipIf(!symlinksAvailable)("refuses an entry file that is a symlink, and a hosts directory that is a symlink", async () => {
+    const fake = fakeBridgeHost(dirs.run);
+    await fake.start();
+    try {
+      const file = path.join(hostsPath(dirs.run), `${fake.hostId}.json`);
+      const copy = path.join(dirs.root, "copy.json");
+      await rename(file, copy);
+      await symlink(copy, file);
+      expect(await client.listBrowsers()).toEqual([]);
+      expect(await client.runBrowserCommand({ action: "tabs" })).toMatchObject(unavailable);
+
+      await rm(file, { force: true });
+      await rename(copy, file);
+      expect(await client.listBrowsers()).toHaveLength(1);
+      const moved = path.join(dirs.root, "moved-hosts");
+      await rename(hostsPath(dirs.run), moved);
+      await symlink(moved, hostsPath(dirs.run), "dir");
+      expect(await client.listBrowsers()).toEqual([]);
+      expect(await client.runBrowserCommand({ action: "tabs" })).toMatchObject(unavailable);
+      await tick(30);
+      expect(fake.connections).toHaveLength(0);
+    } finally {
+      await fake.stop();
+    }
   });
 
-  it("resolves a POSIX endpoint to itself and a Windows endpoint through its file", async () => {
-    expect(await resolveBridgeEndpoint("/run/user/1000/tabpilot/host.sock", "linux")).toBe("/run/user/1000/tabpilot/host.sock");
-    await publish(PIPE_A);
-    expect(await resolveBridgeEndpoint(endpointFile(), "win32")).toBe(PIPE_A);
-    expect(await resolveBridgeEndpoint(path.join(dirs.root, "nope"), "win32")).toBeUndefined();
+  it("does not prune entries it refuses to trust", async () => {
+    await writeHostEntryFile(dirs.run, { ...deadEntry(), endpoint: foreignEndpoint() });
+    await client.listBrowsers();
+    expect(await entryFiles()).toEqual([`${DEAD_HOST_ID}.json`]);
   });
 });
 
-// Windows only: named pipes are what the endpoint file points at, and squatting is a Windows-only threat.
-describe.skipIf(!isWindows)("bridge client on Windows named pipes", () => {
-  const unavailable = { ok: false, error: { code: "bridge_unavailable", message: "TabPilot is not running: open Firefox with the TabPilot extension enabled" } };
+// POSIX-only: a Windows named pipe has no directory, owner or mode to verify.
+describe.skipIf(isWindows)("bridge client refuses an unsafe run directory (POSIX)", () => {
+  it("does not connect when the run directory is writable by other users", async () => {
+    const fake = fakeBridgeHost(dirs.run);
+    await fake.start();
+    await chmod(dirs.run, 0o777);
+    try {
+      const response = await runRecipe(dirs.run, "spike_echo", {});
+      expect(response).toMatchObject({ ok: false, error: { code: "bridge_unavailable" } });
+      expect((response as { error: { message: string } }).error.message).toContain("writable by other users");
+      await tick(20);
+      expect(fake.connections).toHaveLength(0);
+    } finally {
+      await fake.stop();
+    }
+  });
 
-  /** The pre-endpoint-file name `\\.\pipe\tabpilot-<user>` that any local process could create first. */
-  const oldPredictableName = () => String.raw`\\.\pipe\tabpilot-` + os.userInfo().username.toLowerCase();
+  it("does not connect when the hosts directory is writable by other users", async () => {
+    const fake = fakeBridgeHost(dirs.run);
+    await fake.start();
+    await chmod(hostsPath(dirs.run), 0o777);
+    try {
+      const response = await runBrowserCommand(dirs.run, { action: "tabs" });
+      expect((response as { error: { message: string } }).error.message).toContain("writable by other users");
+      expect(fake.connections).toHaveLength(0);
+    } finally {
+      await fake.stop();
+    }
+  });
 
-  const listenImpostor = async (name: string) => {
-    let connections = 0;
-    let bytes = 0;
-    const server = net.createServer((socket) => {
-      connections += 1;
-      socket.on("data", (chunk) => (bytes += chunk.length));
-      socket.on("error", () => {});
-    });
-    await new Promise<void>((resolve, reject) => server.once("error", reject).listen(name, resolve));
-    return { stats: () => ({ connections, bytes }), close: () => new Promise<void>((resolve) => server.close(() => resolve())) };
+  it("does not follow a symlinked run directory", async () => {
+    const real = path.join(dirs.root, "real-run");
+    await mkdir(real, { mode: 0o700 });
+    await symlink(real, dirs.run);
+    expect(await runBrowserCommand(dirs.run, { action: "tabs" })).toMatchObject({ ok: false, error: { code: "bridge_unavailable" } });
+  });
+});
+
+describe("not running", () => {
+  it("is browser-neutral: names the supported browsers instead of telling the user to open Firefox", async () => {
+    expect(BRIDGE_UNAVAILABLE_MESSAGE).toMatch(/^TabPilot is not running/);
+    for (const name of ["Firefox", "Chrome", "Edge", "Brave", "Opera", "Vivaldi", "Chromium"]) expect(BRIDGE_UNAVAILABLE_MESSAGE).toContain(name);
+    expect(BRIDGE_UNAVAILABLE_MESSAGE).not.toContain("open Firefox");
+    expect(await runRecipe(dirs.run, "spike_echo", {})).toEqual({ id: expect.any(String), ok: false, error: { code: "bridge_unavailable", message: BRIDGE_UNAVAILABLE_MESSAGE } });
+  });
+
+  it("lists no browsers", async () => {
+    const client = new BridgeClient(dirs.run);
+    expect(await client.listBrowsers()).toEqual([]);
+    client.close();
+  });
+});
+
+describe("several browsers at once (BridgeClient)", () => {
+  const fakes: Array<ReturnType<typeof fakeBridgeHost>> = [];
+  let client: BridgeClient;
+  const addHost = async (browser: { name: string; version: string } | undefined, lastActiveAt = Date.now()) => {
+    const fake = fakeBridgeHost(dirs.run, { ...(browser ? { browser } : {}), lastActiveAt });
+    fakes.push(fake);
+    await fake.start();
+    return fake;
   };
+  const answer = async (fake: ReturnType<typeof fakeBridgeHost>, result: unknown) => {
+    await waitUntil(() => fake.connections.length >= 1 && fake.connections.some((c) => c.requests.length > 0));
+    const connection = fake.connections.find((c) => c.requests.length > 0)!;
+    const request = await connection.next();
+    connection.reply({ id: request.id, ok: true, result });
+    return request;
+  };
+  const touchedBy = (fake: ReturnType<typeof fakeBridgeHost>) => fake.connections.flatMap((c) => c.requests).length;
 
-  it("never talks to an impostor squatting the old predictable pipe name", async () => {
-    const impostor = await listenImpostor(oldPredictableName());
-    try {
-      expect(await runRecipe(dirs.socket, "spike_echo", {})).toMatchObject(unavailable);
-      expect(await runBrowserCommand(dirs.socket, { action: "tabs" })).toMatchObject(unavailable);
-      await tick(50);
-      expect(impostor.stats()).toEqual({ connections: 0, bytes: 0 });
-    } finally {
-      await impostor.close();
+  beforeEach(() => {
+    client = new BridgeClient(dirs.run);
+  });
+  afterEach(async () => {
+    client.close();
+    for (const fake of fakes.splice(0)) await fake.stop();
+  });
+
+  it("lists every connected browser, most recently active first, marking the default", async () => {
+    const now = Date.now();
+    const firefox = await addHost({ name: "firefox", version: "140.0" }, now - 2000);
+    const edge = await addHost({ name: "edge", version: "125.0" }, now);
+    const chrome = await addHost(undefined, now - 1000);
+    expect(await client.listBrowsers()).toEqual([
+      { id: edge.hostId, browser: { name: "edge", version: "125.0" }, pid: process.pid, startedAt: expect.any(Number), lastActiveAt: now, isDefault: true },
+      { id: chrome.hostId, pid: process.pid, startedAt: expect.any(Number), lastActiveAt: now - 1000, isDefault: false },
+      { id: firefox.hostId, browser: { name: "firefox", version: "140.0" }, pid: process.pid, startedAt: expect.any(Number), lastActiveAt: now - 2000, isDefault: false },
+    ]);
+  });
+
+  it("routes to the most recently active browser by default", async () => {
+    const now = Date.now();
+    const firefox = await addHost({ name: "firefox", version: "140.0" }, now - 5000);
+    const edge = await addHost({ name: "edge", version: "125.0" }, now);
+    const pending = client.runBrowserCommand({ action: "tabs" });
+    await answer(edge, "edge-reply");
+    expect(await pending).toMatchObject({ ok: true, result: "edge-reply" });
+    expect(touchedBy(firefox)).toBe(0);
+  });
+
+  it("routes by browser name (case-insensitive) or by host id, whatever is most recent", async () => {
+    const now = Date.now();
+    const firefox = await addHost({ name: "firefox", version: "140.0" }, now - 5000);
+    const edge = await addHost({ name: "edge", version: "125.0" }, now);
+
+    const byName = client.runBrowserCommand({ action: "tabs" }, { browser: "Firefox" });
+    await answer(firefox, "ff");
+    expect(await byName).toMatchObject({ ok: true, result: "ff" });
+
+    const byId = client.runRecipe("spike_echo", {}, { browser: edge.hostId });
+    await answer(edge, "by-id");
+    expect(await byId).toMatchObject({ ok: true, result: "by-id" });
+    expect(touchedBy(firefox)).toBe(1);
+    expect(touchedBy(edge)).toBe(1);
+  });
+
+  it("among several browsers with the same name, picks the most recently active", async () => {
+    const now = Date.now();
+    const older = await addHost({ name: "chrome", version: "124.0" }, now - 5000);
+    const newer = await addHost({ name: "chrome", version: "125.0" }, now - 1000);
+    await addHost({ name: "edge", version: "125.0" }, now);
+    const pending = client.runBrowserCommand({ action: "tabs" }, { browser: "chrome" });
+    await answer(newer, "newer");
+    expect(await pending).toMatchObject({ result: "newer" });
+    expect(touchedBy(older)).toBe(0);
+  });
+
+  it("after calling a browser explicitly, that browser becomes the default", async () => {
+    const now = Date.now();
+    const firefox = await addHost({ name: "firefox", version: "140.0" }, now - 5000);
+    await addHost({ name: "edge", version: "125.0" }, now);
+    const explicit = client.runBrowserCommand({ action: "tabs" }, { browser: "firefox" });
+    await answer(firefox, 1);
+    await explicit;
+    const implicit = client.runBrowserCommand({ action: "tabs" });
+    await waitUntil(() => touchedBy(firefox) === 2);
+    expect(touchedBy(firefox)).toBe(2);
+    await answer(firefox, 2);
+    expect(await implicit).toMatchObject({ result: 2 });
+    expect((await client.listBrowsers())[0]!.id).toBe(firefox.hostId);
+  });
+
+  it("answers an unknown browser with invalid_request naming those that are connected, without calling any", async () => {
+    const firefox = await addHost({ name: "firefox", version: "140.0" });
+    const response = await client.runBrowserCommand({ action: "tabs" }, { browser: "safari" });
+    expect(response).toMatchObject({ ok: false, error: { code: "invalid_request" } });
+    const message = (response as { error: { message: string } }).error.message;
+    expect(message).toContain('"safari"');
+    expect(message).toContain("firefox");
+    expect(message).toContain(firefox.hostId);
+    await tick(30);
+    expect(firefox.connections).toHaveLength(0);
+  });
+
+  it("keeps ONE multiplexed connection per browser", async () => {
+    const now = Date.now();
+    const firefox = await addHost({ name: "firefox", version: "140.0" }, now - 5000);
+    const edge = await addHost({ name: "edge", version: "125.0" }, now);
+    const calls = [
+      client.runBrowserCommand({ action: "tabs" }, { browser: "firefox" }),
+      client.runBrowserCommand({ action: "tabs" }, { browser: "edge" }),
+      client.runBrowserCommand({ action: "snapshot" }, { browser: "firefox" }),
+      client.runBrowserCommand({ action: "snapshot" }, { browser: "edge" }),
+    ];
+    await waitUntil(() => touchedBy(firefox) === 2 && touchedBy(edge) === 2);
+    for (const fake of [firefox, edge]) {
+      const connection = fake.connections[0]!;
+      for (const request of connection.requests) connection.reply({ id: request.id, ok: true, result: fake.hostId });
     }
+    const responses = await Promise.all(calls);
+    expect(responses.map((r) => (r as { result: string }).result)).toEqual([firefox.hostId, edge.hostId, firefox.hostId, edge.hostId]);
+    expect(firefox.connections).toHaveLength(1);
+    expect(edge.connections).toHaveLength(1);
   });
 
-  it("still reaches the real host while an impostor squats the old name", async () => {
-    const impostor = await listenImpostor(oldPredictableName());
+  it("skips a stale most-recent entry, uses the live browser, and prunes the stale entry", async () => {
+    const now = Date.now();
+    const firefox = await addHost({ name: "firefox", version: "140.0" }, now - 5000);
+    await writeHostEntryFile(dirs.run, deadEntry(DEAD_HOST_ID, now));
+    const pending = client.runBrowserCommand({ action: "tabs" });
+    await answer(firefox, "alive");
+    expect(await pending).toMatchObject({ ok: true, result: "alive" });
+    expect(await entryFiles()).toEqual([`${firefox.hostId}.json`]);
+  });
+
+  it("prunes stale entries when listing, but keeps live ones", async () => {
+    const firefox = await addHost({ name: "firefox", version: "140.0" });
+    await writeHostEntryFile(dirs.run, deadEntry("fedcba9876543210"));
+    await writeHostEntryFile(dirs.run, deadEntry(DEAD_HOST_ID));
+    expect((await client.listBrowsers()).map((b) => b.id)).toEqual([firefox.hostId]);
+    expect(await entryFiles()).toEqual([`${firefox.hostId}.json`]);
+  });
+
+  it.skipIf(isWindows)("also removes the leftover socket file of a pruned host (POSIX)", async () => {
+    await mkdir(dirs.run, { recursive: true, mode: 0o700 });
+    const socket = endpointFor(DEAD_HOST_ID);
+    const child = spawn(process.execPath, ["-e", `require("net").createServer().listen(${JSON.stringify(socket)}, () => console.log("up"))`]);
+    await new Promise((r) => child.stdout.once("data", r));
+    child.kill("SIGKILL");
+    await new Promise((r) => child.once("exit", r));
+    expect((await lstat(socket)).isSocket()).toBe(true);
+    await writeHostEntryFile(dirs.run, deadEntry(DEAD_HOST_ID));
+    expect(await client.listBrowsers()).toEqual([]);
+    await expect(lstat(socket)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await entryFiles()).toEqual([]);
+  });
+
+  it("never falls back to another browser when the one asked for is gone", async () => {
+    const firefox = await addHost({ name: "firefox", version: "140.0" });
+    await writeHostEntryFile(dirs.run, deadEntry());
+    const response = await client.runBrowserCommand({ action: "tabs" }, { browser: "edge" });
+    expect(response).toMatchObject({ ok: false, error: { code: "invalid_request" } });
+    expect(touchedBy(firefox)).toBe(0);
+    expect(await entryFiles()).toEqual([`${firefox.hostId}.json`]);
+  });
+
+  it("works end to end with two real hosts, identified by what their extensions report", async () => {
+    const extA = fakeExtension();
+    const extB = fakeExtension();
+    const hostA = await startHost({ input: extA.input, output: extA.output, runDir: dirs.run, recipesDir: dirs.recipes, log: () => {} });
+    const hostB = await startHost({ input: extB.input, output: extB.output, runDir: dirs.run, recipesDir: dirs.recipes, log: () => {} });
     try {
-      const ext = fakeExtension();
-      host = await startHost({ input: ext.input, output: ext.output, socketPath: dirs.socket, recipesDir: dirs.recipes, log: () => {} });
-      const pending = runRecipe(dirs.socket, "spike_echo", { q: "real" });
-      const run = await ext.next();
-      ext.reply({ id: run.id, ok: true, result: { echoed: run.args.q } });
-      expect(await pending).toMatchObject({ ok: true, result: { echoed: "real" } });
-      expect(impostor.stats()).toEqual({ connections: 0, bytes: 0 });
+      extA.reply({ id: "i", type: "identify", browser: { name: "firefox", version: "140.0" } });
+      extB.reply({ id: "i", type: "identify", browser: { name: "chrome", version: "125.0" } });
+      await extA.next();
+      await extB.next();
+      expect(new Set((await client.listBrowsers()).map((b) => b.browser?.name))).toEqual(new Set(["firefox", "chrome"]));
+
+      const toChrome = client.runBrowserCommand({ action: "tabs" }, { browser: "chrome" });
+      const forB = await extB.next();
+      extB.reply({ id: forB.id, ok: true, result: "chrome-tabs" });
+      expect(await toChrome).toMatchObject({ ok: true, result: "chrome-tabs" });
+
+      const toFirefox = client.runRecipe("spike_echo", { q: "x" }, { browser: "firefox" });
+      const forA = await extA.next();
+      extA.reply({ id: forA.id, ok: true, result: "ff-run" });
+      expect(await toFirefox).toMatchObject({ ok: true, result: "ff-run" });
+
+      // The host that was last used is the default now.
+      const listed = await client.listBrowsers();
+      expect(listed[0]).toMatchObject({ id: hostA.hostId, isDefault: true });
     } finally {
-      await impostor.close();
-    }
-  });
-
-  it("reports a stale endpoint file (nothing listens on the pipe it names) as not running", async () => {
-    await mkdir(path.dirname(dirs.socket), { recursive: true });
-    await writeFile(dirs.socket, `${PIPE_A}\n`);
-    expect(await runRecipe(dirs.socket, "spike_echo", {})).toMatchObject(unavailable);
-  });
-
-  it("reports an endpoint file that is a directory as not running", async () => {
-    await mkdir(dirs.socket, { recursive: true });
-    expect(await runRecipe(dirs.socket, "spike_echo", {})).toMatchObject(unavailable);
-  });
-
-  it("does not connect to a pipe that is not a TabPilot random name, even if the endpoint file says so", async () => {
-    const other = String.raw`\\.\pipe\tabpilot-test-impostor-` + process.pid;
-    const impostor = await listenImpostor(other);
-    try {
-      await mkdir(path.dirname(dirs.socket), { recursive: true });
-      await writeFile(dirs.socket, other);
-      expect(await runRecipe(dirs.socket, "spike_echo", {})).toMatchObject(unavailable);
-      await tick(50);
-      expect(impostor.stats().connections).toBe(0);
-    } finally {
-      await impostor.close();
+      await hostA.close();
+      await hostB.close();
     }
   });
 });
@@ -300,13 +519,12 @@ function lines(...messages: unknown[]): string {
 }
 
 describe("persistent connection (BridgeClient)", () => {
-  const unavailable = { ok: false, error: { code: "bridge_unavailable", message: "TabPilot is not running: open Firefox with the TabPilot extension enabled" } };
   let fake: ReturnType<typeof fakeBridgeHost>;
   let client: BridgeClient;
 
   beforeEach(() => {
-    fake = fakeBridgeHost(dirs.socket);
-    client = new BridgeClient(dirs.socket);
+    fake = fakeBridgeHost(dirs.run);
+    client = new BridgeClient(dirs.run);
   });
   afterEach(async () => {
     client.close();
@@ -419,7 +637,6 @@ describe("persistent connection (BridgeClient)", () => {
     await fake.start();
     await warmUp();
     await fake.stop();
-    await rm(dirs.socket, { force: true });
     expect(await client.runBrowserCommand({ action: "tabs" })).toMatchObject(unavailable);
 
     await fake.start();
@@ -528,55 +745,38 @@ describe("persistent connection (BridgeClient)", () => {
     expect(handles()).toBe(idle);
   });
 
-  // The endpoint resolution and its security checks run on EVERY connect, reconnects included.
-  describe.skipIf(!isWindows)("reconnect re-reads the endpoint file (Windows)", () => {
-    it("treats a stale endpoint file left behind by a dead host as not running", async () => {
-      await fake.start();
-      await warmUp();
-      await fake.stop();
-      await writeFile(dirs.socket, `${PIPE_A}\n`);
+  // Entry validation and the directory checks run on EVERY connect, reconnects included.
+  it("refuses a replaced entry naming a foreign endpoint, and never connects to it", async () => {
+    await fake.start();
+    await warmUp();
+    await fake.stop();
+    await fake.unregister();
+    const impostor = await listenImpostor(foreignEndpoint());
+    try {
+      await writeHostEntryFile(dirs.run, { ...deadEntry(), endpoint: foreignEndpoint() });
       expect(await client.runBrowserCommand({ action: "tabs" })).toMatchObject(unavailable);
-    });
-
-    it("refuses a replaced endpoint file naming a pipe that is not a TabPilot name, and never connects to it", async () => {
-      await fake.start();
-      await warmUp();
-      await fake.stop();
-
-      const other = String.raw`\\.\pipe\tabpilot-test-impostor-` + process.pid;
-      let impostorConnections = 0;
-      const impostor = net.createServer((socket) => {
-        impostorConnections += 1;
-        socket.on("error", () => {});
-      });
-      await new Promise<void>((resolve) => impostor.listen(other, resolve));
-      try {
-        await writeFile(dirs.socket, other);
-        expect(await client.runBrowserCommand({ action: "tabs" })).toMatchObject(unavailable);
-        await tick(50);
-        expect(impostorConnections).toBe(0);
-      } finally {
-        await new Promise<void>((resolve) => impostor.close(() => resolve()));
-      }
-    });
-
-    it("refuses an endpoint file turned into a directory", async () => {
-      await fake.start();
-      await warmUp();
-      await fake.stop();
-      await rm(dirs.socket, { force: true });
-      await mkdir(dirs.socket);
-      expect(await client.runBrowserCommand({ action: "tabs" })).toMatchObject(unavailable);
-    });
+      await tick(50);
+      expect(impostor.connections()).toBe(0);
+    } finally {
+      await impostor.close();
+    }
   });
 
-  describe.skipIf(isWindows)("reconnect re-checks the socket directory (POSIX)", () => {
-    it("refuses to reconnect once the socket directory became writable by others", async () => {
+  it("treats a stale entry left behind by a dead host as not running", async () => {
+    await fake.start();
+    await warmUp();
+    await fake.stop();
+    expect(await client.runBrowserCommand({ action: "tabs" })).toMatchObject(unavailable);
+    expect(await entryFiles()).toEqual([]);
+  });
+
+  describe.skipIf(isWindows)("reconnect re-checks the run directory (POSIX)", () => {
+    it("refuses to reconnect once the run directory became writable by others", async () => {
       await fake.start();
       await warmUp();
       await fake.stop();
       await fake.start();
-      await chmod(path.dirname(dirs.socket), 0o777);
+      await chmod(dirs.run, 0o777);
       const response = await client.runBrowserCommand({ action: "tabs" });
       expect(response).toMatchObject({ ok: false, error: { code: "bridge_unavailable" } });
       expect((response as { error: { message: string } }).error.message).toContain("writable by other users");
@@ -591,7 +791,7 @@ describe.skipIf(!process.env.TABPILOT_BENCH)("round-trip latency, per-call conne
   const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)]!;
 
   it(`times ${N} sequential round trips against an instantly answering fake host`, async () => {
-    const fake = fakeBridgeHost(dirs.socket);
+    const fake = fakeBridgeHost(dirs.run);
     await fake.start();
     // Answer every request on every connection as soon as it shows up.
     const answered = new WeakMap<object, number>();
@@ -619,9 +819,9 @@ describe.skipIf(!process.env.TABPILOT_BENCH)("round-trip latency, per-call conne
       return { total: samples.reduce((a, b) => a + b, 0), median: median(samples) };
     };
     try {
-      await runBrowserCommand(dirs.socket, { action: "tabs" }); // warm up
-      const perCall = await time(() => runBrowserCommand(dirs.socket, { action: "tabs" }));
-      const persistent = new BridgeClient(dirs.socket);
+      await runBrowserCommand(dirs.run, { action: "tabs" }); // warm up
+      const perCall = await time(() => runBrowserCommand(dirs.run, { action: "tabs" }));
+      const persistent = new BridgeClient(dirs.run);
       await persistent.runBrowserCommand({ action: "tabs" }); // the one connect
       const reused = await time(() => persistent.runBrowserCommand({ action: "tabs" }));
       persistent.close();

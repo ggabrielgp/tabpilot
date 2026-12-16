@@ -174,4 +174,30 @@ describe("i18n", () => {
     const s = getStrings("de" as Locale);
     expect(s.agentActive).toBe("Agent active");
   });
+
+  it("has English and neutral Spanish strings for the connection control", () => {
+    const en = getStrings("en").sidebar;
+    expect(en.connectionTitle).toBe("Agent connection");
+    expect(en.connectionConnected).toBe("Connected to the agent");
+    expect(en.connectionDisconnected).toBe("Disconnected by you");
+    expect(en.connectionDisconnectedHint).toBe("The agent cannot use this browser until you connect again.");
+    expect(en.connectionUnavailable).toBe("Cannot reach the agent bridge");
+    expect(en.connectionCause("Native host has exited.")).toBe("Cause: Native host has exited.");
+    expect(en.connectionRetryIn(2000)).toBe("Retrying in 2 s");
+    expect(en.connectionDisconnectBtn).toBe("Disconnect");
+    expect(en.connectionConnectBtn).toBe("Connect");
+    expect(en.connectionRetryBtn).toBe("Retry now");
+
+    const es = getStrings("es").sidebar;
+    expect(es.connectionTitle).toBe("Conexión con el agente");
+    expect(es.connectionConnected).toBe("Conectado al agente");
+    expect(es.connectionDisconnected).toBe("Desconectado por ti");
+    expect(es.connectionDisconnectedHint).toBe("El agente no puede usar este navegador hasta que vuelvas a conectar.");
+    expect(es.connectionUnavailable).toBe("No se puede alcanzar el puente del agente");
+    expect(es.connectionCause("Native host has exited.")).toBe("Causa: Native host has exited.");
+    expect(es.connectionRetryIn(2000)).toBe("Reintentando en 2 s");
+    expect(es.connectionDisconnectBtn).toBe("Desconectar");
+    expect(es.connectionConnectBtn).toBe("Conectar");
+    expect(es.connectionRetryBtn).toBe("Reintentar ahora");
+  });
 });

@@ -4,7 +4,14 @@ import { firefoxAgentAdapter } from "@/lib/firefox-agent-adapter";
 import { firefoxDriver } from "@/lib/firefox-driver";
 import { normalizeLocale } from "@/lib/i18n";
 import { normalizePillCorner } from "@/lib/live-overlay";
-import { NATIVE_HOST, createHostClient, handleNativeMessage, nextReconnectDelay } from "@/lib/native-bridge";
+import {
+  NATIVE_HOST,
+  createConnectionManager,
+  createHostClient,
+  detectBrowserIdentity,
+  handleNativeMessage,
+  type ManagedPort,
+} from "@/lib/native-bridge";
 import { createRecorderSession, type RecorderContentEvent, type SidebarCommand } from "@/lib/recorder-session";
 
 const RECONNECT_ALARM = "tabpilot-reconnect";
@@ -12,20 +19,20 @@ const RECORDER_SCRIPT = "/content-scripts/recorder.js";
 const CONFIG_STORAGE_KEY = "tabpilot:config";
 const LOCALE_STORAGE_KEY = "tabpilot:locale";
 const PILL_CORNER_STORAGE_KEY = "tabpilot:pillCorner";
+const DISCONNECTED_STORAGE_KEY = "tabpilot:disconnectedByUser";
 
 /**
- * Keeps one native messaging port open to the TabPilot host and coordinates
+ * Keeps one native messaging port open to the TabPilot host (until the user chooses Disconnect in the sidebar)
+ * and coordinates
  * the live Agent Space and recorder/editor sidebar with browser tabs and
  * the native host recipe store.
  */
 export default defineBackground(() => {
-  let port: Browser.runtime.Port | undefined;
-  let delay = 0;
-  let retry: ReturnType<typeof setTimeout> | undefined;
   let currentConfig: UserConfig = UserConfigSchema.parse({});
   let configEpoch = 0;
 
-  const hostClient = createHostClient(() => port);
+  // `connection` is created below; the host client only calls this once a request is made.
+  const hostClient = createHostClient(() => connection.getPort());
 
   let session: ReturnType<typeof createRecorderSession> | undefined;
   const agentSpace = createAgentSpace(firefoxAgentAdapter, {
@@ -69,7 +76,7 @@ export default defineBackground(() => {
       // Storage may be unavailable in restricted contexts; keep current config.
     }
 
-    if (!port) return;
+    if (!connection.getPort()) return;
     try {
       const hostConfig = await hostClient.getConfig();
       if (configEpoch !== epoch) return;
@@ -94,7 +101,7 @@ export default defineBackground(() => {
     await browser.storage?.local
       ?.set({ [CONFIG_STORAGE_KEY]: next, [LOCALE_STORAGE_KEY]: next.locale })
       .catch(() => {});
-    if (port) {
+    if (connection.getPort()) {
       await hostClient.setConfig(next).catch(() => {});
     }
     session?.onConfigChange();
@@ -112,7 +119,7 @@ export default defineBackground(() => {
     async sendToTab(tabId, message) {
       return browser.tabs.sendMessage(tabId, message);
     },
-    isHostConnected: () => port !== undefined,
+    isHostConnected: () => connection.getPort() !== undefined,
     saveRecipe: (recipe) => hostClient.saveRecipe(recipe),
     listRecipes: () => hostClient.listRecipes(),
     deleteRecipe: (name) => hostClient.deleteRecipe(name),
@@ -130,35 +137,59 @@ export default defineBackground(() => {
     },
   });
 
-  const connect = () => {
-    clearTimeout(retry);
-    if (port) return;
-    const connectedAt = Date.now();
-    const current = browser.runtime.connectNative(NATIVE_HOST);
-    port = current;
-    console.info(`TabPilot: connected to native host "${NATIVE_HOST}"`);
-    session?.onHostConnectionChange();
+  const identify = async (): Promise<void> => {
+    const nav = navigator as unknown as {
+      userAgentData?: { brands: Array<{ brand: string; version: string }> };
+      brave?: { isBrave?: () => Promise<boolean> };
+    };
+    const runtime = browser.runtime as unknown as { getBrowserInfo?: () => Promise<{ name: string; version: string }> };
+    const identity = await detectBrowserIdentity({
+      getBrowserInfo: runtime.getBrowserInfo?.bind(runtime),
+      userAgentData: nav.userAgentData,
+      userAgent: navigator.userAgent,
+      isBrave: nav.brave?.isBrave?.bind(nav.brave),
+    });
+    await hostClient.identify(identity);
+  };
 
-    current.onMessage.addListener(async (message: unknown) => {
+  const connection = createConnectionManager<ManagedPort>({
+    connectNative: () => browser.runtime.connectNative(NATIVE_HOST) as unknown as ManagedPort,
+    // Chromium reports why a native port closed on runtime.lastError, Firefox on port.error.
+    lastError: () => browser.runtime.lastError?.message,
+    async loadDisconnectedByUser() {
+      const stored = await browser.storage?.local?.get(DISCONNECTED_STORAGE_KEY);
+      return stored?.[DISCONNECTED_STORAGE_KEY] === true;
+    },
+    async saveDisconnectedByUser(value) {
+      await browser.storage?.local?.set({ [DISCONNECTED_STORAGE_KEY]: value });
+    },
+    setTimer: (callback, ms) => setTimeout(callback, ms),
+    clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+    now: () => Date.now(),
+    async onMessage(current, message) {
       if (hostClient.handleIncoming(message)) return;
       const response = await handleNativeMessage(message, firefoxDriver, agentSpace);
       if (response) current.postMessage(response);
       else console.warn("TabPilot: ignoring native message without id", message);
-    });
-
-    current.onDisconnect.addListener((p) => {
-      port = undefined;
-      delay = nextReconnectDelay(delay, Date.now() - connectedAt);
-      // Firefox reports the reason on port.error, Chromium on runtime.lastError.
-      const reason = (p as { error?: { message?: string } }).error?.message ?? browser.runtime.lastError?.message;
+    },
+    onConnected() {
+      console.info(`TabPilot: connected to native host "${NATIVE_HOST}"`);
+      session?.onHostConnectionChange();
+      // The host cannot tell which browser it runs in: tell it, so the agent can list and choose browsers.
+      void identify().catch((error) => console.warn("TabPilot: could not identify this browser to the host", error));
+      void syncConfigFromStorageAndHost();
+    },
+    onPortClosed(reason) {
       hostClient.onDisconnect(reason);
       session?.onHostConnectionChange();
-      console.warn(`TabPilot: native host disconnected (${reason ?? "no error"}); retrying in ${delay} ms`);
-      retry = setTimeout(connect, delay);
-    });
+      console.warn(`TabPilot: native host closed (${reason})`);
+    },
+  });
 
-    void syncConfigFromStorageAndHost();
-  };
+  // Tell the sidebar whenever the real connection state changes.
+  connection.subscribe((state) => {
+    void browser.runtime.sendMessage({ type: "tabpilot:connection-state", state }).catch(() => {});
+  });
 
   browser.runtime.onMessage.addListener((raw: unknown, sender) => {
     const msg = raw as
@@ -169,6 +200,7 @@ export default defineBackground(() => {
           corner?: unknown;
           promptType?: unknown;
           origin?: unknown;
+          action?: unknown;
         } & Partial<Omit<RecorderContentEvent, "event">>)
       | null;
     if (!msg || typeof msg !== "object") return undefined;
@@ -177,6 +209,15 @@ export default defineBackground(() => {
       // Security (S4): only extension pages (sidebar), never content scripts in web tabs.
       if (sender.tab) return undefined;
       return session?.handleSidebarCommand(msg.command);
+    }
+
+    if (msg.type === "tabpilot:connection") {
+      // Security: only extension pages (sidebar), never content scripts in web tabs.
+      if (sender.tab) return undefined;
+      if (msg.action === "connect") return connection.connect().then(() => connection.getState());
+      if (msg.action === "disconnect") return connection.disconnect().then(() => connection.getState());
+      if (msg.action === "get") return Promise.resolve(connection.getState());
+      return undefined;
     }
 
     if (msg.type === "tabpilot:recorder-event" && typeof sender.tab?.id === "number" && msg.event) {
@@ -254,9 +295,9 @@ export default defineBackground(() => {
 
   browser.alarms.create(RECONNECT_ALARM, { periodInMinutes: 1 });
   browser.alarms.onAlarm.addListener((alarm) => {
-    if (alarm.name === RECONNECT_ALARM) connect();
+    if (alarm.name === RECONNECT_ALARM) void connection.ensure();
   });
 
   void syncConfigFromStorageAndHost();
-  connect();
+  void connection.start();
 });

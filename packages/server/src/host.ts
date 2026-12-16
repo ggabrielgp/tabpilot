@@ -14,34 +14,32 @@ import {
   encodeLine,
   encodeNativeMessage,
   type BridgeError,
+  type HostEntry,
   type HostResponse,
   type NativeBrowser,
   type NativeRun,
   type RunResponse,
 } from "@tabpilot/shared";
-import { readEndpointFile } from "./bridge-client.js";
+import { readHostEntry } from "./bridge-client.js";
 import { ConfigError, loadConfig, saveConfig } from "./config.js";
-import { checkPrivateDir, newPipeName } from "./paths.js";
+import { checkPrivateDir, hostSocketPath, hostsDir, newHostId, newPipeName } from "./paths.js";
 import { RecipeLoadError, deleteRecipe, listRecipes, loadRecipe, saveRecipe } from "./recipes.js";
 
 /**
- * The native messaging host. Firefox launches it when the extension calls
- * `connectNative`; it talks to the extension over stdin/stdout and serves MCP
- * servers on a local-only endpoint: a named pipe with a random name on Windows (published in an
- * endpoint file in the per-user data dir), a private Unix socket elsewhere (see
- * odd/tasks/t1-scaffold.md L2 and paths.ts `socketPath`).
+ * The native messaging host. The browser launches one per connected extension when it calls `connectNative`;
+ * it talks to the extension over stdin/stdout and serves MCP servers on its OWN local-only endpoint: a named pipe
+ * with a random name on Windows, a private Unix socket `<run>/<hostId>.sock` elsewhere. It registers itself in
+ * `<run>/hosts/<hostId>.json` (endpoint, browser name and version as the extension reports them, pid, start time,
+ * last activity), so any number of browsers can be connected at once and the MCP server can list and choose
+ * between them (bridge-client.ts). It removes only its own entry when it closes. See paths.ts `runDir`.
  */
 export interface HostOptions {
   /** Browser -> host native messages (process.stdin). */
   input: Readable;
   /** Host -> browser native messages (process.stdout). Nothing else may write here. */
   output: Writable;
-  /**
-   * Bridge endpoint locator from `socketPath()`. POSIX: the Unix socket path the host listens on.
-   * Windows: the endpoint file; the host listens on a fresh random named pipe and publishes its name
-   * there (atomically), and removes the file again on close if it still names that pipe.
-   */
-  socketPath: string;
+  /** The per-user run directory (paths.ts `runDir()`): holds `hosts/` and, on POSIX, the host's socket. */
+  runDir: string;
   recipesDir: string;
   /** Optional path to user config JSON; defaults to `<dirname(recipesDir)>/config.json`. */
   configPath?: string;
@@ -49,26 +47,27 @@ export interface HostOptions {
 }
 
 export interface Host {
+  /** This host's id: its registry entry is `<run>/hosts/<hostId>.json`. */
+  hostId: string;
+  /** The named pipe (Windows) or socket path (POSIX) this host listens on. */
+  endpoint: string;
   close(): Promise<void>;
   /** Resolves once the host has shut down (browser closed the port, or close()). */
   closed: Promise<void>;
 }
 
 export async function startHost(options: HostOptions): Promise<Host> {
-  const { input, output, socketPath, recipesDir } = options;
+  const { input, output, runDir, recipesDir } = options;
   const configPath = options.configPath ?? path.join(path.dirname(recipesDir), "config.json");
   const log = options.log ?? ((message: string) => process.stderr.write(`tabpilot-host: ${message}\n`));
 
-  // Windows: no socket file, directory mode or inode; the host listens on a random pipe and the
-  // endpoint file (`socketPath`) tells clients its name. Elsewhere `socketPath` is the socket itself.
+  // Every host has its own endpoint, so a second browser never blocks (or is blocked by) the first. Windows:
+  // an unpredictable pipe name, reachable only through the registry entry. POSIX: a socket in the private run dir.
   const isPipe = process.platform === "win32";
-  let listenAddress = socketPath;
-  if (isPipe) {
-    await prepareEndpointFile(socketPath);
-    listenAddress = newPipeName();
-  } else {
-    await prepareSocketPath(socketPath);
-  }
+  await ensurePrivateDir(runDir);
+  await ensurePrivateDir(hostsDir(runDir));
+  const hostId = newHostId();
+  const listenAddress = isPipe ? newPipeName() : hostSocketPath(runDir, hostId);
 
   let nextId = 0;
   const pending = new Map<string, { socket: net.Socket; clientId: string }>();
@@ -98,16 +97,17 @@ export async function startHost(options: HostOptions): Promise<Host> {
         return fail(socket, parsedBrowser.data.id, "extension_unavailable", "the browser extension is not connected");
       }
 
-      const hostId = `h${++nextId}`;
-      const nativeBrowser: NativeBrowser = { id: hostId, type: "browser", command: parsedBrowser.data.command };
+      const nativeId = `h${++nextId}`;
+      const nativeBrowser: NativeBrowser = { id: nativeId, type: "browser", command: parsedBrowser.data.command };
       let frame: Uint8Array;
       try {
         frame = encodeNativeMessage(nativeBrowser);
       } catch (error) {
         return fail(socket, parsedBrowser.data.id, "invalid_request", (error as Error).message);
       }
-      pending.set(hostId, { socket, clientId: parsedBrowser.data.id });
+      pending.set(nativeId, { socket, clientId: parsedBrowser.data.id });
       output.write(frame);
+      touch();
       return;
     }
 
@@ -132,16 +132,17 @@ export async function startHost(options: HostOptions): Promise<Host> {
     }
     if (socket.destroyed) return;
 
-    const hostId = `h${++nextId}`;
-    const run: NativeRun = { id: hostId, type: "run", recipe, args: request.args };
+    const nativeId = `h${++nextId}`;
+    const run: NativeRun = { id: nativeId, type: "run", recipe, args: request.args };
     let frame: Uint8Array;
     try {
       frame = encodeNativeMessage(run);
     } catch (error) {
       return fail(socket, request.id, "invalid_request", (error as Error).message);
     }
-    pending.set(hostId, { socket, clientId: request.id });
+    pending.set(nativeId, { socket, clientId: request.id });
     output.write(frame);
+    touch();
   }
 
   const server = net.createServer((socket) => {
@@ -169,9 +170,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 
   await new Promise<void>((resolve, reject) => {
     const onError = (error: NodeJS.ErrnoException) => {
-      // On Windows a second listener on a live pipe name fails with EADDRINUSE (the first-instance
-      // flag makes the name exclusive); on POSIX this only happens if another host won the race.
-      reject(error.code === "EADDRINUSE" ? new Error(`another TabPilot host is already listening on ${listenAddress}`) : error);
+      reject(error.code === "EADDRINUSE" ? new Error(`the TabPilot endpoint ${listenAddress} is already in use`) : error);
     };
     server.once("error", onError);
     server.listen(listenAddress, () => {
@@ -181,21 +180,44 @@ export async function startHost(options: HostOptions): Promise<Host> {
   });
   let ourInode = 0;
   let ourDevice = 0;
-  if (isPipe) {
-    // Clients find the pipe only through this file, so publish it once the pipe is accepting.
-    try {
-      await publishEndpointFile(socketPath, listenAddress);
-    } catch (error) {
-      server.close();
-      throw error;
-    }
-  } else {
-    await chmod(socketPath, 0o600);
-    ({ ino: ourInode, dev: ourDevice } = await stat(socketPath));
+  if (!isPipe) {
+    await chmod(listenAddress, 0o600);
+    ({ ino: ourInode, dev: ourDevice } = await stat(listenAddress));
   }
-  log(isPipe ? `listening on ${listenAddress} (published in ${socketPath})` : `listening on ${socketPath}`);
 
-  const HOST_REQUEST_TYPES = new Set(["save_recipe", "list_recipes", "delete_recipe", "get_config", "set_config"]);
+  // Clients find the host only through its registry entry, so publish it once the endpoint is accepting.
+  const startedAt = Date.now();
+  const entry: HostEntry = { hostId, endpoint: listenAddress, pid: process.pid, startedAt, lastActiveAt: startedAt };
+  try {
+    await writeHostEntry(runDir, entry);
+  } catch (error) {
+    server.close();
+    throw error;
+  }
+  log(`listening on ${listenAddress} as host ${hostId} (registered in ${hostsDir(runDir)})`);
+
+  // Writes of the entry are serialized and coalesced: a burst of requests costs at most one extra write.
+  let entryRemoved = false;
+  let writeChain: Promise<void> = Promise.resolve();
+  let queuedWrite: Promise<void> | undefined;
+  const persistEntry = (): Promise<void> => {
+    if (!queuedWrite) {
+      const run = writeChain.then(async () => {
+        queuedWrite = undefined;
+        if (!entryRemoved) await writeHostEntry(runDir, entry);
+      });
+      queuedWrite = run;
+      writeChain = run.catch(() => {});
+    }
+    return queuedWrite;
+  };
+  /** The host just did something for the agent: remember when, so "most recently active" is right. */
+  const touch = () => {
+    entry.lastActiveAt = Math.max(Date.now(), entry.lastActiveAt + 1);
+    persistEntry().catch((error) => log(`updating the registry entry failed: ${(error as Error).message}`));
+  };
+
+  const HOST_REQUEST_TYPES = new Set(["save_recipe", "list_recipes", "delete_recipe", "get_config", "set_config", "identify"]);
 
   const sendHostResponse = (response: HostResponse) => {
     if (output.destroyed || output.writableEnded) return;
@@ -244,6 +266,18 @@ export async function startHost(options: HostOptions): Promise<Host> {
 
     const request = parsed.data;
     switch (request.type) {
+      case "identify": {
+        entry.browser = request.browser;
+        entry.lastActiveAt = Math.max(Date.now(), entry.lastActiveAt + 1);
+        try {
+          await persistEntry();
+          sendHostResponse({ id, type: "host_response", ok: true, data: { hostId } });
+        } catch (error) {
+          log(`publishing the browser identity failed: ${(error as Error).message}`);
+          failHost(id, "internal", "could not publish the browser identity");
+        }
+        return;
+      }
       case "save_recipe": {
         try {
           const saved = await saveRecipe(request.recipe, recipesDir);
@@ -356,8 +390,10 @@ export async function startHost(options: HostOptions): Promise<Host> {
   function close(): Promise<void> {
     closing ??= (async () => {
       input.off("data", onNativeData);
-      // Stop advertising the pipe first so new clients see "not running" rather than a closing host.
-      if (isPipe) await removeEndpointFileIfOurs(socketPath, listenAddress);
+      // Stop advertising first so new clients do not find a closing host. Only our own entry goes.
+      entryRemoved = true;
+      await writeChain;
+      await removeHostEntryIfOurs(runDir, hostId, listenAddress);
       for (const [, entry] of pending) {
         send(entry.socket, { id: entry.clientId, ok: false, error: { code: "extension_unavailable", message: "the browser closed the TabPilot native host" } });
       }
@@ -368,10 +404,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
         setTimeout(() => sockets.forEach((s) => s.destroy()), 100).unref();
       });
       if (!isPipe) {
-        // Node already unlinks the path in server.close(). A newer host may have
-        // bound the same path while we drained clients: only remove our own inode.
-        const current = await lstat(socketPath).catch(() => undefined);
-        if (current && current.ino === ourInode && current.dev === ourDevice) await unlink(socketPath).catch(() => {});
+        // Node already unlinks the path in server.close(); make sure of it, but only our own inode.
+        const current = await lstat(listenAddress).catch(() => undefined);
+        if (current && current.ino === ourInode && current.dev === ourDevice) await unlink(listenAddress).catch(() => {});
       }
       log("closed");
       resolveClosed();
@@ -384,91 +419,53 @@ export async function startHost(options: HostOptions): Promise<Host> {
   input.once("close", () => void close());
   output.on("error", () => void close());
 
-  return { close, closed };
+  return { hostId, endpoint: listenAddress, close, closed };
 }
 
 /**
- * Windows only. Creates the endpoint file's directory (inside the per-user profile, so it inherits
- * the user-only ACL) and refuses to start when the endpoint file names a live host. A missing,
- * stale (nothing listens on the named pipe) or unrecognisable file is replaced by `publishEndpointFile`;
- * anything that is not a regular file (directory, junction, symlink) is never replaced.
+ * Makes sure `dir` is a real directory (not a symlink or junction, not a file), creating it when missing.
+ * On POSIX it must also be owned by the current user and is tightened to 0700. On Windows the directories
+ * live in the per-user profile, whose default ACL grants access only to the user, SYSTEM and administrators.
  */
-async function prepareEndpointFile(file: string): Promise<void> {
-  await mkdir(path.dirname(file), { recursive: true });
-  let existing;
-  try {
-    existing = await lstat(file);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+async function ensurePrivateDir(dir: string): Promise<void> {
+  const existing = await lstat(dir).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
     throw error;
-  }
-  if (!existing.isFile()) throw new Error(`${file} exists and is not a regular file`);
-
-  const pipe = await readEndpointFile(file);
-  if (pipe && (await isPipeAlive(pipe))) throw new Error(`another TabPilot host is already listening on ${pipe}`);
-}
-
-/** Connects to `pipe` once: true when a host accepts, false when no pipe of that name exists. */
-function isPipeAlive(pipe: string): Promise<boolean> {
-  return new Promise((resolve, reject) => {
-    const probe = net.connect(pipe);
-    probe.once("connect", () => {
-      probe.destroy();
-      resolve(true);
-    });
-    probe.once("error", (error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT" || error.code === "ECONNREFUSED") resolve(false);
-      else reject(error);
-    });
   });
+  if (!existing) await mkdir(dir, { recursive: true, mode: 0o700 });
+  else if (existing.isSymbolicLink() || !existing.isDirectory()) throw new Error(`${dir} is not a directory`);
+  if (process.platform !== "win32") await checkPrivateDir(dir, { tighten: true });
 }
 
-/** Writes `<pipe>\n` to a temporary file next to `file` and renames it into place, so readers never see a partial name. */
-async function publishEndpointFile(file: string, pipe: string): Promise<void> {
-  const temporary = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+/**
+ * Atomically writes a host's registry entry: a temporary file next to it is renamed into place, so readers
+ * never see a partial entry. Only ever creates `<hostId>.json` for the entry's own id.
+ */
+async function writeHostEntry(run: string, entry: HostEntry): Promise<void> {
+  const dir = hostsDir(run);
+  const target = path.join(dir, `${entry.hostId}.json`);
+  const temporary = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   try {
-    await writeFile(temporary, `${pipe}\n`, { flag: "wx" });
-    await rename(temporary, file);
+    await writeFile(temporary, `${JSON.stringify(entry)}\n`, { flag: "wx", mode: 0o600 });
+    // Windows can briefly refuse to replace a file a reader has open.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await rename(temporary, target);
+        return;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (attempt >= 4 || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 20 * (attempt + 1)));
+      }
+    }
   } catch (error) {
     await unlink(temporary).catch(() => {});
     throw error;
   }
 }
 
-/** Removes the endpoint file only while it still names our own pipe (a newer host may have replaced it). */
-async function removeEndpointFileIfOurs(file: string, pipe: string): Promise<void> {
-  if ((await readEndpointFile(file)) === pipe) await unlink(file).catch(() => {});
-}
-
-/**
- * POSIX only. Ensures a private socket directory (real directory, owned by the current user,
- * tightened to 0700) and clears a stale socket; never deletes anything else.
- */
-async function prepareSocketPath(socketPath: string): Promise<void> {
-  const dir = path.dirname(socketPath);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  await checkPrivateDir(dir, { tighten: true });
-
-  let existing;
-  try {
-    existing = await lstat(socketPath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-    throw error;
-  }
-  if (!existing.isSocket()) throw new Error(`${socketPath} exists and is not a socket`);
-
-  const alive = await new Promise<boolean>((resolve, reject) => {
-    const probe = net.connect(socketPath);
-    probe.once("connect", () => {
-      probe.destroy();
-      resolve(true);
-    });
-    probe.once("error", (error: NodeJS.ErrnoException) => {
-      if (error.code === "ECONNREFUSED") resolve(false);
-      else reject(error);
-    });
-  });
-  if (alive) throw new Error(`another TabPilot host is already listening on ${socketPath}`);
-  await unlink(socketPath);
+/** Removes the host's own entry, and only while it still validly names this host's own endpoint. */
+async function removeHostEntryIfOurs(run: string, hostId: string, endpoint: string): Promise<void> {
+  const entry = await readHostEntry(run, hostId);
+  if (entry?.endpoint === endpoint) await unlink(path.join(hostsDir(run), `${hostId}.json`)).catch(() => {});
 }

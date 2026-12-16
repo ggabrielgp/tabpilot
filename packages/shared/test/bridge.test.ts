@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   BrowserRequestSchema,
+  BrowserInfoSchema,
   DeleteRecipeRequestSchema,
   GetConfigRequestSchema,
+  HostEntrySchema,
   HostRequestSchema,
   HostResponseSchema,
   ListRecipesRequestSchema,
@@ -231,5 +233,37 @@ describe("bridge protocol", () => {
         extra: true,
       }).success,
     ).toBe(false);
+  });
+
+  it("accepts an identify request carrying the browser name and version, and nothing else", () => {
+    const req = { id: "i1", type: "identify", browser: { name: "edge", version: "125.0.1" } };
+    expect(HostRequestSchema.parse(req)).toEqual(req);
+    expect(HostRequestSchema.safeParse({ ...req, extra: 1 }).success).toBe(false);
+    expect(HostRequestSchema.safeParse({ id: "i1", type: "identify" }).success).toBe(false);
+  });
+
+  it.each(["Chrome", "", "a b", "chrome/../x", "x".repeat(33), "1chrome", "bad/name"])(
+    "refuses the browser name %j",
+    (name) => {
+      expect(BrowserInfoSchema.safeParse({ name, version: "1" }).success).toBe(false);
+    },
+  );
+
+  it("validates host registry entries strictly", () => {
+    const entry = {
+      hostId: "0123456789abcdef",
+      endpoint: String.raw`\\.\pipe\tabpilot-0123456789abcdef0123456789abcdef`,
+      browser: { name: "firefox", version: "140.0" },
+      pid: 42,
+      startedAt: 1_700_000_000_000,
+      lastActiveAt: 1_700_000_000_500,
+    };
+    expect(HostEntrySchema.parse(entry)).toEqual(entry);
+    const { browser: _browser, ...withoutBrowser } = entry;
+    expect(HostEntrySchema.parse(withoutBrowser)).toEqual(withoutBrowser);
+    expect(HostEntrySchema.safeParse({ ...entry, hostId: "../../evil" }).success).toBe(false);
+    expect(HostEntrySchema.safeParse({ ...entry, hostId: "0123456789ABCDEF" }).success).toBe(false);
+    expect(HostEntrySchema.safeParse({ ...entry, pid: 0 }).success).toBe(false);
+    expect(HostEntrySchema.safeParse({ ...entry, extra: true }).success).toBe(false);
   });
 });

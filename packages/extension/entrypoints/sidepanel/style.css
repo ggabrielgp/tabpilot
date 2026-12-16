@@ -990,3 +990,54 @@ body,
     transition: none;
   }
 }
+
+/* Connection control (Agent tab): real link state + Connect / Disconnect */
+.connection-card {
+  background: var(--surface);
+  border: 1.5px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.connection-card--unavailable {
+  border-color: var(--warn-dot);
+  background: var(--warn-bg);
+}
+
+.connection-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.connection-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ok-dot);
+  flex: none;
+}
+
+.connection-dot--disconnected {
+  background: var(--border);
+}
+
+.connection-dot--unavailable {
+  background: var(--warn-dot);
+}
+
+.connection-detail {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.connection-card--unavailable .connection-detail {
+  color: var(--warn-text);
+}

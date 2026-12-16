@@ -103,13 +103,50 @@ export const SetConfigRequestSchema = z.strictObject({
   config: UserConfigSchema,
 });
 
+/**
+ * Which browser a native host runs in, as reported by the extension itself (the host cannot tell).
+ * `name` is a lowercase id the agent can use as a selector ("firefox", "chrome", "edge", "brave", ...).
+ */
+export const BrowserInfoSchema = z.strictObject({
+  name: z.string().regex(/^[a-z][a-z0-9-]{0,31}$/),
+  version: z.string().max(64),
+});
+
+/** The extension announces its browser right after it connects; the host publishes it in its registry entry. */
+export const IdentifyRequestSchema = z.strictObject({
+  id: RequestId,
+  type: z.literal("identify"),
+  browser: BrowserInfoSchema,
+});
+
 export const HostRequestSchema = z.discriminatedUnion("type", [
   SaveRecipeRequestSchema,
   ListRecipesRequestSchema,
   DeleteRecipeRequestSchema,
   GetConfigRequestSchema,
   SetConfigRequestSchema,
+  IdentifyRequestSchema,
 ]);
+
+/** Host ids are 16 lowercase hex digits; they name registry files, so nothing else is ever accepted. */
+export const HOST_ID_PATTERN = /^[0-9a-f]{16}$/;
+
+/**
+ * One native host's registry entry, `<run dir>/hosts/<hostId>.json`: where to reach it and what it
+ * is attached to. Written atomically by the host, read (and validated again) by the MCP server.
+ */
+export const HostEntrySchema = z.strictObject({
+  hostId: z.string().regex(HOST_ID_PATTERN),
+  /** Windows: the host's random named pipe. POSIX: the host's Unix socket. */
+  endpoint: z.string().min(1).max(256),
+  /** Unknown until the extension identifies itself. */
+  browser: BrowserInfoSchema.optional(),
+  pid: z.int().positive(),
+  /** Epoch milliseconds. */
+  startedAt: z.int().nonnegative(),
+  /** Epoch milliseconds of the last identify or forwarded request. */
+  lastActiveAt: z.int().nonnegative(),
+});
 
 export const HostResponseSchema = z.discriminatedUnion("ok", [
   z.strictObject({ id: RequestId, type: z.literal("host_response"), ok: z.literal(true), data: z.unknown() }),
@@ -128,5 +165,8 @@ export type ListRecipesRequest = z.infer<typeof ListRecipesRequestSchema>;
 export type DeleteRecipeRequest = z.infer<typeof DeleteRecipeRequestSchema>;
 export type GetConfigRequest = z.infer<typeof GetConfigRequestSchema>;
 export type SetConfigRequest = z.infer<typeof SetConfigRequestSchema>;
+export type BrowserInfo = z.infer<typeof BrowserInfoSchema>;
+export type IdentifyRequest = z.infer<typeof IdentifyRequestSchema>;
+export type HostEntry = z.infer<typeof HostEntrySchema>;
 export type HostRequest = z.infer<typeof HostRequestSchema>;
 export type HostResponse = z.infer<typeof HostResponseSchema>;

@@ -3,11 +3,12 @@ import { describe, expect, it } from "vitest";
 import type { Recipe } from "@tabpilot/shared";
 import type { AgentSpaceStatus } from "../lib/agent-space.js";
 import { createRecorderSession, type RecorderBrowserAdapter, type SidebarState } from "../lib/recorder-session.js";
-import { mountSidebar, type SidebarTransport } from "../lib/sidebar-controller.js";
+import type { ConnectionState } from "../lib/native-bridge.js";
+import { mountSidebar, type ConnectionTransport, type SidebarTransport } from "../lib/sidebar-controller.js";
 
 function setupSidebar(
   initialRecipes: Recipe[] = [],
-  options: { hostConnected?: boolean; initialAgentStatus?: AgentSpaceStatus } = {},
+  options: { hostConnected?: boolean; initialAgentStatus?: AgentSpaceStatus; connection?: ConnectionTransport } = {},
 ) {
   const stored = [...initialRecipes];
   const listeners = new Set<(state: SidebarState) => void>();
@@ -67,6 +68,7 @@ function setupSidebar(
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
+    ...(options.connection ? { connection: options.connection } : {}),
   };
 
   const root = document.createElement("div");
@@ -665,5 +667,113 @@ describe("sidebar-controller", () => {
     await flush();
     expect(root.querySelector('[data-role="flow-source"]')?.textContent).toBe("Auto · Formulario");
     controller.destroy();
+  });
+});
+
+function fakeConnection(initial: ConnectionState) {
+  let state = initial;
+  const listeners = new Set<(next: ConnectionState) => void>();
+  const calls: string[] = [];
+  const set = (next: ConnectionState) => {
+    state = next;
+    for (const listener of listeners) listener(next);
+  };
+  const transport: ConnectionTransport = {
+    get: async () => state,
+    connect: async () => {
+      calls.push("connect");
+      set({ status: "connected" });
+      return state;
+    },
+    disconnect: async () => {
+      calls.push("disconnect");
+      set({ status: "disconnected" });
+      return state;
+    },
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+  return { transport, calls, set };
+}
+
+describe("sidebar connection control (Agent tab)", () => {
+  const panel = (root: HTMLElement) => root.querySelector<HTMLElement>('[data-role="connection"]');
+  const text = (root: HTMLElement, role: string) => root.querySelector(`[data-role="${role}"]`)?.textContent;
+
+  it("shows the connected state with a Disconnect button, and disconnecting flips it to Connect", async () => {
+    const connection = fakeConnection({ status: "connected" });
+    const { root } = setupSidebar([], { connection: connection.transport });
+    await flush();
+    expect(panel(root)?.getAttribute("data-connection-state")).toBe("connected");
+    expect(text(root, "connection-status")).toBe("Connected to the agent");
+    expect(root.querySelector('[data-action="connection-connect"]')).toBeNull();
+
+    root.querySelector<HTMLButtonElement>('[data-action="connection-disconnect"]')!.click();
+    await flush();
+    expect(connection.calls).toEqual(["disconnect"]);
+    expect(panel(root)?.getAttribute("data-connection-state")).toBe("disconnected");
+    expect(text(root, "connection-status")).toBe("Disconnected by you");
+    expect(text(root, "connection-detail")).toBe("The agent cannot use this browser until you connect again.");
+    expect(root.querySelector('[data-action="connection-disconnect"]')).toBeNull();
+
+    root.querySelector<HTMLButtonElement>('[data-action="connection-connect"]')!.click();
+    await flush();
+    expect(connection.calls).toEqual(["disconnect", "connect"]);
+    expect(panel(root)?.getAttribute("data-connection-state")).toBe("connected");
+  });
+
+  it("shows the real failure cause, the retry time and a Retry button when the host is unavailable", async () => {
+    const connection = fakeConnection({ status: "unavailable", cause: "Specified native messaging host not found.", retryInMs: 4000 });
+    const { root } = setupSidebar([], { connection: connection.transport });
+    await flush();
+    expect(panel(root)?.getAttribute("data-connection-state")).toBe("unavailable");
+    expect(text(root, "connection-status")).toBe("Cannot reach the agent bridge");
+    expect(text(root, "connection-detail")).toContain("Cause: Specified native messaging host not found.");
+    expect(text(root, "connection-detail")).toContain("Retrying in 4 s");
+    expect(root.textContent).not.toContain("Host disconnected");
+
+    root.querySelector<HTMLButtonElement>('[data-action="connection-connect"]')!.click();
+    await flush();
+    expect(connection.calls).toEqual(["connect"]);
+  });
+
+  it("follows state changes pushed by the background (a host that dies while the panel is open)", async () => {
+    const connection = fakeConnection({ status: "connected" });
+    const { root } = setupSidebar([], { connection: connection.transport });
+    await flush();
+    connection.set({ status: "unavailable", cause: "Native host has exited.", retryInMs: 1000 });
+    await flush();
+    expect(text(root, "connection-detail")).toContain("Native host has exited.");
+  });
+
+  it("renders a hostile cause as text, never as markup", async () => {
+    const connection = fakeConnection({ status: "unavailable", cause: "<img src=x onerror=alert(1)>" });
+    const { root } = setupSidebar([], { connection: connection.transport });
+    await flush();
+    expect(root.querySelector("img")).toBeNull();
+    expect(text(root, "connection-detail")).toContain("<img src=x onerror=alert(1)>");
+  });
+
+  it("translates the control to neutral Spanish with the language switch", async () => {
+    const connection = fakeConnection({ status: "unavailable", cause: "boom", retryInMs: 2000 });
+    const { root } = setupSidebar([], { connection: connection.transport });
+    await flush();
+    root.querySelector<HTMLButtonElement>('[data-action="set-locale"][data-locale="es"]')!.click();
+    await flush();
+    expect(text(root, "connection-status")).toBe("No se puede alcanzar el puente del agente");
+    expect(text(root, "connection-detail")).toContain("Causa: boom");
+    expect(root.querySelector('[data-action="connection-connect"]')?.textContent).toBe("Reintentar ahora");
+    connection.set({ status: "connected" });
+    await flush();
+    expect(root.querySelector('[data-action="connection-disconnect"]')?.textContent).toBe("Desconectar");
+  });
+
+  it("renders no connection panel when the transport has no connection control (existing behavior)", async () => {
+    const { root } = setupSidebar();
+    await flush();
+    expect(panel(root)).toBeNull();
+    expect(root.querySelector('[data-role="host-badge"]')?.textContent).toBe("Connected");
   });
 });

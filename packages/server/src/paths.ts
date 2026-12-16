@@ -51,7 +51,39 @@ export interface SocketPathOptions {
 }
 
 /**
- * Where the MCP server finds the native host: the bridge endpoint locator.
+ * The per-user run directory where every native host registers itself and, on POSIX, owns its socket:
+ * the directory of `socketPath()`. `<run>/hosts/<hostId>.json` is the host's registry entry (see `hostsDir`),
+ * `<run>/<hostId>.sock` its socket (POSIX; see `hostSocketPath`). It is the only thing the MCP server and the
+ * host have to agree on, so any number of browsers can be connected at once.
+ */
+export function runDir(
+  env: Env = process.env,
+  platform: NodeJS.Platform = process.platform,
+  options: SocketPathOptions = {},
+): string {
+  return flavor(platform).dirname(socketPath(env, platform, options));
+}
+
+/** `<run>/hosts`: one `<hostId>.json` registry entry per running native host. */
+export function hostsDir(run: string): string {
+  return path.join(run, "hosts");
+}
+
+/** A fresh host id: 16 random lowercase hex digits (matches `HOST_ID_PATTERN`). */
+export function newHostId(): string {
+  return randomBytes(8).toString("hex");
+}
+
+/** POSIX: the socket of host `hostId`, `<run>/<hostId>.sock`. The only socket path a client will accept for that host. */
+export function hostSocketPath(run: string, hostId: string): string {
+  return path.join(run, `${hostId}.sock`);
+}
+
+/**
+ * Legacy single-endpoint locator, kept only because `runDir` is derived from it and recipes.test.ts pins its
+ * directory rules. Nothing connects to or listens on the path it returns any more.
+ *
+ * Where the MCP server used to find the native host: the bridge endpoint locator.
  *
  * - Windows: the endpoint file `<dataHome>\tabpilot\run\endpoint`. The host listens on a named pipe
  *   with an unpredictable name (`newPipeName`) and publishes that name in this file; clients read it

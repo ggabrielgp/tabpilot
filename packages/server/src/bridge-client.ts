@@ -1,49 +1,67 @@
 import { randomUUID } from "node:crypto";
+import { lstat, readdir, unlink } from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
 import {
+  HostEntrySchema,
   LineDecoder,
   MAX_BROWSER_TO_HOST_BYTES,
   RunResponseSchema,
   encodeLine,
   type BridgeError,
   type BrowserCommand,
+  type BrowserInfo,
+  type HostEntry,
   type RunResponse,
 } from "@tabpilot/shared";
-import { UnsafeSocketDirError, checkPrivateDir, isTabPilotPipeName } from "./paths.js";
+import { UnsafeSocketDirError, checkPrivateDir, hostSocketPath, hostsDir, isTabPilotPipeName } from "./paths.js";
 import { openRegularFile } from "./recipes.js";
 
 export const DEFAULT_TIMEOUT_MS = 60_000;
-export const BRIDGE_UNAVAILABLE_MESSAGE = "TabPilot is not running: open Firefox with the TabPilot extension enabled";
+/** The browsers TabPilot has a native messaging manifest for (install.ts); Arc is macOS-only and not named here. */
+export const SUPPORTED_BROWSER_NAMES = ["Firefox", "Chrome", "Edge", "Brave", "Opera", "Vivaldi", "Chromium"] as const;
+export const BRIDGE_UNAVAILABLE_MESSAGE = `TabPilot is not running: open a supported browser (${SUPPORTED_BROWSER_NAMES.slice(0, -1).join(", ")} or ${SUPPORTED_BROWSER_NAMES.at(-1)}) with the TabPilot extension enabled and connected`;
 const HOST_CLOSED_MESSAGE = "the TabPilot native host closed the connection";
 
 /**
- * POSIX only: refuses to talk to a socket whose directory is not ours and private, so a
- * directory pre-created by another user (e.g. in a shared tmp dir) cannot impersonate the host.
- * Returns an error message, or `undefined` when it is fine to connect (including a missing directory,
- * which `net.connect` reports as "not running").
+ * Refuses to use a run directory (or its `hosts` subdirectory) that is not ours and private, so a
+ * directory pre-created by another user (e.g. in a shared tmp dir) cannot impersonate a host. POSIX only:
+ * Windows has no uid or mode bits, and the per-user profile ACL covers the directory.
+ * Returns an error message, or `undefined` when it is fine to go on (including a missing directory, which
+ * simply means no host has registered: "not running").
  */
-async function unsafeSocketDirProblem(socketPath: string): Promise<string | undefined> {
+async function unsafeRunDirProblem(run: string): Promise<string | undefined> {
   if (process.platform === "win32") return undefined;
-  try {
-    await checkPrivateDir(path.dirname(socketPath), { tighten: false });
-  } catch (error) {
-    if (error instanceof UnsafeSocketDirError) return `refusing to use an unsafe TabPilot socket directory: ${error.message}`;
-    // ENOENT and other errors surface through the connection attempt below.
+  for (const dir of [run, hostsDir(run)]) {
+    try {
+      await checkPrivateDir(dir, { tighten: false });
+    } catch (error) {
+      if (error instanceof UnsafeSocketDirError) return `refusing to use an unsafe TabPilot run directory: ${error.message}`;
+      // ENOENT and other errors surface as "no hosts" below.
+    }
   }
   return undefined;
 }
 
-/** A pipe name is 41 characters; anything much bigger is not an endpoint file. */
-const MAX_ENDPOINT_FILE_BYTES = 256;
+/** An entry is a few hundred bytes; anything much bigger is not one. */
+const MAX_ENTRY_FILE_BYTES = 4096;
+const ENTRY_FILE_PATTERN = /^([0-9a-f]{16})\.json$/;
 
 /**
- * Reads the endpoint file the Windows host publishes: the host's random named pipe name, optionally
- * followed by one newline. Returns undefined, never throws, when the file is missing, is a symlink or
- * not a regular file (see `openRegularFile`), or does not hold exactly a TabPilot pipe name, so a
- * tampered file can never redirect the client to some other pipe.
+ * Whether `endpoint` is the one endpoint host `hostId` may have: a TabPilot random pipe name on Windows,
+ * `<run>/<hostId>.sock` on POSIX. Nothing else is ever connected to, so a tampered entry cannot redirect
+ * the client to some other pipe or socket.
  */
-export async function readEndpointFile(file: string): Promise<string | undefined> {
+export function isAllowedHostEndpoint(endpoint: string, hostId: string, run: string): boolean {
+  return process.platform === "win32" ? isTabPilotPipeName(endpoint) : endpoint === hostSocketPath(run, hostId);
+}
+
+/**
+ * Reads one registry entry. Returns undefined, never throws, when the file is missing, is a symlink or not a
+ * regular file (see `openRegularFile`), is too big, is not valid JSON of the expected shape, names a different
+ * host than its file name does, or names an endpoint that is not that host's own.
+ */
+async function readHostEntryFile(file: string, hostId: string, run: string): Promise<HostEntry | undefined> {
   let handle;
   try {
     handle = await openRegularFile(file);
@@ -51,11 +69,12 @@ export async function readEndpointFile(file: string): Promise<string | undefined
     return undefined;
   }
   try {
-    const buffer = Buffer.alloc(MAX_ENDPOINT_FILE_BYTES + 1);
+    const buffer = Buffer.alloc(MAX_ENTRY_FILE_BYTES + 1);
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-    if (bytesRead > MAX_ENDPOINT_FILE_BYTES) return undefined;
-    const name = buffer.toString("utf8", 0, bytesRead).replace(/\r?\n$/, "");
-    return isTabPilotPipeName(name) ? name : undefined;
+    if (bytesRead > MAX_ENTRY_FILE_BYTES) return undefined;
+    const parsed = HostEntrySchema.safeParse(JSON.parse(buffer.toString("utf8", 0, bytesRead)));
+    if (!parsed.success || parsed.data.hostId !== hostId) return undefined;
+    return isAllowedHostEndpoint(parsed.data.endpoint, hostId, run) ? parsed.data : undefined;
   } catch {
     return undefined;
   } finally {
@@ -63,16 +82,57 @@ export async function readEndpointFile(file: string): Promise<string | undefined
   }
 }
 
+/** Reads one registry entry by host id (used by the host to find its own entry again). */
+export function readHostEntry(run: string, hostId: string): Promise<HostEntry | undefined> {
+  return readHostEntryFile(path.join(hostsDir(run), `${hostId}.json`), hostId, run);
+}
+
 /**
- * Turns the bridge endpoint locator from `socketPath()` into something to connect to: the socket path
- * itself on POSIX, the named pipe published in the endpoint file on Windows. Undefined means no host
- * has published an endpoint, i.e. TabPilot is not running.
+ * Every well-formed entry in `<run>/hosts`, validated again here: nothing is trusted just because it sits in
+ * the directory. A hosts directory that is a symlink or junction yields nothing. Entries that are refused are
+ * left alone (only `pruneHostEntry` deletes, and only entries that were valid and whose host is gone).
  */
-export async function resolveBridgeEndpoint(
-  endpoint: string,
-  platform: NodeJS.Platform = process.platform,
-): Promise<string | undefined> {
-  return platform === "win32" ? readEndpointFile(endpoint) : endpoint;
+export async function readHostEntries(run: string): Promise<HostEntry[]> {
+  const dir = hostsDir(run);
+  let names: string[];
+  try {
+    const info = await lstat(dir);
+    if (info.isSymbolicLink() || !info.isDirectory()) return [];
+    names = await readdir(dir);
+  } catch {
+    return [];
+  }
+  const entries = await Promise.all(
+    names.map(async (name) => {
+      const match = ENTRY_FILE_PATTERN.exec(name);
+      return match ? readHostEntryFile(path.join(dir, name), match[1]!, run) : undefined;
+    }),
+  );
+  return entries.filter((entry): entry is HostEntry => entry !== undefined);
+}
+
+/** Connects once to `endpoint`: `dead` when nothing listens there any more, `error` when it could not be told. */
+export function probeEndpoint(endpoint: string): Promise<"alive" | "dead" | "error"> {
+  return new Promise((resolve) => {
+    const probe = net.connect(endpoint);
+    probe.once("connect", () => {
+      probe.destroy();
+      resolve("alive");
+    });
+    probe.once("error", (error: NodeJS.ErrnoException) => {
+      probe.destroy();
+      resolve(error.code === "ENOENT" || error.code === "ECONNREFUSED" ? "dead" : "error");
+    });
+  });
+}
+
+/** Deletes the entry of a host that is gone, plus its leftover socket file on POSIX (only if it is a socket). */
+async function pruneHostEntry(run: string, entry: HostEntry): Promise<void> {
+  await unlink(path.join(hostsDir(run), `${entry.hostId}.json`)).catch(() => {});
+  if (process.platform === "win32") return;
+  const socket = hostSocketPath(run, entry.hostId);
+  const info = await lstat(socket).catch(() => undefined);
+  if (info?.isSocket()) await unlink(socket).catch(() => {});
 }
 
 type Failure = { code: BridgeError["code"]; message: string };
@@ -171,53 +231,120 @@ class Connection {
   }
 }
 
+/** Where a call may be sent, besides the default. */
+export interface RouteOptions {
+  /** Per-call timeout in milliseconds. */
+  timeoutMs?: number;
+  /** Which browser to use: a host id from `listBrowsers()` or a browser name ("chrome", "edge", "firefox", ...). Default: the most recently active. */
+  browser?: string;
+}
+
+/** One connected browser, as `listBrowsers()` reports it. */
+export interface BrowserSummary {
+  /** The host id: pass it as `browser` to route to exactly this one. */
+  id: string;
+  /** What the extension reported; absent until it has identified itself. */
+  browser?: BrowserInfo;
+  pid: number;
+  startedAt: number;
+  /** Epoch milliseconds of the last request routed to it (by any client) or of its identification. */
+  lastActiveAt: number;
+  /** Whether a call without a `browser` selector would go here. */
+  isDefault: boolean;
+}
+
+type ConnectResult = Connection | { failure: Failure; stale: boolean };
+
 /**
- * Client of the native host's bridge endpoint that keeps ONE connection open and reuses it for every
- * call, instead of opening a socket per call.
+ * Client of the native hosts' bridge endpoints. Every browser with the extension connected runs its own host,
+ * which registers `<run>/hosts/<hostId>.json`; the client discovers them there, keeps ONE multiplexed connection
+ * per host and reuses it for every call to that host, instead of opening a socket per call.
  *
  * - Lazy: nothing connects until the first call.
- * - Every (re)connect resolves the endpoint again and repeats the security checks (POSIX private-dir
- *   ownership, Windows endpoint file via `openRegularFile` and the pipe-name check), so a host that
- *   restarted and published a new random pipe name is picked up, and a tampered endpoint is refused.
+ * - Routing: a call goes to the browser named by `browser` (a host id, or a name such as "chrome"; the most
+ *   recently active one when several share a name) or, by default, to the most recently active browser.
+ *   An explicit selector never falls back to another browser.
+ * - Every (re)connect re-reads the registry and repeats the security checks (POSIX private-directory
+ *   ownership, entry files via `openRegularFile`, the endpoint must be that host's own pipe name or socket), so
+ *   a host that restarted is picked up and a tampered entry is refused.
+ * - A host that is gone (nothing listens on its endpoint) is pruned from the registry when it is met.
  * - Calls are multiplexed by request id; replies are matched by id, in any order.
  * - Each call has its own timeout; a timed-out call's late reply is dropped without touching others.
- * - If the connection drops, all in-flight calls fail (`extension_unavailable`/`bridge_unavailable`)
- *   and the next call reconnects.
+ * - If a connection drops, its in-flight calls fail (`extension_unavailable`/`bridge_unavailable`) and the next
+ *   call to that browser reconnects.
  *
  * Methods never throw: failures come back as error responses.
  */
 export class BridgeClient {
-  private connection?: Connection;
-  private connecting?: Promise<Connection | Failure>;
+  private readonly connections = new Map<string, Connection>();
+  private readonly connecting = new Map<string, Promise<ConnectResult>>();
+  /** When this client last routed a call to each host: it counts as activity before the host's own entry catches up. */
+  private readonly lastUsed = new Map<string, number>();
   /** Bumped by `close()` so a connection attempt that was in flight is discarded. */
   private epoch = 0;
+  /** Calls pick their browser one at a time, in call order, so requests reach a host in the order they were made. */
+  private routing: Promise<unknown> = Promise.resolve();
 
-  constructor(private readonly endpoint: string) {}
+  /** `runDir` is the per-user run directory (paths.ts `runDir()`), where the hosts register. */
+  constructor(private readonly runDir: string) {}
 
   /** Runs a saved recipe on the host and waits for the matching response. */
-  runRecipe(
-    name: string,
-    args: Record<string, unknown>,
-    { timeoutMs = DEFAULT_TIMEOUT_MS }: { timeoutMs?: number } = {},
-  ): Promise<RunResponse> {
-    return this.request((id) => ({ id, type: "run", name, args }), timeoutMs, "the recipe");
+  runRecipe(name: string, args: Record<string, unknown>, options: RouteOptions = {}): Promise<RunResponse> {
+    return this.request((id) => ({ id, type: "run", name, args }), options, "the recipe");
   }
 
   /** Sends one live browser command to the host and waits for the matching response. */
-  runBrowserCommand(
-    command: BrowserCommand,
-    { timeoutMs = DEFAULT_TIMEOUT_MS }: { timeoutMs?: number } = {},
-  ): Promise<RunResponse> {
-    return this.request((id) => ({ id, type: "browser", command }), timeoutMs, "the browser command");
+  runBrowserCommand(command: BrowserCommand, options: RouteOptions = {}): Promise<RunResponse> {
+    return this.request((id) => ({ id, type: "browser", command }), options, "the browser command");
   }
 
-  /** Drops the connection (failing anything in flight). The client stays usable: the next call reconnects. */
+  /**
+   * The browsers that are connected right now, most recently active first. Entries whose host is gone are
+   * pruned. Empty when nothing is connected (or when the run directory is not safe to use).
+   */
+  async listBrowsers(): Promise<BrowserSummary[]> {
+    if (await unsafeRunDirProblem(this.runDir)) return [];
+    const entries = await readHostEntries(this.runDir);
+    const alive = await Promise.all(
+      entries.map(async (entry) => {
+        const connection = this.connections.get(entry.hostId);
+        if (connection && !connection.closed) return true;
+        const state = await probeEndpoint(entry.endpoint);
+        if (state === "dead") await pruneHostEntry(this.runDir, entry);
+        return state === "alive";
+      }),
+    );
+    return this.rank(entries.filter((_, index) => alive[index])).map((entry, index) => ({
+      id: entry.hostId,
+      ...(entry.browser ? { browser: entry.browser } : {}),
+      pid: entry.pid,
+      startedAt: entry.startedAt,
+      lastActiveAt: this.activity(entry),
+      isDefault: index === 0,
+    }));
+  }
+
+  /** Drops every connection (failing anything in flight). The client stays usable: the next call reconnects. */
   close(): void {
     this.epoch += 1;
-    this.connection?.shutdown("bridge_unavailable", "the TabPilot bridge client was closed");
+    for (const connection of [...this.connections.values()]) {
+      connection.shutdown("bridge_unavailable", "the TabPilot bridge client was closed");
+    }
   }
 
-  private request(payload: (id: string) => Record<string, unknown>, timeoutMs: number, subject: string): Promise<RunResponse> {
+  private activity(entry: HostEntry): number {
+    return Math.max(entry.lastActiveAt, this.lastUsed.get(entry.hostId) ?? 0);
+  }
+
+  /** Most recently active first; ties go to the newer host, then to the lower id, so the order is stable. */
+  private rank(entries: HostEntry[]): HostEntry[] {
+    return [...entries].sort(
+      (a, b) => this.activity(b) - this.activity(a) || b.startedAt - a.startedAt || a.hostId.localeCompare(b.hostId),
+    );
+  }
+
+  private request(payload: (id: string) => Record<string, unknown>, options: RouteOptions, subject: string): Promise<RunResponse> {
+    const { timeoutMs = DEFAULT_TIMEOUT_MS, browser } = options;
     const id = randomUUID();
     return new Promise((resolve) => {
       let settled = false;
@@ -230,10 +357,12 @@ export class BridgeClient {
         resolve(response);
       };
       const failWith = (code: BridgeError["code"], message: string) => finish({ id, ok: false, error: { code, message } });
-      // Covers connecting too: a connection that never completes must not hang the call.
+      // Covers discovering and connecting too: a connection that never completes must not hang the call.
       const timer = setTimeout(() => failWith("timeout", `${subject} did not finish within ${timeoutMs} ms`), timeoutMs);
 
-      void this.acquire().then((result) => {
+      const routed = this.routing.then(() => this.acquire(browser));
+      this.routing = routed.catch(() => {});
+      void routed.then((result) => {
         if (settled) return;
         if (!(result instanceof Connection)) return failWith(result.code, result.message);
         connection = result;
@@ -251,38 +380,74 @@ export class BridgeClient {
     });
   }
 
-  private acquire(): Promise<Connection | Failure> {
-    if (this.connection && !this.connection.closed) return Promise.resolve(this.connection);
-    this.connecting ??= this.connect().finally(() => {
-      this.connecting = undefined;
-    });
-    return this.connecting;
+  /** Picks the browser for a call and returns its live connection, connecting if needed. */
+  private async acquire(selector?: string): Promise<Connection | Failure> {
+    const epoch = this.epoch;
+    const problem = await unsafeRunDirProblem(this.runDir);
+    if (problem) return { code: "bridge_unavailable", message: problem };
+
+    const wanted = selector?.trim().toLowerCase();
+    let entries = await readHostEntries(this.runDir);
+    const tried = new Set<string>();
+    let failure: Failure | undefined;
+    for (;;) {
+      const next = this.rank(entries).find(
+        (entry) => !tried.has(entry.hostId) && (wanted === undefined || entry.hostId === wanted || entry.browser?.name === wanted),
+      );
+      if (!next) break;
+      tried.add(next.hostId);
+      const result = await this.connectTo(next, epoch);
+      if (result instanceof Connection) {
+        this.lastUsed.set(next.hostId, Date.now());
+        return result;
+      }
+      if (result.stale) {
+        await pruneHostEntry(this.runDir, next);
+        entries = entries.filter((entry) => entry.hostId !== next.hostId);
+      } else {
+        failure = result.failure;
+      }
+    }
+    if (failure) return failure;
+    if (entries.length === 0) return { code: "bridge_unavailable", message: BRIDGE_UNAVAILABLE_MESSAGE };
+    const connected = this.rank(entries)
+      .map((entry) => `${entry.browser ? `${entry.browser.name} ${entry.browser.version}` : "unidentified browser"} (id ${entry.hostId})`)
+      .join(", ");
+    return { code: "invalid_request", message: `no connected browser matches ${JSON.stringify(selector)}; connected browsers: ${connected}` };
   }
 
-  /** Resolves the endpoint, runs the security checks and connects. Runs on every (re)connect. */
-  private async connect(): Promise<Connection | Failure> {
-    const epoch = this.epoch;
-    const problem = await unsafeSocketDirProblem(this.endpoint);
-    if (problem) return { code: "bridge_unavailable", message: problem };
-    const target = await resolveBridgeEndpoint(this.endpoint);
-    if (!target) return { code: "bridge_unavailable", message: BRIDGE_UNAVAILABLE_MESSAGE };
+  /** The live connection to `entry`'s host, opening (and sharing) one if there is none. */
+  private connectTo(entry: HostEntry, epoch: number): Promise<ConnectResult> {
+    const existing = this.connections.get(entry.hostId);
+    if (existing && !existing.closed) return Promise.resolve(existing);
+    let pending = this.connecting.get(entry.hostId);
+    if (!pending) {
+      pending = this.connect(entry, epoch).finally(() => {
+        this.connecting.delete(entry.hostId);
+      });
+      this.connecting.set(entry.hostId, pending);
+    }
+    return pending;
+  }
+
+  private connect(entry: HostEntry, epoch: number): Promise<ConnectResult> {
     return new Promise((resolve) => {
-      const socket = net.connect(target);
+      const socket = net.connect(entry.endpoint);
       const onError = (error: NodeJS.ErrnoException) => {
         socket.destroy();
-        resolve(connectFailure(error));
+        resolve({ failure: connectFailure(error), stale: error.code === "ENOENT" || error.code === "ECONNREFUSED" });
       };
       socket.once("error", onError);
       socket.once("connect", () => {
         socket.off("error", onError);
         if (epoch !== this.epoch) {
           socket.destroy();
-          return resolve({ code: "bridge_unavailable", message: "the TabPilot bridge client was closed" });
+          return resolve({ failure: { code: "bridge_unavailable", message: "the TabPilot bridge client was closed" }, stale: false });
         }
         const connection = new Connection(socket, () => {
-          if (this.connection === connection) this.connection = undefined;
+          if (this.connections.get(entry.hostId) === connection) this.connections.delete(entry.hostId);
         });
-        this.connection = connection;
+        this.connections.set(entry.hostId, connection);
         resolve(connection);
       });
     });
@@ -291,15 +456,15 @@ export class BridgeClient {
 
 /**
  * One-shot helpers: open a connection, make one call, close it. For callers that do not hold a
- * `BridgeClient` (the MCP server entry point does, to reuse one connection across calls).
+ * `BridgeClient` (the MCP server entry point does, to reuse its connections across calls).
  */
 export async function runRecipe(
-  socketPath: string,
+  runDir: string,
   name: string,
   args: Record<string, unknown>,
-  options: { timeoutMs?: number } = {},
+  options: RouteOptions = {},
 ): Promise<RunResponse> {
-  const client = new BridgeClient(socketPath);
+  const client = new BridgeClient(runDir);
   try {
     return await client.runRecipe(name, args, options);
   } finally {
@@ -307,12 +472,8 @@ export async function runRecipe(
   }
 }
 
-export async function runBrowserCommand(
-  socketPath: string,
-  command: BrowserCommand,
-  options: { timeoutMs?: number } = {},
-): Promise<RunResponse> {
-  const client = new BridgeClient(socketPath);
+export async function runBrowserCommand(runDir: string, command: BrowserCommand, options: RouteOptions = {}): Promise<RunResponse> {
+  const client = new BridgeClient(runDir);
   try {
     return await client.runBrowserCommand(command, options);
   } finally {

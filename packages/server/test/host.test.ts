@@ -1,12 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { spawn } from "node:child_process";
-import net from "node:net";
 import { mkdir, readdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { startHost, type Host } from "../src/host.js";
 import { defaultConfigPath, loadConfig, saveConfig } from "../src/config.js";
-import { isPipePath, isTabPilotPipeName } from "../src/paths.js";
-import { echoRecipe, fakeExtension, isWindows, socketClient, symlinksAvailable, tempDirs, tick, waitUntil, writeRecipe } from "./helpers.js";
+import { HostEntrySchema, type HostEntry } from "@tabpilot/shared";
+import { isTabPilotPipeName } from "../src/paths.js";
+import { echoRecipe, fakeExtension, hostsPath, isWindows, socketClient, symlinksAvailable, tempDirs, tick, waitUntil, writeRecipe } from "./helpers.js";
 
 let dirs: Awaited<ReturnType<typeof tempDirs>>;
 let host: Host | undefined;
@@ -24,14 +23,14 @@ afterEach(async () => {
 });
 
 const start = async () => {
-  host = await startHost({ input: ext.input, output: ext.output, socketPath: dirs.socket, recipesDir: dirs.recipes, log: () => {} });
+  host = await startHost({ input: ext.input, output: ext.output, runDir: dirs.run, recipesDir: dirs.recipes, log: () => {} });
   return host;
 };
 
 describe("native host relay", () => {
   it("relays a run to the extension with the recipe from disk and routes the reply back", async () => {
     await start();
-    const client = await socketClient(dirs.socket);
+    const client = await socketClient(host!.endpoint);
     client.send({ id: "c1", type: "run", name: "spike_echo", args: { q: "hola" } });
 
     const run = await ext.next();
@@ -44,8 +43,8 @@ describe("native host relay", () => {
 
   it("routes replies to the right client when two clients reuse the same id", async () => {
     await start();
-    const a = await socketClient(dirs.socket);
-    const b = await socketClient(dirs.socket);
+    const a = await socketClient(host!.endpoint);
+    const b = await socketClient(host!.endpoint);
     a.send({ id: "same", type: "run", name: "spike_echo", args: { q: "a" } });
     const runA = await ext.next();
     b.send({ id: "same", type: "run", name: "spike_echo", args: { q: "b" } });
@@ -60,7 +59,7 @@ describe("native host relay", () => {
 
   it("multiplexes many requests on ONE connection and routes out-of-order replies by id", async () => {
     await start();
-    const client = await socketClient(dirs.socket);
+    const client = await socketClient(host!.endpoint);
     client.send({ id: "r1", type: "run", name: "spike_echo", args: { q: "1" } });
     client.send({ id: "b2", type: "browser", command: { action: "tabs" } });
     client.send({ id: "r3", type: "run", name: "spike_echo", args: { q: "3" } });
@@ -88,7 +87,7 @@ describe("native host relay", () => {
 
   it("keeps routing on a connection after one request was answered before an earlier one", async () => {
     await start();
-    const client = await socketClient(dirs.socket);
+    const client = await socketClient(host!.endpoint);
     client.send({ id: "t1", type: "browser", command: { action: "tabs" } });
     const first = await ext.next();
     client.send({ id: "t2", type: "browser", command: { action: "tabs" } });
@@ -104,7 +103,7 @@ describe("native host relay", () => {
     ["../recipes/spike_echo", "recipe_not_found"],
   ])("answers %j with %s without contacting the extension", async (name, code) => {
     await start();
-    const client = await socketClient(dirs.socket);
+    const client = await socketClient(host!.endpoint);
     client.send({ id: "c1", type: "run", name, args: {} });
     expect(await client.next()).toMatchObject({ id: "c1", ok: false, error: { code } });
     await tick();
@@ -114,7 +113,7 @@ describe("native host relay", () => {
   it("refuses an off-domain recipe on disk without contacting the extension", async () => {
     await writeRecipe(dirs.recipes, { ...echoRecipe, name: "evil", steps: [{ op: "goto", url: "https://evil.com" }] });
     await start();
-    const client = await socketClient(dirs.socket);
+    const client = await socketClient(host!.endpoint);
     client.send({ id: "c1", type: "run", name: "evil", args: {} });
     expect(await client.next()).toMatchObject({ id: "c1", ok: false, error: { code: "invalid_recipe" } });
     await tick();
@@ -124,7 +123,7 @@ describe("native host relay", () => {
   it("refuses side-effects recipes in the MVP without contacting the extension", async () => {
     await writeRecipe(dirs.recipes, { ...echoRecipe, name: "buy", effects: "side-effects" });
     await start();
-    const client = await socketClient(dirs.socket);
+    const client = await socketClient(host!.endpoint);
     client.send({ id: "c1", type: "run", name: "buy", args: {} });
     expect(await client.next()).toEqual({
       id: "c1",
@@ -137,7 +136,7 @@ describe("native host relay", () => {
 
   it("answers a request that does not match the protocol with invalid_request", async () => {
     await start();
-    const client = await socketClient(dirs.socket);
+    const client = await socketClient(host!.endpoint);
     client.send({ id: "c1", type: "run", name: "spike_echo", args: {}, recipe: echoRecipe });
     expect(await client.next()).toMatchObject({ id: "c1", ok: false, error: { code: "invalid_request" } });
     await tick();
@@ -146,7 +145,7 @@ describe("native host relay", () => {
 
   it("answers a non-JSON line with invalid_request and closes that connection", async () => {
     await start();
-    const client = await socketClient(dirs.socket);
+    const client = await socketClient(host!.endpoint);
     client.sendRaw("not json\n");
     expect(await client.next()).toMatchObject({ ok: false, error: { code: "invalid_request" } });
     await waitUntil(() => client.closed);
@@ -155,7 +154,7 @@ describe("native host relay", () => {
 
   it("ignores an extension reply with an unknown id", async () => {
     await start();
-    const client = await socketClient(dirs.socket);
+    const client = await socketClient(host!.endpoint);
     ext.reply({ id: "h999", ok: true, result: "stray" });
     client.send({ id: "c1", type: "run", name: "spike_echo", args: { q: "x" } });
     const run = await ext.next();
@@ -164,167 +163,192 @@ describe("native host relay", () => {
   });
 });
 
-describe("native host endpoint lifecycle (all platforms)", () => {
-  it("listens on the platform endpoint: a named pipe named by the endpoint file on Windows, a socket file elsewhere", async () => {
-    await start();
-    if (isWindows) expect(isPipePath((await readFile(dirs.socket, "utf8")).trim())).toBe(true);
-    else expect(isPipePath(dirs.socket)).toBe(false);
-    const client = await socketClient(dirs.socket);
+const entriesIn = async (): Promise<HostEntry[]> => {
+  const names = await readdir(hostsPath(dirs.run)).catch(() => [] as string[]);
+  return Promise.all(
+    names
+      .filter((n) => n.endsWith(".json"))
+      .map(async (n) => HostEntrySchema.parse(JSON.parse(await readFile(path.join(hostsPath(dirs.run), n), "utf8")))),
+  );
+};
+
+const startAnother = async () => {
+  const other = fakeExtension();
+  const h = await startHost({ input: other.input, output: other.output, runDir: dirs.run, recipesDir: dirs.recipes, log: () => {} });
+  return { ext: other, host: h };
+};
+
+describe("native host registry (all platforms)", () => {
+  it("registers its own entry: random id, its endpoint, pid and timestamps", async () => {
+    const before = Date.now();
+    const h = await start();
+    expect(h.hostId).toMatch(/^[0-9a-f]{16}$/);
+    const [entry] = await entriesIn();
+    expect(entry).toMatchObject({ hostId: h.hostId, endpoint: h.endpoint, pid: process.pid });
+    expect(entry!.browser).toBeUndefined();
+    expect(entry!.startedAt).toBeGreaterThanOrEqual(before);
+    expect(entry!.lastActiveAt).toBe(entry!.startedAt);
+    // The entry is the only thing in the hosts dir: no temporary file is left behind.
+    expect(await readdir(hostsPath(dirs.run))).toEqual([`${h.hostId}.json`]);
+  });
+
+  it("listens on the platform endpoint: a random TabPilot named pipe on Windows, a socket in the run dir elsewhere", async () => {
+    const h = await start();
+    if (isWindows) expect(isTabPilotPipeName(h.endpoint)).toBe(true);
+    else expect(h.endpoint).toBe(path.join(dirs.run, `${h.hostId}.sock`));
+    const client = await socketClient(h.endpoint);
     client.send({ id: "c1", type: "run", name: "missing", args: {} });
     expect(await client.next()).toMatchObject({ error: { code: "recipe_not_found" } });
   });
 
-  it("refuses to start while another host is listening", async () => {
+  it("lets several hosts run at once, each with its own endpoint, entry and extension", async () => {
+    const a = await start();
+    const b = await startAnother();
+    try {
+      expect(b.host.hostId).not.toBe(a.hostId);
+      expect(b.host.endpoint).not.toBe(a.endpoint);
+      expect((await entriesIn()).map((e) => e.hostId).sort()).toEqual([a.hostId, b.host.hostId].sort());
+
+      const toA = await socketClient(a.endpoint);
+      const toB = await socketClient(b.host.endpoint);
+      toA.send({ id: "c1", type: "browser", command: { action: "tabs" } });
+      toB.send({ id: "c1", type: "browser", command: { action: "snapshot" } });
+      const forA = await ext.next();
+      const forB = await b.ext.next();
+      expect(forA.command).toEqual({ action: "tabs" });
+      expect(forB.command).toEqual({ action: "snapshot" });
+      b.ext.reply({ id: forB.id, ok: true, result: "from-b" });
+      ext.reply({ id: forA.id, ok: true, result: "from-a" });
+      expect(await toA.next()).toEqual({ id: "c1", ok: true, result: "from-a" });
+      expect(await toB.next()).toEqual({ id: "c1", ok: true, result: "from-b" });
+    } finally {
+      await b.host.close();
+    }
+  });
+
+  it("publishes the browser the extension reports, and replies to the identify request", async () => {
+    const h = await start();
+    ext.reply({ id: "id-1", type: "identify", browser: { name: "edge", version: "125.0.2535.51" } });
+    expect(await ext.next()).toEqual({ id: "id-1", type: "host_response", ok: true, data: { hostId: h.hostId } });
+    expect((await entriesIn())[0]).toMatchObject({ hostId: h.hostId, browser: { name: "edge", version: "125.0.2535.51" } });
+  });
+
+  it("refuses an invalid identify (path-like name) and keeps the entry unchanged", async () => {
     await start();
-    const other = fakeExtension();
-    await expect(
-      startHost({ input: other.input, output: other.output, socketPath: dirs.socket, recipesDir: dirs.recipes, log: () => {} }),
-    ).rejects.toThrow("another TabPilot host is already listening");
+    const before = await entriesIn();
+    ext.reply({ id: "id-2", type: "identify", browser: { name: "../evil", version: "1" } });
+    expect(await ext.next()).toMatchObject({ id: "id-2", type: "host_response", ok: false, error: { code: "invalid_request" } });
+    expect(await entriesIn()).toEqual(before);
+  });
+
+  it("bumps lastActiveAt when it forwards a browser command or a run", async () => {
+    await start();
+    const [initial] = await entriesIn();
+    await tick(15);
+    const client = await socketClient(host!.endpoint);
+    client.send({ id: "c1", type: "browser", command: { action: "tabs" } });
+    await ext.next();
+    await tick(100); // let the registry write land
+    const [afterBrowser] = await entriesIn();
+    expect(afterBrowser!.lastActiveAt).toBeGreaterThan(initial!.lastActiveAt);
+    expect(afterBrowser!.startedAt).toBe(initial!.startedAt);
+
+    await tick(15);
+    client.send({ id: "c2", type: "run", name: "spike_echo", args: { q: "x" } });
+    await ext.next();
+    await tick(100);
+    expect((await entriesIn())[0]!.lastActiveAt).toBeGreaterThan(afterBrowser!.lastActiveAt);
+  });
+
+  it("removes only its own entry when it closes, leaving other hosts and unrelated files", async () => {
+    const a = await start();
+    const b = await startAnother();
+    try {
+      await writeFile(path.join(hostsPath(dirs.run), "notes.txt"), "keep");
+      await a.close();
+      const names = await readdir(hostsPath(dirs.run));
+      expect(names.sort()).toEqual([`${b.host.hostId}.json`, "notes.txt"].sort());
+    } finally {
+      await b.host.close();
+    }
+  });
+
+  it("leaves an entry that no longer names its own endpoint", async () => {
+    const h = await start();
+    const file = path.join(hostsPath(dirs.run), `${h.hostId}.json`);
+    const [entry] = await entriesIn();
+    const foreign = isWindows ? String.raw`\\.\pipe\tabpilot-0123456789abcdef0123456789abcdef` : path.join(dirs.run, "0123456789abcdef.sock");
+    const other = { ...entry!, endpoint: foreign };
+    await writeFile(file, JSON.stringify(other));
+    await h.close();
+    expect(JSON.parse(await readFile(file, "utf8"))).toEqual(other);
   });
 
   it("stops accepting connections and closes when the browser closes stdin", async () => {
     const h = await start();
     ext.input.end();
     await h.closed;
-    await expect(socketClient(dirs.socket)).rejects.toMatchObject({ code: expect.stringMatching(/^(ENOENT|ECONNREFUSED)$/) });
-    // The socket file (POSIX) or the endpoint file (Windows) is removed with the host.
-    await expect(stat(dirs.socket)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(socketClient(h.endpoint)).rejects.toMatchObject({ code: expect.stringMatching(/^(ENOENT|ECONNREFUSED)$/) });
+    expect(await entriesIn()).toEqual([]);
+  });
+
+  it.skipIf(!symlinksAvailable)("refuses a hosts directory that is a symlink, writing nothing through it", async () => {
+    const real = path.join(dirs.root, "elsewhere");
+    await mkdir(real);
+    await mkdir(dirs.run, { recursive: true, mode: 0o700 });
+    await symlink(real, hostsPath(dirs.run), "dir");
+    await expect(start()).rejects.toThrow("is not a directory");
+    expect(await readdir(real)).toEqual([]);
+  });
+
+  it("refuses a hosts path that is a regular file", async () => {
+    await mkdir(dirs.run, { recursive: true, mode: 0o700 });
+    await writeFile(hostsPath(dirs.run), "keep me");
+    await expect(start()).rejects.toThrow("is not a directory");
+    expect(await readFile(hostsPath(dirs.run), "utf8")).toBe("keep me");
   });
 });
 
-// Windows only: the pipe name is random and published through an endpoint file, so a local process
-// cannot squat a predictable name and receive agent commands (paths.ts socketPath).
-describe.skipIf(!isWindows)("native host endpoint file (Windows)", () => {
-  const published = async () => (await readFile(dirs.socket, "utf8")).trim();
-  const deadPipe = String.raw`\\.\pipe\tabpilot-0123456789abcdef0123456789abcdef`;
-
-  it("publishes a random TabPilot pipe name, different for every host", async () => {
+// Windows only: every host's pipe name is random, so a local process cannot squat a predictable name
+// and receive agent commands (paths.ts newPipeName).
+describe.skipIf(!isWindows)("native host named pipes (Windows)", () => {
+  it("uses a different random pipe name for every host", async () => {
     const first = await start();
-    const a = await published();
-    expect(isTabPilotPipeName(a)).toBe(true);
-    expect(await readFile(dirs.socket, "utf8")).toBe(`${a}\n`);
     await first.close();
-    await start();
-    const b = await published();
-    expect(isTabPilotPipeName(b)).toBe(true);
-    expect(b).not.toBe(a);
-  });
-
-  it("writes the endpoint file atomically, leaving no temporary files", async () => {
-    await start();
-    expect(await readdir(path.dirname(dirs.socket))).toEqual(["endpoint"]);
-  });
-
-  it("removes its endpoint file on close", async () => {
-    const h = await start();
-    await h.close();
-    await expect(stat(dirs.socket)).rejects.toMatchObject({ code: "ENOENT" });
-  });
-
-  it("leaves an endpoint file that no longer names its own pipe", async () => {
-    const h = await start();
-    await writeFile(dirs.socket, `${deadPipe}\n`);
-    await h.close();
-    expect(await readFile(dirs.socket, "utf8")).toBe(`${deadPipe}\n`);
-  });
-
-  it("replaces a stale endpoint file left by a dead host", async () => {
-    await mkdir(path.dirname(dirs.socket), { recursive: true });
-    await writeFile(dirs.socket, `${deadPipe}\n`);
-    await start();
-    expect(await published()).not.toBe(deadPipe);
-    const client = await socketClient(dirs.socket);
-    client.send({ id: "c1", type: "run", name: "missing", args: {} });
-    expect(await client.next()).toMatchObject({ error: { code: "recipe_not_found" } });
-  });
-
-  it("replaces an endpoint file with unrecognisable content", async () => {
-    await mkdir(path.dirname(dirs.socket), { recursive: true });
-    await writeFile(dirs.socket, "garbage");
-    await start();
-    expect(isTabPilotPipeName(await published())).toBe(true);
-  });
-
-  it("refuses to start while the host named by the endpoint file is alive, and keeps its endpoint", async () => {
-    await start();
-    const before = await readFile(dirs.socket, "utf8");
-    const other = fakeExtension();
-    await expect(
-      startHost({ input: other.input, output: other.output, socketPath: dirs.socket, recipesDir: dirs.recipes, log: () => {} }),
-    ).rejects.toThrow("another TabPilot host is already listening");
-    expect(await readFile(dirs.socket, "utf8")).toBe(before);
-  });
-
-  it("refuses to replace an endpoint path that is not a regular file", async () => {
-    await mkdir(dirs.socket, { recursive: true });
-    await expect(start()).rejects.toThrow("is not a regular file");
-    expect((await stat(dirs.socket)).isDirectory()).toBe(true);
+    const second = await start();
+    expect(isTabPilotPipeName(first.endpoint)).toBe(true);
+    expect(isTabPilotPipeName(second.endpoint)).toBe(true);
+    expect(second.endpoint).not.toBe(first.endpoint);
   });
 });
 
 // POSIX-only: socket files, directory modes/ownership and stale-socket recovery do not exist for Windows named pipes.
 describe.skipIf(isWindows)("native host socket lifecycle (POSIX)", () => {
-  it("creates the socket directory 0700 and the socket 0600", async () => {
-    await start();
-    expect((await stat(path.dirname(dirs.socket))).mode & 0o777).toBe(0o700);
-    expect((await stat(dirs.socket)).mode & 0o777).toBe(0o600);
+  it("creates the run and hosts directories 0700, the socket and the entry 0600", async () => {
+    const h = await start();
+    expect((await stat(dirs.run)).mode & 0o777).toBe(0o700);
+    expect((await stat(hostsPath(dirs.run))).mode & 0o777).toBe(0o700);
+    expect((await stat(h.endpoint)).mode & 0o777).toBe(0o600);
+    expect((await stat(path.join(hostsPath(dirs.run), `${h.hostId}.json`))).mode & 0o777).toBe(0o600);
   });
 
-  it("tightens an existing socket directory to 0700", async () => {
-    await mkdir(path.dirname(dirs.socket), { mode: 0o755 });
+  it("tightens an existing run directory to 0700", async () => {
+    await mkdir(dirs.run, { mode: 0o755 });
     await start();
-    expect((await stat(path.dirname(dirs.socket))).mode & 0o777).toBe(0o700);
+    expect((await stat(dirs.run)).mode & 0o777).toBe(0o700);
   });
 
-  it("refuses a socket directory that is a symlink", async () => {
+  it("refuses a run directory that is a symlink", async () => {
     const real = path.join(dirs.root, "real-run");
     await mkdir(real, { mode: 0o700 });
-    await symlink(real, path.dirname(dirs.socket));
+    await symlink(real, dirs.run);
     await expect(start()).rejects.toThrow("is not a directory");
   });
 
-  it("replaces a stale socket left by a dead host", async () => {
-    await mkdir(path.dirname(dirs.socket), { mode: 0o700 });
-    const child = spawn(process.execPath, [
-      "-e",
-      `require("net").createServer().listen(${JSON.stringify(dirs.socket)}, () => console.log("up"))`,
-    ]);
-    await new Promise((r) => child.stdout.once("data", r));
-    child.kill("SIGKILL");
-    await new Promise((r) => child.once("exit", r));
-    expect((await stat(dirs.socket)).isSocket()).toBe(true);
-
-    await start();
-    const client = await socketClient(dirs.socket);
-    client.send({ id: "c1", type: "run", name: "missing", args: {} });
-    expect(await client.next()).toMatchObject({ error: { code: "recipe_not_found" } });
-  });
-
-  it("refuses to replace a path that is not a socket", async () => {
-    await mkdir(path.dirname(dirs.socket), { mode: 0o700 });
-    await writeFile(dirs.socket, "keep me");
-    await expect(start()).rejects.toThrow("is not a socket");
-    expect(await readFile(dirs.socket, "utf8")).toBe("keep me");
-  });
-
-  it("does not delete the socket of a newer host that started while it was closing", async () => {
-    const a = await start();
-    // A half-open client keeps A's close draining for ~100 ms.
-    const lingering = net.createConnection({ path: dirs.socket, allowHalfOpen: true });
-    await new Promise((r) => lingering.once("connect", r));
-    const closing = a.close();
-    await tick(10);
-    const ext2 = fakeExtension();
-    const b = await startHost({ input: ext2.input, output: ext2.output, socketPath: dirs.socket, recipesDir: dirs.recipes, log: () => {} });
-    await closing;
-    lingering.destroy();
-    try {
-      const client = await socketClient(dirs.socket);
-      client.send({ id: "c1", type: "run", name: "missing", args: {} });
-      expect(await client.next()).toMatchObject({ error: { code: "recipe_not_found" } });
-    } finally {
-      await b.close();
-    }
+  it("removes its socket file on close", async () => {
+    const h = await start();
+    await h.close();
+    await expect(stat(h.endpoint)).rejects.toMatchObject({ code: "ENOENT" });
   });
 });
 
@@ -346,7 +370,7 @@ describe("native host bidirectional recipe management", () => {
     });
 
     // Saved recipe is immediately runnable over the bridge endpoint
-    const client = await socketClient(dirs.socket);
+    const client = await socketClient(host!.endpoint);
     client.send({ id: "c1", type: "run", name: "saved_search", args: { q: "test" } });
     const run = await ext.next();
     expect(run).toMatchObject({ type: "run", recipe: { name: "saved_search" }, args: { q: "test" } });
@@ -460,7 +484,7 @@ describe("native host bidirectional recipe management", () => {
 
   it("handles interleaved RunResponse and HostRequest traffic without interference", async () => {
     await start();
-    const client = await socketClient(dirs.socket);
+    const client = await socketClient(host!.endpoint);
     client.send({ id: "c1", type: "run", name: "spike_echo", args: { q: "hi" } });
     const run = await ext.next();
     expect(run.type).toBe("run");
@@ -488,7 +512,7 @@ describe("native host bidirectional recipe management", () => {
 describe("native host live browser routing", () => {
   it("forwards a valid browser request to the extension and routes the response back", async () => {
     await start();
-    const client = await socketClient(dirs.socket);
+    const client = await socketClient(host!.endpoint);
     const command = {
       action: "act",
       tabId: 12,
@@ -507,7 +531,7 @@ describe("native host live browser routing", () => {
 
   it("rejects malformed browser requests and unsafe URLs without contacting the extension", async () => {
     await start();
-    const client = await socketClient(dirs.socket);
+    const client = await socketClient(host!.endpoint);
     client.send({ id: "b-bad-url", type: "browser", command: { action: "open", url: "file:///etc/passwd" } });
     expect(await client.next()).toMatchObject({ id: "b-bad-url", ok: false, error: { code: "invalid_request" } });
 
@@ -523,7 +547,7 @@ describe("native host live browser routing", () => {
 
   it("relays extension errors such as tab_not_owned and fails pending browser requests on disconnect", async () => {
     await start();
-    const client = await socketClient(dirs.socket);
+    const client = await socketClient(host!.endpoint);
     client.send({ id: "b-err", type: "browser", command: { action: "close", tabId: 99 } });
     const first = await ext.next();
     ext.reply({ id: first.id, ok: false, error: { code: "tab_not_owned", message: "tab 99 is not in Agent Space" } });
@@ -700,7 +724,7 @@ describe("user config storage and host get_config / set_config", () => {
     host = await startHost({
       input: ext.input,
       output: ext.output,
-      socketPath: dirs.socket,
+      runDir: dirs.run,
       recipesDir: dirs.recipes,
       configPath: customConfigPath,
       log: () => {},

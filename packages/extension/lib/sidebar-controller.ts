@@ -19,14 +19,25 @@ import {
   type SafetyRowCopy,
   type SidebarStrings,
 } from "./i18n.js";
+import type { ConnectionState } from "./native-bridge.js";
 import type { SidebarCommand, SidebarResponse, SidebarState } from "./recorder-session.js";
 
 const SINGLE_PLACEHOLDER = /^\{([A-Za-z_][A-Za-z0-9_]*)\}$/;
 const SVG_NS = "http://www.w3.org/2000/svg";
 
+/** The real state of the link to the native host, and the user's Connect / Disconnect control over it. */
+export interface ConnectionTransport {
+  get(): Promise<ConnectionState>;
+  connect(): Promise<ConnectionState>;
+  disconnect(): Promise<ConnectionState>;
+  subscribe(listener: (state: ConnectionState) => void): () => void;
+}
+
 export interface SidebarTransport {
   send(command: SidebarCommand): Promise<SidebarResponse>;
   subscribe(listener: (state: SidebarState) => void): () => void;
+  /** Optional: without it the Agent tab simply has no connection panel. */
+  connection?: ConnectionTransport;
 }
 
 type TabId = "agent" | "recipes" | "editor";
@@ -182,6 +193,7 @@ export function mountSidebar(root: HTMLElement, transport: SidebarTransport): { 
   let destroyed = false;
   let activeTab: TabId = "agent";
   let state: SidebarState = createInitialState();
+  let connectionState: ConnectionState | undefined;
   let status: StatusBanner = { kind: "idle", messages: [] };
   let waitForDraft = "";
   let pendingFieldRows: PendingFieldRow[] = [];
@@ -585,10 +597,77 @@ export function mountSidebar(root: HTMLElement, transport: SidebarTransport): { 
     return section;
   };
 
+  /** Applies the result of a Connect / Disconnect press; a failed call keeps the last known state. */
+  const runConnectionAction = (action: "connect" | "disconnect") => {
+    const connection = transport.connection;
+    if (!connection) return;
+    void connection[action]()
+      .then((next) => {
+        if (destroyed) return;
+        connectionState = next;
+        render();
+      })
+      .catch(() => {});
+  };
+
+  /** The Connect / Disconnect control: what the link to the agent really is, and why it is not up. */
+  const renderConnectionPanel = (): HTMLElement | null => {
+    if (!transport.connection || !connectionState) return null;
+    const copy = currentCopy();
+    const current = connectionState;
+    const panel = el("section", {
+      class: `connection-card connection-card--${current.status}`,
+      "data-role": "connection",
+      "data-connection-state": current.status,
+      "aria-label": copy.connectionTitle,
+    });
+    const head = el("div", { class: "connection-head" });
+    head.append(el("span", { class: `conn-dot connection-dot connection-dot--${current.status}`, "aria-hidden": "true" }));
+    const headline =
+      current.status === "connected"
+        ? copy.connectionConnected
+        : current.status === "disconnected"
+          ? copy.connectionDisconnected
+          : copy.connectionUnavailable;
+    head.append(el("strong", { class: "connection-status", "data-role": "connection-status" }, headline));
+    panel.append(head);
+
+    // textContent only: the cause comes from the browser or the host and is never trusted as markup.
+    let detail: string | undefined;
+    if (current.status === "disconnected") detail = copy.connectionDisconnectedHint;
+    else if (current.status === "unavailable") {
+      detail = copy.connectionCause(current.cause);
+      if (current.retryInMs !== undefined) detail += ` · ${copy.connectionRetryIn(current.retryInMs)}`;
+    }
+    if (detail) panel.append(el("p", { class: "connection-detail", "data-role": "connection-detail" }, detail));
+
+    const action: "connect" | "disconnect" = current.status === "connected" ? "disconnect" : "connect";
+    const label =
+      current.status === "connected"
+        ? copy.connectionDisconnectBtn
+        : current.status === "disconnected"
+          ? copy.connectionConnectBtn
+          : copy.connectionRetryBtn;
+    const button = el(
+      "button",
+      {
+        type: "button",
+        class: `btn btn--sm ${action === "disconnect" ? "btn--secondary" : "btn--primary"}`,
+        "data-action": `connection-${action}`,
+      },
+      label,
+    );
+    button.addEventListener("click", () => runConnectionAction(action));
+    panel.append(button);
+    return panel;
+  };
+
   const renderAgentTab = (): HTMLElement => {
     const copy = currentCopy();
     const wrap = el("div", { class: "agent-view" });
     wrap.append(renderAgentHero());
+    const connectionPanel = renderConnectionPanel();
+    if (connectionPanel) wrap.append(connectionPanel);
     wrap.append(renderSettingsSection());
 
     // Compact Safety & Transparency summary (flat scannable rows, no nested cards)
@@ -1457,6 +1536,21 @@ export function mountSidebar(root: HTMLElement, transport: SidebarTransport): { 
     render();
   });
 
+  const unsubscribeConnection = transport.connection?.subscribe((next) => {
+    if (destroyed) return;
+    connectionState = next;
+    render();
+  });
+  void transport.connection
+    ?.get()
+    .then((next) => {
+      // A state pushed meanwhile is newer than this answer.
+      if (destroyed || connectionState) return;
+      connectionState = next;
+      render();
+    })
+    .catch(() => {});
+
   render();
   void dispatchCommand({ kind: "get_state" }, { reportErrors: false });
   void dispatchCommand({ kind: "list_recipes" }, { reportErrors: false });
@@ -1465,6 +1559,7 @@ export function mountSidebar(root: HTMLElement, transport: SidebarTransport): { 
     destroy() {
       destroyed = true;
       unsubscribe();
+      unsubscribeConnection?.();
       root.replaceChildren();
     },
   };

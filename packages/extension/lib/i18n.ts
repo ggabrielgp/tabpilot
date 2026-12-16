@@ -19,6 +19,16 @@ export interface SafetyRowCopy {
 export interface SidebarStrings {
   connected: string;
   hostOffline: string;
+  connectionTitle: string;
+  connectionConnected: string;
+  connectionDisconnected: string;
+  connectionDisconnectedHint: string;
+  connectionUnavailable: string;
+  connectionCause(cause: string): string;
+  connectionRetryIn(ms: number): string;
+  connectionDisconnectBtn: string;
+  connectionConnectBtn: string;
+  connectionRetryBtn: string;
   language: string;
   sidebarSectionsAria: string;
   tabAgent: string;
@@ -164,6 +174,16 @@ const EN_STRINGS: UiStrings = {
   sidebar: {
     connected: "Connected",
     hostOffline: "Host offline",
+    connectionTitle: "Agent connection",
+    connectionConnected: "Connected to the agent",
+    connectionDisconnected: "Disconnected by you",
+    connectionDisconnectedHint: "The agent cannot use this browser until you connect again.",
+    connectionUnavailable: "Cannot reach the agent bridge",
+    connectionCause: (cause) => `Cause: ${cause}`,
+    connectionRetryIn: (ms) => `Retrying in ${Math.max(1, Math.round(ms / 1000))} s`,
+    connectionDisconnectBtn: "Disconnect",
+    connectionConnectBtn: "Connect",
+    connectionRetryBtn: "Retry now",
     language: "Language",
     sidebarSectionsAria: "Sidebar sections",
     tabAgent: "Agent",
@@ -290,6 +310,16 @@ const ES_STRINGS: UiStrings = {
   sidebar: {
     connected: "Conectado",
     hostOffline: "Host desconectado",
+    connectionTitle: "Conexión con el agente",
+    connectionConnected: "Conectado al agente",
+    connectionDisconnected: "Desconectado por ti",
+    connectionDisconnectedHint: "El agente no puede usar este navegador hasta que vuelvas a conectar.",
+    connectionUnavailable: "No se puede alcanzar el puente del agente",
+    connectionCause: (cause) => `Causa: ${cause}`,
+    connectionRetryIn: (ms) => `Reintentando en ${Math.max(1, Math.round(ms / 1000))} s`,
+    connectionDisconnectBtn: "Desconectar",
+    connectionConnectBtn: "Conectar",
+    connectionRetryBtn: "Reintentar ahora",
     language: "Idioma",
     sidebarSectionsAria: "Secciones del panel lateral",
     tabAgent: "Agente",

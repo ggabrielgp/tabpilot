@@ -1,5 +1,5 @@
 import { startHost } from "./host.js";
-import { recipesDir, socketPath } from "./paths.js";
+import { recipesDir, runDir } from "./paths.js";
 
 // Entry point Firefox launches for connectNative("tabpilot").
 // stdout carries native messages only; diagnostics go to stderr (shown in the browser console).
@@ -9,7 +9,7 @@ try {
   const host = await startHost({
     input: process.stdin,
     output: process.stdout,
-    socketPath: socketPath(),
+    runDir: runDir(),
     recipesDir: recipesDir(),
     log,
   });
