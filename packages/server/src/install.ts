@@ -13,6 +13,7 @@ export type BrowserTarget = (typeof BROWSER_TARGETS)[number];
 export type InstallPlatform = "win32" | "darwin" | "linux";
 
 const CHROMIUM_EXTENSION_ID_PATTERN = /^[a-p]{32}$/;
+const CHROMIUM_EXTENSION_ORIGIN_PATTERN = /^chrome-extension:\/\/([a-p]{32})\/$/;
 
 /** Chromium-family user data directories relative to `~/.config` (or `$XDG_CONFIG_HOME`) on Linux. */
 const LINUX_CHROMIUM_DIRS: Partial<Record<BrowserTarget, string[]>> = {
@@ -72,6 +73,7 @@ const WINDOWS_MANIFEST_GROUP: Partial<Record<BrowserTarget, string>> = {
 export interface InstallFs {
   mkdir(dir: string): Promise<void>;
   copyFile(source: string, destination: string): Promise<void>;
+  readFile?(file: string): Promise<string | undefined>;
   writeFile(file: string, data: string): Promise<void>;
   chmod(file: string, mode: number): Promise<void>;
   /** Removes a single file; returns false when it did not exist. Never removes directories. */
@@ -90,6 +92,14 @@ export const nodeInstallFs: InstallFs = {
     await mkdir(dir, { recursive: true });
   },
   copyFile,
+  async readFile(file) {
+    try {
+      return await readFile(file, "utf8");
+    } catch (error) {
+      if (isErrno(error, "ENOENT")) return undefined;
+      throw error;
+    }
+  },
   writeFile: (file, data) => writeFile(file, data),
   chmod,
   async remove(file) {
@@ -315,8 +325,101 @@ interface Layout {
   lib: string;
   launcher: string;
   manifest: string;
+  /** Windows shared manifest group only: sibling state file tracking per-browser extension IDs. */
+  stateFile?: string;
+  /** Windows shared manifest group only: browsers sharing this manifest in BROWSER_TARGETS order. */
+  sharedGroup?: readonly BrowserTarget[];
   /** Windows only: subkey under HKCU whose default value is the manifest path. */
   registryKey?: string;
+}
+
+type GroupBrowserState = Partial<Record<BrowserTarget, string>>;
+
+function sharedWindowsGroupBrowsers(browser: BrowserTarget): BrowserTarget[] {
+  const group = WINDOWS_MANIFEST_GROUP[browser];
+  if (!group) return [];
+  const members = BROWSER_TARGETS.filter((b) => WINDOWS_MANIFEST_GROUP[b] === group);
+  return members.length > 1 ? members : [];
+}
+
+function parseGroupBrowserState(raw: string, groupBrowsers: readonly BrowserTarget[]): GroupBrowserState {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return {};
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+  const state: GroupBrowserState = {};
+  for (const browser of groupBrowsers) {
+    const value = (parsed as Record<string, unknown>)[browser];
+    if (typeof value === "string" && CHROMIUM_EXTENSION_ID_PATTERN.test(value)) {
+      state[browser] = value;
+    }
+  }
+  return state;
+}
+
+function extractLegacyOriginIds(raw: string): string[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return [];
+  const record = parsed as Record<string, unknown>;
+  if (record.name !== HOST_NAME || !Array.isArray(record.allowed_origins)) return [];
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of record.allowed_origins) {
+    if (typeof entry !== "string") continue;
+    const id = CHROMIUM_EXTENSION_ORIGIN_PATTERN.exec(entry)?.[1];
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      ids.push(id);
+    }
+  }
+  return ids;
+}
+
+function buildChromiumManifest(launcher: string, allowedOrigins: string[]) {
+  return {
+    name: HOST_NAME,
+    description: "TabPilot native messaging host",
+    path: launcher,
+    type: "stdio",
+    allowed_origins: allowedOrigins,
+  };
+}
+
+function buildGroupOrigins(
+  state: GroupBrowserState,
+  groupBrowsers: readonly BrowserTarget[],
+  extraIds: readonly string[] = [],
+): string[] {
+  const origins: string[] = [];
+  const seen = new Set<string>();
+  for (const browser of groupBrowsers) {
+    const id = state[browser];
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    origins.push(`chrome-extension://${id}/`);
+  }
+  for (const id of extraIds) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    origins.push(`chrome-extension://${id}/`);
+  }
+  return origins;
+}
+
+function serializeGroupState(state: GroupBrowserState, groupBrowsers: readonly BrowserTarget[]): string {
+  const ordered: GroupBrowserState = {};
+  for (const browser of groupBrowsers) {
+    if (state[browser]) ordered[browser] = state[browser];
+  }
+  return `${JSON.stringify(ordered, null, 2)}\n`;
 }
 
 function normalizePlatform(platform: NodeJS.Platform): InstallPlatform {
@@ -341,13 +444,21 @@ function resolveLayout(browser: BrowserTarget, platform: InstallPlatform, env: E
   if (platform === "win32") {
     const p = path.win32;
     const dataDir = p.join(dataHome(env, platform), "tabpilot");
+    const group = WINDOWS_MANIFEST_GROUP[browser];
+    const sharedGroup = sharedWindowsGroupBrowsers(browser);
     return {
       platform,
       p,
       dataDir,
       lib: p.join(dataDir, "lib", "tabpilot-host.mjs"),
       launcher: p.join(dataDir, "bin", "tabpilot-host.cmd"),
-      manifest: p.join(dataDir, "manifests", `${WINDOWS_MANIFEST_GROUP[browser]}.json`),
+      manifest: p.join(dataDir, "manifests", `${group}.json`),
+      ...(sharedGroup.length > 1
+        ? {
+            stateFile: p.join(dataDir, "manifests", `${group}.browsers.json`),
+            sharedGroup,
+          }
+        : {}),
       registryKey: `${WINDOWS_REGISTRY_PARENTS[browser]}\\${HOST_NAME}`,
     };
   }
@@ -457,23 +568,40 @@ export async function installHost({
   }
 
   await fs.mkdir(layout.p.dirname(layout.manifest));
-  const body =
-    browser === "firefox"
-      ? {
-          name: HOST_NAME,
-          description: "TabPilot native messaging host",
-          path: layout.launcher,
-          type: "stdio",
-          allowed_extensions: [EXTENSION_ID],
+  let body: Record<string, unknown>;
+  let serializedState: string | undefined;
+  if (browser === "firefox") {
+    body = {
+      name: HOST_NAME,
+      description: "TabPilot native messaging host",
+      path: layout.launcher,
+      type: "stdio",
+      allowed_extensions: [EXTENSION_ID],
+    };
+  } else if (layout.stateFile && layout.sharedGroup) {
+    const rawState = await fs.readFile?.(layout.stateFile);
+    const state = rawState !== undefined ? parseGroupBrowserState(rawState, layout.sharedGroup) : {};
+    let extraLegacyIds: string[] = [];
+    if (rawState === undefined && browser !== "chrome") {
+      const rawManifest = await fs.readFile?.(layout.manifest);
+      if (rawManifest !== undefined) {
+        const legacyIds = extractLegacyOriginIds(rawManifest);
+        if (legacyIds.length > 0) {
+          state.chrome = legacyIds[0];
+          extraLegacyIds = legacyIds.slice(1);
         }
-      : {
-          name: HOST_NAME,
-          description: "TabPilot native messaging host",
-          path: layout.launcher,
-          type: "stdio",
-          allowed_origins: [`chrome-extension://${extensionId}/`],
-        };
+      }
+    }
+    state[browser] = extensionId!;
+    body = buildChromiumManifest(layout.launcher, buildGroupOrigins(state, layout.sharedGroup, extraLegacyIds));
+    serializedState = serializeGroupState(state, layout.sharedGroup);
+  } else {
+    body = buildChromiumManifest(layout.launcher, [`chrome-extension://${extensionId}/`]);
+  }
   await fs.writeFile(layout.manifest, `${JSON.stringify(body, null, 2)}\n`);
+  if (layout.stateFile && serializedState !== undefined) {
+    await fs.writeFile(layout.stateFile, serializedState);
+  }
 
   const result: InstallResult = { manifest: layout.manifest, launcher: layout.launcher, hostScript: layout.lib };
   if (layout.registryKey) {
@@ -509,6 +637,31 @@ export async function uninstallHost({
   const removed: string[] = [];
   const kept: string[] = [];
 
+  if (layout.stateFile && layout.sharedGroup) {
+    const rawState = await fs.readFile?.(layout.stateFile);
+    if (rawState !== undefined) {
+      const state = parseGroupBrowserState(rawState, layout.sharedGroup);
+      const hadBrowser = state[browser] !== undefined;
+      delete state[browser];
+      const remaining = layout.sharedGroup.filter((member) => state[member] !== undefined);
+      if (remaining.length > 0) {
+        if (hadBrowser) {
+          const body = buildChromiumManifest(layout.launcher, buildGroupOrigins(state, layout.sharedGroup));
+          await fs.writeFile(layout.manifest, `${JSON.stringify(body, null, 2)}\n`);
+          await fs.writeFile(layout.stateFile, serializeGroupState(state, layout.sharedGroup));
+          removed.push(`${browser} entry from ${layout.manifest}`);
+        }
+        const remainingLabel = remaining.join(", ");
+        kept.push(`${layout.manifest} (still used by ${remainingLabel})`);
+        if (layout.registryKey) {
+          kept.push(`HKCU\\${layout.registryKey} (still used by ${remainingLabel})`);
+        }
+        kept.push(`${layout.launcher} and ${layout.lib} (still used by ${remainingLabel})`);
+        return { removed, kept };
+      }
+    }
+  }
+
   if (layout.registryKey) {
     const client = registry ?? createRegExeClient({ env });
     const display = `HKCU\\${layout.registryKey}`;
@@ -523,6 +676,7 @@ export async function uninstallHost({
     }
   }
 
+  if (layout.stateFile && (await fs.remove(layout.stateFile))) removed.push(layout.stateFile);
   if (await fs.remove(layout.manifest)) removed.push(layout.manifest);
 
   for (const other of supportedBrowsers(os)) {

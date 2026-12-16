@@ -35,7 +35,7 @@ To confirm separately: "Crear otro envío" stopped opening its dialog the second
 
 ## B2. Small follow-ups from the cross-platform work
 
-- The "TabPilot is not running" error still says "open Firefox"; name the supported browsers instead (`packages/server/src/bridge-client.ts`).
-- R3-002: a flagged click whose navigation starts later than 400 ms resumes the remaining actions on the old document (`packages/extension/lib/agent-space.ts`).
-- On Windows, Brave, Opera and Vivaldi share Chrome's registry key and manifest, so their allowed extension ids overwrite each other.
+- ~~The "TabPilot is not running" error still says "open Firefox"; name the supported browsers instead (`packages/server/src/bridge-client.ts`).~~ (Resolved in `a8be035`.)
+- ~~R3-002: a flagged click whose navigation starts later than 400 ms resumes the remaining actions on the old document (`packages/extension/lib/agent-space.ts`).~~ (Resolved on `feat/b2-reliability-installer`.)
+- ~~On Windows, Brave, Opera and Vivaldi share Chrome's registry key and manifest, so their allowed extension ids overwrite each other.~~ (Resolved on `feat/b2-reliability-installer`.)
 - Chrome, Edge, macOS and Linux have not been verified live.

@@ -17,6 +17,11 @@ import {
 } from "../src/install.js";
 
 const EXT_ID = "abcdefghijklmnopabcdefghijklmnop";
+const CHROME_ID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const BRAVE_ID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const BRAVE_ID_2 = "cccccccccccccccccccccccccccccccc";
+const OPERA_ID = "dddddddddddddddddddddddddddddddd";
+const VIVALDI_ID = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
 /** In-memory filesystem so Windows/macOS/Linux layouts are testable on any host. */
 function memoryFs(sep: "/" | "\\", seed: Record<string, string> = {}) {
@@ -33,6 +38,9 @@ function memoryFs(sep: "/" | "\\", seed: Record<string, string> = {}) {
       const file = files.get(source);
       if (!file) throw missing(source);
       files.set(destination, { data: file.data });
+    },
+    async readFile(file) {
+      return files.get(file)?.data;
     },
     async writeFile(file, data) {
       files.set(file, { data, mode: files.get(file)?.mode });
@@ -248,6 +256,107 @@ describe("installHost on Windows", () => {
     await installHost({ ...base, nodePath: WIN_NODE, hostScript: WIN_HOST_SRC });
     expect(mem.text(WIN_LIB)).toBe("// host bundle v2\n");
   });
+
+  it("merges allowed_origins across Chrome, Brave, Opera, and Vivaldi in deterministic order without extra manifest fields", async () => {
+    const { mem, reg, base } = winSetup();
+    await installHost({ ...base, nodePath: WIN_NODE, hostScript: WIN_HOST_SRC, browser: "vivaldi", extensionId: VIVALDI_ID });
+    await installHost({ ...base, nodePath: WIN_NODE, hostScript: WIN_HOST_SRC, browser: "chrome", extensionId: CHROME_ID });
+    await installHost({ ...base, nodePath: WIN_NODE, hostScript: WIN_HOST_SRC, browser: "opera", extensionId: OPERA_ID });
+    await installHost({ ...base, nodePath: WIN_NODE, hostScript: WIN_HOST_SRC, browser: "brave", extensionId: BRAVE_ID });
+
+    const manifest = `${WIN_DATA}\\manifests\\chrome.json`;
+    const stateFile = `${WIN_DATA}\\manifests\\chrome.browsers.json`;
+    expect(JSON.parse(mem.text(manifest)!)).toEqual({
+      name: "tabpilot",
+      description: "TabPilot native messaging host",
+      path: WIN_LAUNCHER,
+      type: "stdio",
+      allowed_origins: [
+        `chrome-extension://${CHROME_ID}/`,
+        `chrome-extension://${BRAVE_ID}/`,
+        `chrome-extension://${OPERA_ID}/`,
+        `chrome-extension://${VIVALDI_ID}/`,
+      ],
+    });
+    expect(JSON.parse(mem.text(stateFile)!)).toEqual({
+      chrome: CHROME_ID,
+      brave: BRAVE_ID,
+      opera: OPERA_ID,
+      vivaldi: VIVALDI_ID,
+    });
+    expect([...reg.values]).toEqual([["Software\\Google\\Chrome\\NativeMessagingHosts\\tabpilot", manifest]]);
+  });
+
+  it("deduplicates allowed_origins when two shared-group browsers use the same extensionId while tracking both", async () => {
+    const { mem, base } = winSetup();
+    await installHost({ ...base, nodePath: WIN_NODE, hostScript: WIN_HOST_SRC, browser: "chrome", extensionId: EXT_ID });
+    await installHost({ ...base, nodePath: WIN_NODE, hostScript: WIN_HOST_SRC, browser: "brave", extensionId: EXT_ID });
+
+    const manifest = `${WIN_DATA}\\manifests\\chrome.json`;
+    const stateFile = `${WIN_DATA}\\manifests\\chrome.browsers.json`;
+    expect(JSON.parse(mem.text(manifest)!).allowed_origins).toEqual([`chrome-extension://${EXT_ID}/`]);
+    expect(JSON.parse(mem.text(stateFile)!)).toEqual({ chrome: EXT_ID, brave: EXT_ID });
+  });
+
+  it("re-installing Brave with a new ID replaces only Brave and preserves Chrome", async () => {
+    const { mem, base } = winSetup();
+    await installHost({ ...base, nodePath: WIN_NODE, hostScript: WIN_HOST_SRC, browser: "chrome", extensionId: CHROME_ID });
+    await installHost({ ...base, nodePath: WIN_NODE, hostScript: WIN_HOST_SRC, browser: "brave", extensionId: BRAVE_ID });
+    await installHost({ ...base, nodePath: WIN_NODE, hostScript: WIN_HOST_SRC, browser: "brave", extensionId: BRAVE_ID_2 });
+
+    const manifest = `${WIN_DATA}\\manifests\\chrome.json`;
+    const stateFile = `${WIN_DATA}\\manifests\\chrome.browsers.json`;
+    expect(JSON.parse(mem.text(manifest)!).allowed_origins).toEqual([
+      `chrome-extension://${CHROME_ID}/`,
+      `chrome-extension://${BRAVE_ID_2}/`,
+    ]);
+    expect(JSON.parse(mem.text(stateFile)!)).toEqual({ chrome: CHROME_ID, brave: BRAVE_ID_2 });
+  });
+
+  it("migrates a legacy chrome.json without chrome.browsers.json when installing Brave", async () => {
+    const manifest = `${WIN_DATA}\\manifests\\chrome.json`;
+    const stateFile = `${WIN_DATA}\\manifests\\chrome.browsers.json`;
+    const legacyManifest = JSON.stringify({
+      name: "tabpilot",
+      description: "TabPilot native messaging host",
+      path: WIN_LAUNCHER,
+      type: "stdio",
+      allowed_origins: [`chrome-extension://${CHROME_ID}/`],
+    });
+    const { mem, base } = winSetup({ [manifest]: legacyManifest });
+
+    await installHost({ ...base, nodePath: WIN_NODE, hostScript: WIN_HOST_SRC, browser: "brave", extensionId: BRAVE_ID });
+
+    expect(JSON.parse(mem.text(manifest)!).allowed_origins).toEqual([
+      `chrome-extension://${CHROME_ID}/`,
+      `chrome-extension://${BRAVE_ID}/`,
+    ]);
+    expect(JSON.parse(mem.text(stateFile)!)).toEqual({ chrome: CHROME_ID, brave: BRAVE_ID });
+  });
+
+  it("ignores corrupted or invalid entries in chrome.browsers.json safely", async () => {
+    const manifest = `${WIN_DATA}\\manifests\\chrome.json`;
+    const stateFile = `${WIN_DATA}\\manifests\\chrome.browsers.json`;
+    const { mem, base } = winSetup({ [stateFile]: "{not valid json" });
+    await installHost({ ...base, nodePath: WIN_NODE, hostScript: WIN_HOST_SRC, browser: "brave", extensionId: BRAVE_ID });
+    expect(JSON.parse(mem.text(manifest)!).allowed_origins).toEqual([`chrome-extension://${BRAVE_ID}/`]);
+    expect(JSON.parse(mem.text(stateFile)!)).toEqual({ brave: BRAVE_ID });
+
+    mem.files.set(stateFile, {
+      data: JSON.stringify({ chrome: CHROME_ID, firefox: "bad", opera: "not-a-valid-id", vivaldi: 123 }),
+    });
+    await installHost({ ...base, nodePath: WIN_NODE, hostScript: WIN_HOST_SRC, browser: "brave", extensionId: BRAVE_ID });
+    expect(JSON.parse(mem.text(stateFile)!)).toEqual({ chrome: CHROME_ID, brave: BRAVE_ID });
+  });
+
+  it("does not create a .browsers.json state file for non-shared Windows groups", async () => {
+    const { mem, base } = winSetup();
+    await installHost({ ...base, nodePath: WIN_NODE, hostScript: WIN_HOST_SRC, browser: "firefox" });
+    await installHost({ ...base, nodePath: WIN_NODE, hostScript: WIN_HOST_SRC, browser: "chromium", extensionId: EXT_ID });
+    await installHost({ ...base, nodePath: WIN_NODE, hostScript: WIN_HOST_SRC, browser: "edge", extensionId: EXT_ID });
+
+    expect([...mem.files.keys()].filter((file) => file.endsWith(".browsers.json"))).toEqual([]);
+  });
 });
 
 describe("uninstallHost on Windows", () => {
@@ -314,6 +423,57 @@ describe("uninstallHost on Windows", () => {
     await expect(uninstallHost(base)).resolves.toEqual({ removed: [], kept: [] });
     expect([...mem.files.keys()]).toEqual([WIN_HOST_SRC]);
     expect(reg.calls).toEqual([]);
+  });
+
+  it("updates chrome.json and keeps the registry key when uninstalling Brave while Chrome remains, then cleans up when Chrome is uninstalled", async () => {
+    const { mem, reg, base } = winSetup();
+    const manifest = `${WIN_DATA}\\manifests\\chrome.json`;
+    const stateFile = `${WIN_DATA}\\manifests\\chrome.browsers.json`;
+    await installHost({ ...base, nodePath: WIN_NODE, hostScript: WIN_HOST_SRC, browser: "chrome", extensionId: CHROME_ID });
+    await installHost({ ...base, nodePath: WIN_NODE, hostScript: WIN_HOST_SRC, browser: "brave", extensionId: BRAVE_ID });
+
+    const first = await uninstallHost({ ...base, browser: "brave" });
+    expect(first.removed.join("\n")).toContain("brave");
+    expect(first.kept.join("\n")).toContain(manifest);
+    expect(first.kept.join("\n")).toContain(`HKCU\\${CHROME_KEY}`);
+    expect(first.kept.join("\n")).toContain(WIN_LAUNCHER);
+    expect(first.kept.join("\n")).toContain(WIN_LIB);
+    expect(first.kept.join("\n")).toContain("chrome");
+    expect(JSON.parse(mem.text(manifest)!)).toEqual({
+      name: "tabpilot",
+      description: "TabPilot native messaging host",
+      path: WIN_LAUNCHER,
+      type: "stdio",
+      allowed_origins: [`chrome-extension://${CHROME_ID}/`],
+    });
+    expect(JSON.parse(mem.text(stateFile)!)).toEqual({ chrome: CHROME_ID });
+    expect(reg.values.get(CHROME_KEY)).toBe(manifest);
+    expect(reg.calls.filter((call) => call.startsWith("delete"))).toEqual([]);
+    expect(mem.files.has(WIN_LAUNCHER)).toBe(true);
+    expect(mem.files.has(WIN_LIB)).toBe(true);
+
+    const second = await uninstallHost({ ...base, browser: "chrome" });
+    expect(second.removed).toContain(`HKCU\\${CHROME_KEY}`);
+    expect(second.removed).toContain(manifest);
+    expect(second.removed).toContain(stateFile);
+    expect(second.removed).toContain(WIN_LAUNCHER);
+    expect(second.removed).toContain(WIN_LIB);
+    expect(second.kept).toEqual([]);
+    expect([...mem.files.keys()]).toEqual([WIN_HOST_SRC]);
+    expect(reg.values.size).toBe(0);
+    expect([...mem.dirs].filter((dir) => /\\(lib|bin|manifests)$/.test(dir))).toEqual([]);
+  });
+
+  it("keeps shared chrome.json and registry key when uninstalling an uninstalled browser in the same group", async () => {
+    const { mem, reg, base } = winSetup();
+    const manifest = `${WIN_DATA}\\manifests\\chrome.json`;
+    await installHost({ ...base, nodePath: WIN_NODE, hostScript: WIN_HOST_SRC, browser: "chrome", extensionId: CHROME_ID });
+
+    const result = await uninstallHost({ ...base, browser: "opera" });
+    expect(result.removed).toEqual([]);
+    expect(result.kept.join("\n")).toContain("chrome");
+    expect(JSON.parse(mem.text(manifest)!).allowed_origins).toEqual([`chrome-extension://${CHROME_ID}/`]);
+    expect(reg.values.get(CHROME_KEY)).toBe(manifest);
   });
 });
 
@@ -526,6 +686,7 @@ describe("macOS", () => {
     const manifest = `${APP_SUPPORT}/${dir}/NativeMessagingHosts/tabpilot.json`;
     expect(result.manifest).toBe(manifest);
     expect(JSON.parse(mem.text(manifest)!).allowed_origins).toEqual([`chrome-extension://${EXT_ID}/`]);
+    expect([...mem.files.keys()].filter((file) => file.endsWith(".browsers.json"))).toEqual([]);
   });
 
   it("honours XDG_DATA_HOME for the shared data dir, matching the server's data home", async () => {
@@ -645,6 +806,7 @@ describe("installHost on Linux", () => {
       allowed_origins: [`chrome-extension://${EXT_ID}/`],
     });
     expect(parsed.allowed_extensions).toBeUndefined();
+    expect([...mem.files.keys()].filter((file) => file.endsWith(".browsers.json"))).toEqual([]);
   });
 
   it("honours XDG_CONFIG_HOME for Chromium-family manifests", async () => {
