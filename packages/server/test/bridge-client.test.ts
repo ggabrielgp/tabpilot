@@ -185,6 +185,8 @@ describe("host registry security (BridgeClient)", () => {
   });
 
   it("refuses the old single endpoint file and a predictable pipe name", async () => {
+    await mkdir(dirs.run, { recursive: true, mode: 0o700 });
+    if (!isWindows) await chmod(dirs.run, 0o700);
     const predictable = isWindows ? String.raw`\\.\pipe\tabpilot-` + os.userInfo().username.toLowerCase() : path.join(dirs.run, "host.sock");
     const impostor = await listenImpostor(predictable);
     try {
@@ -213,13 +215,15 @@ describe("host registry security (BridgeClient)", () => {
   });
 
   it.each([
-    ["not JSON", "garbage"],
-    ["an unknown key", JSON.stringify({ ...deadEntry(), extra: true })],
-    ["a path-like host id", JSON.stringify({ ...deadEntry(), hostId: "../../evil" })],
-    ["a larger file than any entry", " ".repeat(8192) + JSON.stringify(deadEntry())],
-  ])("ignores an entry that is %s", async (_name, text) => {
-    await mkdir(hostsPath(dirs.run), { recursive: true });
-    await writeFile(path.join(hostsPath(dirs.run), `${DEAD_HOST_ID}.json`), text);
+    ["not JSON", () => "garbage"],
+    ["an unknown key", () => JSON.stringify({ ...deadEntry(), extra: true })],
+    ["a path-like host id", () => JSON.stringify({ ...deadEntry(), hostId: "../../evil" })],
+    ["a larger file than any entry", () => " ".repeat(8192) + JSON.stringify(deadEntry())],
+  ])("ignores an entry that is %s", async (_name, makeText) => {
+    await mkdir(dirs.run, { recursive: true, mode: 0o700 });
+    if (!isWindows) await chmod(dirs.run, 0o700);
+    await mkdir(hostsPath(dirs.run), { recursive: true, mode: 0o700 });
+    await writeFile(path.join(hostsPath(dirs.run), `${DEAD_HOST_ID}.json`), makeText());
     expect(await client.listBrowsers()).toEqual([]);
     expect(await client.runBrowserCommand({ action: "tabs" })).toMatchObject(unavailable);
   });
@@ -241,17 +245,24 @@ describe("host registry security (BridgeClient)", () => {
       await symlink(copy, file);
       expect(await client.listBrowsers()).toEqual([]);
       expect(await client.runBrowserCommand({ action: "tabs" })).toMatchObject(unavailable);
+      await tick(30);
+      expect(fake.connections).toHaveLength(0);
 
       await rm(file, { force: true });
       await rename(copy, file);
       expect(await client.listBrowsers()).toHaveLength(1);
+      const connectionsBeforeDirSymlink = fake.connections.length;
       const moved = path.join(dirs.root, "moved-hosts");
       await rename(hostsPath(dirs.run), moved);
       await symlink(moved, hostsPath(dirs.run), "dir");
       expect(await client.listBrowsers()).toEqual([]);
-      expect(await client.runBrowserCommand({ action: "tabs" })).toMatchObject(unavailable);
+      expect(await client.runBrowserCommand({ action: "tabs" })).toMatchObject(
+        isWindows
+          ? unavailable
+          : { ok: false, error: { code: "bridge_unavailable", message: expect.stringContaining("unsafe TabPilot run directory") } },
+      );
       await tick(30);
-      expect(fake.connections).toHaveLength(0);
+      expect(fake.connections).toHaveLength(connectionsBeforeDirSymlink);
     } finally {
       await fake.stop();
     }
