@@ -1766,3 +1766,82 @@ describe("createAgentSpace: ownership survives navigation (S5)", () => {
     expect(space.getOwnedTabIds()).toEqual([]);
   });
 });
+
+describe("createAgentSpace: bounded standby aura and setup (S5)", () => {
+  it("returns ok from open promptly even when injectLiveScript stalls indefinitely during standby setup", async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter } = createFakeAdapter();
+      adapter.injectLiveScript = () => new Promise(() => {});
+      const space = createAgentSpace(adapter);
+
+      let settled = false;
+      const opening = space.execute({ action: "open", url: "https://www.starken.cl/" }).then((res) => {
+        settled = true;
+        return res;
+      });
+
+      await vi.advanceTimersByTimeAsync(5_500);
+      expect(settled).toBe(true);
+      const res = await opening;
+      expect(res).toEqual({
+        ok: true,
+        result: { tabId: 10, url: "https://www.starken.cl/", title: "Title for https://www.starken.cl/" },
+      });
+      expect(space.isTabOwned(10)).toBe(true);
+      expect(space.getStatus()).toMatchObject({ status: "idle", tabCount: 1, activeTabId: 10 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("returns ok from open promptly even when init_permission_bridge stalls indefinitely", async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter } = createFakeAdapter({
+        onLiveMessage(_tabId, msg) {
+          if (msg.action === "init_permission_bridge") return new Promise(() => {});
+          return { ok: true };
+        },
+      });
+      const space = createAgentSpace(adapter);
+
+      let settled = false;
+      const opening = space.execute({ action: "open", url: "https://www.starken.cl/" }).then((res) => {
+        settled = true;
+        return res;
+      });
+
+      await vi.advanceTimersByTimeAsync(5_500);
+      expect(settled).toBe(true);
+      expect(await opening).toEqual({
+        ok: true,
+        result: { tabId: 10, url: "https://www.starken.cl/", title: "Title for https://www.starken.cl/" },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("bounds onTabUpdated handoff restoration when setup stalls", async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter } = createFakeAdapter();
+      const space = createAgentSpace(adapter);
+      await space.execute({ action: "open", url: "https://www.starken.cl/" });
+      await space.execute({ action: "wait_for_human", reason: "Complete verification", mode: "notify" });
+
+      adapter.injectLiveScript = () => new Promise(() => {});
+      let settled = false;
+      const updating = space.onTabUpdated(10, "https://www.starken.cl/redirect").then(() => {
+        settled = true;
+      });
+
+      await vi.advanceTimersByTimeAsync(5_500);
+      expect(settled).toBe(true);
+      await updating;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

@@ -1020,3 +1020,223 @@ describe("firefox adapter + agent space: Chrome swaps the tab id during goto (S5
     expect(await space.execute({ action: "snapshot", tabId: 31 })).toMatchObject({ ok: true });
   });
 });
+
+describe("firefox adapter: fast open and bounded setup waits (S5)", () => {
+  function installSlowSubresourceBrowser(options: {
+    url?: string;
+    readyState?: string;
+    status?: string;
+    hangControlMessage?: boolean;
+    hangExecuteScriptMain?: boolean;
+    hangProbe?: boolean;
+    removed?: number[];
+  } = {}) {
+    const tab = {
+      id: 41,
+      windowId: 9,
+      url: options.url ?? "https://www.starken.cl/",
+      title: "Starken",
+      status: options.status ?? "loading",
+      active: true,
+    };
+    const updated = new Set<Listener>();
+    const removed = options.removed ?? [];
+    const calls: string[] = [];
+    let scriptInjected = false;
+    let mainHookInjected = false;
+    let standbySent = false;
+    let probeCount = 0;
+
+    const fake = {
+      permissions: { contains: async () => true },
+      windows: {
+        create: async () => ({ id: tab.windowId, tabs: [{ id: tab.id }] }),
+        get: async () => ({ id: tab.windowId }),
+        update: async () => ({}),
+      },
+      runtime: { onMessage: { addListener: () => {}, removeListener: () => {} } },
+      tabs: {
+        get: async () => ({ ...tab }),
+        query: async () => [{ ...tab }],
+        remove: async (id: number) => {
+          removed.push(id);
+        },
+        update: async () => ({ ...tab }),
+        sendMessage: async (_id: number, msg: { action: string }) => {
+          calls.push(`send:${msg.action}`);
+          if (options.hangControlMessage) return new Promise(() => {});
+          if (msg.action === "init_permission_bridge") return { ok: true, reused: false };
+          if (msg.action === "set_standby") {
+            standbySent = true;
+            return { ok: true };
+          }
+          if (msg.action === "ping") return scriptInjected ? { ok: true } : Promise.reject(new Error(DISCONNECT));
+          return { ok: true };
+        },
+        onRemoved: { addListener: () => {}, removeListener: () => {} },
+        onUpdated: { addListener: (l: Listener) => updated.add(l), removeListener: (l: Listener) => updated.delete(l) },
+        onReplaced: { addListener: () => {}, removeListener: () => {} },
+      },
+      scripting: {
+        executeScript: async (details: { files?: string[]; world?: string; func?: unknown }) => {
+          if (details.files) {
+            calls.push("inject:live");
+            scriptInjected = true;
+            return [];
+          }
+          if (details.world === "MAIN") {
+            calls.push("inject:main");
+            if (options.hangExecuteScriptMain) return new Promise(() => {});
+            mainHookInjected = true;
+            return [{ result: undefined }];
+          }
+          probeCount++;
+          calls.push("probe");
+          if (options.hangProbe) return new Promise(() => {});
+          return [{ result: { state: options.readyState ?? "interactive", live: scriptInjected, batch: null } }];
+        },
+      },
+    };
+    vi.stubGlobal("browser", fake);
+    return {
+      tab,
+      calls,
+      removed,
+      probeCount: () => probeCount,
+      scriptInjected: () => scriptInjected,
+      mainHookInjected: () => mainHookInjected,
+      standbySent: () => standbySent,
+    };
+  }
+
+  beforeEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("opens, injects live script, arms permission hook, and shows standby promptly when tab.status stays loading while DOM is interactive", async () => {
+    const fake = installSlowSubresourceBrowser({
+      status: "loading",
+      readyState: "interactive",
+    });
+    const space = createAgentSpace(createFirefoxAgentAdapter());
+
+    const started = Date.now();
+    const res = await within(space.execute({ action: "open", url: "https://www.starken.cl/" }), 2_000);
+    const elapsed = Date.now() - started;
+
+    expect(res).not.toBe("hung");
+    expect(elapsed).toBeLessThan(1_000);
+    expect(res).toEqual({
+      ok: true,
+      result: { tabId: 41, url: "https://www.starken.cl/", title: "Starken" },
+    });
+    expect(fake.scriptInjected()).toBe(true);
+    expect(fake.mainHookInjected()).toBe(true);
+    expect(fake.standbySent()).toBe(true);
+  });
+
+  it("does not stack 30s waits across openTab, injectLiveScript, and injectPermissionHook when a real HTTP page stays loading", async () => {
+    vi.useFakeTimers();
+    const fake = installSlowSubresourceBrowser({
+      url: "https://www.starken.cl/",
+      status: "loading",
+      readyState: "loading",
+    });
+    const adapter = createFirefoxAgentAdapter();
+
+    let openSettled = false;
+    const openPromise = adapter.openTab("https://www.starken.cl/").then((tab) => {
+      openSettled = true;
+      return tab;
+    });
+    await vi.advanceTimersByTimeAsync(15_500);
+    expect(openSettled).toBe(true);
+    const tab = await openPromise;
+    expect(tab).toMatchObject({ tabId: 41, url: "https://www.starken.cl/" });
+    expect(fake.removed).toEqual([]);
+
+    // injectLiveScript must fail fast instead of waiting another 30s
+    let injectSettled = false;
+    const injectPromise = adapter.injectLiveScript(tab.tabId).then(
+      () => {
+        injectSettled = true;
+        return "ok";
+      },
+      () => {
+        injectSettled = true;
+        return "err";
+      },
+    );
+    await vi.advanceTimersByTimeAsync(3_500);
+    expect(injectSettled).toBe(true);
+    await injectPromise;
+
+    // injectPermissionHook attempts MAIN world injection directly without another 30s waitForReady
+    const probesBeforeHook = fake.probeCount();
+    let hookSettled = false;
+    const hookPromise = adapter.injectPermissionHook!(tab.tabId, "tok-1234567890abcdef").then(() => {
+      hookSettled = true;
+    });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(hookSettled).toBe(true);
+    await hookPromise;
+    expect(fake.mainHookInjected()).toBe(true);
+    expect(fake.probeCount()).toBe(probesBeforeHook);
+  });
+
+  it("bounds openTab when the tab stays on about:blank and removes it on timeout", async () => {
+    vi.useFakeTimers();
+    const fake = installSlowSubresourceBrowser({
+      url: "about:blank",
+      status: "loading",
+      readyState: "loading",
+    });
+    const adapter = createFirefoxAgentAdapter();
+
+    let settled: { ok: boolean; err?: unknown } | null = null;
+    const opening = adapter.openTab("https://www.starken.cl/").then(
+      () => {
+        settled = { ok: true };
+      },
+      (err) => {
+        settled = { ok: false, err };
+      },
+    );
+    await vi.advanceTimersByTimeAsync(15_500);
+    await opening.catch(() => {});
+
+    expect(settled).toMatchObject({ ok: false });
+    expect(fake.removed).toEqual([41]);
+  });
+
+  it("times out stalled control/setup messages (init_permission_bridge, set_standby, ping) cleanly instead of hanging", async () => {
+    vi.useFakeTimers();
+    installSlowSubresourceBrowser({
+      status: "complete",
+      readyState: "complete",
+      hangControlMessage: true,
+    });
+    const adapter = createFirefoxAgentAdapter();
+
+    for (const msg of [
+      { type: "tabpilot:live" as const, action: "init_permission_bridge" as const, channelToken: "tok" },
+      { type: "tabpilot:live" as const, action: "set_standby" as const, locale: "en" as const },
+      { type: "tabpilot:live" as const, action: "ping" as const },
+    ]) {
+      let settled: { ok: boolean; err?: unknown } | null = null;
+      const p = adapter.sendLiveMessage(41, msg).then(
+        () => {
+          settled = { ok: true };
+        },
+        (err) => {
+          settled = { ok: false, err };
+        },
+      );
+      await vi.advanceTimersByTimeAsync(3_500);
+      await p.catch(() => {});
+      expect(settled).toMatchObject({ ok: false });
+    }
+  });
+});

@@ -6,6 +6,14 @@ import { pickSnapshotOptions } from "./snapshot-diff.js";
 import { installPermissionHook } from "./permission-watcher.js";
 
 const LOAD_TIMEOUT_MS = 30_000;
+/** Bounded readiness budget for opening a new tab; slow subresources must not stall open. */
+const OPEN_LOAD_TIMEOUT_MS = 15_000;
+/** Short bounded wait before injecting scripts into a tab that may still be transitioning. */
+const INJECT_READY_TIMEOUT_MS = 3_000;
+/** Per-call timeout for control/setup messages so a transitioning tab cannot hang callers. */
+const CONTROL_MESSAGE_TIMEOUT_MS = 3_000;
+/** Per-probe timeout so a busy main thread cannot stall readiness polling indefinitely. */
+const PROBE_TIMEOUT_MS = 2_000;
 const INTERACTIVE_PROBE_INTERVAL_MS = 150;
 /**
  * How long to wait, after a click on a link or submit button (or Enter in a form field) that the
@@ -99,8 +107,8 @@ interface DocumentProbe {
  * outside itself.
  */
 async function probeDocument(tabId: number): Promise<DocumentProbe | null> {
-  try {
-    const res = await browser.scripting.executeScript({
+  const outcome = await settleWithin(
+    browser.scripting.executeScript({
       target: { tabId },
       func: () => {
         const scope = globalThis as Record<string, unknown>;
@@ -110,13 +118,12 @@ async function probeDocument(tabId: number): Promise<DocumentProbe | null> {
           batch: typeof scope.__tabpilotBatch === "string" ? scope.__tabpilotBatch : null,
         };
       },
-    });
-    const probe = res?.[0]?.result as DocumentProbe | undefined;
-    return probe && typeof probe === "object" && typeof probe.state === "string" ? probe : null;
-  } catch {
-    // Still navigating / not injectable yet.
-    return null;
-  }
+    }),
+    PROBE_TIMEOUT_MS,
+  );
+  if (outcome.status !== "value") return null;
+  const probe = outcome.value?.[0]?.result as DocumentProbe | undefined;
+  return probe && typeof probe === "object" && typeof probe.state === "string" ? probe : null;
 }
 
 /** Which document a successful `waitForReady` settled on. */
@@ -369,13 +376,21 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
     markAlive(tabId, generation);
   };
 
-  const reinject = async (tabId: number): Promise<void> => {
-    await waitForReady(tabId);
+  /** Sends a non-blocking control/setup message with a bounded timeout. */
+  const sendControl = async (tabId: number, message: LiveContentMessage): Promise<unknown> => {
+    const outcome = await settleWithin(send(tabId, message), CONTROL_MESSAGE_TIMEOUT_MS);
+    if (outcome.status === "value") return outcome.value;
+    if (outcome.status === "error") throw outcome.error;
+    throw new Error(`control message "${message.action}" timed out after ${CONTROL_MESSAGE_TIMEOUT_MS} ms`);
+  };
+
+  const reinject = async (tabId: number, timeoutMs = LOAD_TIMEOUT_MS): Promise<void> => {
+    await waitForReady(tabId, { timeoutMs });
     await injectNow(tabId);
   };
 
   const pingAlive = (tabId: number): Promise<boolean> =>
-    send(tabId, { type: "tabpilot:live", action: "ping" }).then(
+    sendControl(tabId, { type: "tabpilot:live", action: "ping" }).then(
       (pong) => Boolean((pong as { ok?: boolean } | undefined)?.ok),
       () => false,
     );
@@ -428,6 +443,23 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
     }
   };
 
+  const waitForOpenedTab = async (tabId: number, fallbackUrl: string): Promise<AgentTabInfo> => {
+    try {
+      await waitForReady(tabId, { requireRealUrl: true, timeoutMs: OPEN_LOAD_TIMEOUT_MS });
+    } catch (err) {
+      const current = await browser.tabs.get(currentTabId(tabId)).catch(() => null);
+      if (current && isRealHttpUrl(current.url)) {
+        // The tab already navigated to a real HTTP(S) URL; return it rather than discarding a
+        // page that is only slow to finish loading subresources.
+        return toTabInfo(current, fallbackUrl);
+      }
+      await browser.tabs.remove(currentTabId(tabId)).catch(() => {});
+      throw err;
+    }
+    const info = await browser.tabs.get(currentTabId(tabId));
+    return toTabInfo(info, fallbackUrl);
+  };
+
   return {
     async hasHostAccess(url: string): Promise<boolean> {
       let parsed: URL;
@@ -455,14 +487,7 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
         const tab = await browser.tabs.create({ windowId: agentWindowId!, url, active: true });
         if (tab.id === undefined) throw new Error("browser did not return a tab id");
         invalidate(tab.id);
-        try {
-          await waitForReady(tab.id, { requireRealUrl: true });
-        } catch (err) {
-          await browser.tabs.remove(tab.id).catch(() => {});
-          throw err;
-        }
-        const info = await browser.tabs.get(tab.id);
-        return toTabInfo(info, url);
+        return waitForOpenedTab(tab.id, url);
       }
 
       let win: { id?: number; tabs?: Array<{ id?: number }> } | undefined;
@@ -486,15 +511,7 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
         throw new Error("browser did not return an initial Agent Space tab id");
       }
       invalidate(tabId);
-
-      try {
-        await waitForReady(tabId, { requireRealUrl: true });
-      } catch (err) {
-        await browser.tabs.remove(tabId).catch(() => {});
-        throw err;
-      }
-      const info = await browser.tabs.get(tabId);
-      return toTabInfo(info, url);
+      return waitForOpenedTab(tabId, url);
     },
 
     async navigate(tabId: number, url: string): Promise<AgentTabInfo> {
@@ -567,19 +584,26 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
       if (state === "alive") return;
       // Never seen: probe once. A known-dead document is not probed; it is going away or already gone.
       if (state === undefined && (await pingAlive(tabId))) return;
-      await reinject(tabId);
+      await reinject(tabId, INJECT_READY_TIMEOUT_MS);
     },
 
     async injectPermissionHook(tabId: number, channelToken: string): Promise<void> {
       tabId = currentTabId(tabId);
-      try {
-        await waitForReady(tabId);
-        await browser.scripting.executeScript({
+      const runHook = () =>
+        browser.scripting.executeScript({
           target: { tabId },
           world: "MAIN",
           func: installPermissionHook,
           args: [channelToken],
         });
+      try {
+        const tab = await browser.tabs.get(tabId);
+        if (isRealHttpUrl(tab.url)) {
+          const direct = await settleWithin(runHook(), INJECT_READY_TIMEOUT_MS);
+          if (direct.status === "value" || direct.status === "timeout") return;
+        }
+        await waitForReady(tabId, { timeoutMs: INJECT_READY_TIMEOUT_MS });
+        await settleWithin(runHook(), INJECT_READY_TIMEOUT_MS);
       } catch {
         // Fail open safely if world: "MAIN" injection is unsupported or blocked on a transitional page.
       }
@@ -588,7 +612,7 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
     async sendLiveMessage(tabId: number, message: LiveContentMessage): Promise<unknown> {
       ensureTracking();
       tabId = currentTabId(tabId);
-      // Control signals must not block waiting for page loads.
+      // Control signals must not block waiting for page loads or hang on transitioning tabs.
       if (
         message.action === "ping" ||
         message.action === "pause" ||
@@ -596,10 +620,11 @@ export function createFirefoxAgentAdapter(): AgentBrowserAdapter {
         message.action === "hide_overlay" ||
         message.action === "set_corner" ||
         message.action === "set_locale" ||
+        message.action === "set_standby" ||
         message.action === "init_permission_bridge" ||
         message.action === "check_pending_prompt"
       ) {
-        return send(tabId, message);
+        return sendControl(tabId, message);
       }
 
       // A snapshot only reads the page, so any disconnect can be retried safely.

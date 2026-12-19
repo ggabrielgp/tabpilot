@@ -124,6 +124,8 @@ export interface AgentSpace {
 
 /** Total time one screenshot may take, retries included (S6). */
 const SCREENSHOT_BUDGET_MS = 5_000;
+/** Maximum time best-effort overlay and permission-bridge setup may delay open or tab updates. */
+const STANDBY_AURA_TIMEOUT_MS = 5_000;
 /** Attempts per screenshot: the first one plus a single retry after a readback failure (S6). */
 const SCREENSHOT_ATTEMPTS = 2;
 
@@ -396,8 +398,20 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
     }
   };
 
-  const activateStandbyAura = async (tabId: number, text?: string): Promise<void> => {
+  const runBestEffortWithin = async (task: Promise<void>, timeoutMs: number): Promise<void> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+    });
     try {
+      await Promise.race([task.catch(() => {}), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const activateStandbyAura = async (tabId: number, text?: string): Promise<void> => {
+    const setup = (async () => {
       await adapter.injectLiveScript(tabId);
       await installPermissionObserver(tabId);
       if (pillCorner !== DEFAULT_PILL_CORNER) {
@@ -415,9 +429,10 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
           ...(text !== undefined ? { text } : {}),
         });
       }
-    } catch {
-      // Best-effort live script, observer, and visual indicator setup.
-    }
+    })();
+
+    // Best-effort live script, observer, and visual indicator setup.
+    await runBestEffortWithin(setup, STANDBY_AURA_TIMEOUT_MS);
   };
 
   const checkPendingBrowserPrompt = async (tabId: number): Promise<RunOutcome | null> => {
@@ -1154,7 +1169,7 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
     if (!allowed) return;
 
     if (status === "waiting_for_human" && waitingTabId === tabId && waitingMode === "notify" && detail) {
-      try {
+      const restoreHandoff = (async () => {
         await adapter.injectLiveScript(tabId);
         await installPermissionObserver(tabId);
         await adapter.sendLiveMessage(tabId, {
@@ -1163,9 +1178,9 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
           reason: detail,
           locale: config.locale,
         });
-      } catch {
-        // Best-effort handoff banner restoration across redirects.
-      }
+      })();
+      // Best-effort handoff banner restoration across redirects.
+      await runBestEffortWithin(restoreHandoff, STANDBY_AURA_TIMEOUT_MS);
       return;
     }
 
