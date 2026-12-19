@@ -1235,4 +1235,76 @@ describe("live browser_* MCP tools", () => {
       await srv.close();
     }
   });
+
+  it("wires MCP clientInfo and sampling capability (createMessage) into browser_run_goal", async () => {
+    const { CreateMessageRequestSchema } = await import("@modelcontextprotocol/sdk/types.js");
+    const runGoalFn = vi.fn(async (_input, deps): Promise<GoalResult> => {
+      expect(deps.clientInfo).toMatchObject({ name: "claude-code", version: "1.2.3" });
+      expect(deps.hasMcpSampling).toBe(true);
+      expect(typeof deps.mcpSampling).toBe("function");
+      const textOut = await deps.mcpSampling({
+        systemPrompt: "SYS",
+        messages: [{ role: "user", content: "Hello" }],
+        maxTokens: 256,
+        modelHint: "claude-sonnet-4-5",
+      });
+      expect(textOut).toBe('done "sampled"');
+      return {
+        status: "done",
+        summary: "Sampled OK",
+        turns: 1,
+        stepsExecuted: 0,
+        elapsedMs: 12,
+        provider: "mcp-sampling",
+        model: "claude-sonnet-4-5",
+        actions: [],
+      };
+    });
+
+    const srv = createMcpServer({
+      recipesDir: dirs.recipes,
+      run,
+      browser,
+      runGoalFn,
+    });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    const cli = new Client(
+      { name: "claude-code", version: "1.2.3" },
+      { capabilities: { sampling: {} } },
+    );
+    const createMessageSpy = vi.fn(async () => ({
+      role: "assistant" as const,
+      model: "claude-sonnet-4-5",
+      content: { type: "text" as const, text: 'done "sampled"' },
+    }));
+    cli.setRequestHandler(CreateMessageRequestSchema, createMessageSpy);
+
+    await Promise.all([srv.connect(st), cli.connect(ct)]);
+    try {
+      const { tools } = await cli.listTools();
+      const tool = tools.find((t) => t.name === "browser_run_goal");
+      const providerProp = (tool!.inputSchema.properties as Record<string, { enum?: string[] }>).provider;
+      expect(providerProp?.enum).toEqual([
+        "auto",
+        "agy-cli",
+        "claude-cli",
+        "codex-cli",
+        "mcp-sampling",
+        "gemini",
+        "openai",
+        "anthropic",
+      ]);
+
+      const res = await cli.callTool({
+        name: "browser_run_goal",
+        arguments: { goal: "Run via sampling", provider: "mcp-sampling" },
+      });
+      expect(res.isError).toBeFalsy();
+      expect(JSON.parse(text(res))).toMatchObject({ status: "done", provider: "mcp-sampling" });
+      expect(createMessageSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      await cli.close();
+      await srv.close();
+    }
+  });
 });

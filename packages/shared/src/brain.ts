@@ -2,10 +2,19 @@ import { z } from "zod";
 
 /**
  * Local streaming Brain schemas (`browser_run_goal`).
- * See odd/tasks/realtime-push-brain.md (S2, S6, S7).
+ * See odd/tasks/realtime-push-brain.md and odd/tasks/brain-subscription-zero-config.md.
  */
 
-export const BrainProviderSchema = z.enum(["gemini", "openai", "anthropic"]);
+export const BrainProviderSchema = z.enum([
+  "auto",
+  "agy-cli",
+  "claude-cli",
+  "codex-cli",
+  "mcp-sampling",
+  "gemini",
+  "openai",
+  "anthropic",
+]);
 
 export const RunGoalInputSchema = z.strictObject({
   goal: z.string().min(1).max(4000),
@@ -43,6 +52,7 @@ export const GoalResultSchema = z.strictObject({
 });
 
 export type BrainProvider = z.infer<typeof BrainProviderSchema>;
+export type ResolvedBrainProvider = Exclude<BrainProvider, "auto">;
 export type RunGoalInput = z.infer<typeof RunGoalInputSchema>;
 export type GoalStatus = z.infer<typeof GoalStatusSchema>;
 export type GoalStepRecord = z.infer<typeof GoalStepRecordSchema>;

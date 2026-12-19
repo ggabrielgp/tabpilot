@@ -13,12 +13,21 @@ import {
 } from "../src/index.js";
 
 describe("BrainProviderSchema", () => {
-  it.each(["gemini", "openai", "anthropic"] as const)("accepts provider %s", (provider) => {
+  it.each([
+    "auto",
+    "agy-cli",
+    "claude-cli",
+    "codex-cli",
+    "mcp-sampling",
+    "gemini",
+    "openai",
+    "anthropic",
+  ] as const)("accepts provider %s", (provider) => {
     const parsed: BrainProvider = BrainProviderSchema.parse(provider);
     expect(parsed).toBe(provider);
   });
 
-  it.each(["", "ollama", "GEMINI", "claude", "local"])("rejects unknown provider %j", (provider) => {
+  it.each(["", "ollama", "GEMINI", "claude", "local", "agy", "codex"])("rejects unknown provider %j", (provider) => {
     expect(BrainProviderSchema.safeParse(provider).success).toBe(false);
   });
 });

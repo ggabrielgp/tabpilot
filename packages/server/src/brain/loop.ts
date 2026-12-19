@@ -12,10 +12,17 @@ import {
   type SnapshotElement,
 } from "./dsl.js";
 import {
+  createAgyCliSession,
+  type AgyCliSession,
+  type SpawnFn,
+} from "./cli-providers.js";
+import {
   resolveBrainProvider,
   streamCompletion,
+  type BrainClientInfo,
   type BrainMessage,
   type BrainProviderConfig,
+  type McpSamplingFn,
   type StreamCompletionOptions,
 } from "./providers.js";
 import {
@@ -61,6 +68,11 @@ export interface RunGoalDeps {
   stream?: (config: BrainProviderConfig, options: StreamCompletionOptions) => AsyncIterable<string>;
   providerConfig?: BrainProviderConfig;
   env?: Record<string, string | undefined>;
+  clientInfo?: BrainClientInfo;
+  hasMcpSampling?: boolean;
+  mcpSampling?: McpSamplingFn;
+  hasBinary?: (bin: string) => boolean;
+  spawnFn?: SpawnFn;
   now?: () => number;
   waitTimeoutMs?: number;
 }
@@ -174,6 +186,9 @@ export async function runGoal(input: RunGoalInput, deps: RunGoalDeps): Promise<G
       provider: input.provider,
       model: input.model,
       env: deps.env,
+      clientInfo: deps.clientInfo,
+      hasMcpSampling: Boolean(deps.mcpSampling ?? deps.hasMcpSampling),
+      hasBinary: deps.hasBinary,
     });
 
   let tabId = input.tabId;
@@ -185,6 +200,7 @@ export async function runGoal(input: RunGoalInput, deps: RunGoalDeps): Promise<G
   let lastSeq = 0;
   let lastFeedback: string | undefined;
   let subscription: StateSubscription | undefined;
+  let agySession: AgyCliSession | undefined;
 
   const makeResult = (
     status: GoalResult["status"],
@@ -341,12 +357,39 @@ export async function runGoal(input: RunGoalInput, deps: RunGoalDeps): Promise<G
       const beforeFingerprint = pageFingerprint(lastSnapshot);
 
       try {
-        for await (const delta of streamFn(providerConfig, {
-          system: BRAIN_SYSTEM_PROMPT,
-          messages,
-          signal: abortController.signal,
-          env: deps.env,
-        })) {
+        let tokenStream: AsyncIterable<string>;
+        if (!deps.stream && providerConfig.provider === "agy-cli") {
+          if (!agySession) {
+            agySession = createAgyCliSession(
+              {
+                provider: "agy-cli",
+                model: providerConfig.model,
+                cliModel: providerConfig.cliModel,
+                effort: providerConfig.effort,
+                bin: providerConfig.bin,
+              },
+              { env: deps.env, spawnFn: deps.spawnFn },
+            );
+          }
+          tokenStream = agySession.sendTurn({
+            system: BRAIN_SYSTEM_PROMPT,
+            messages,
+            signal: abortController.signal,
+            env: deps.env,
+            spawnFn: deps.spawnFn,
+          });
+        } else {
+          tokenStream = streamFn(providerConfig, {
+            system: BRAIN_SYSTEM_PROMPT,
+            messages,
+            signal: abortController.signal,
+            env: deps.env,
+            mcpSampling: deps.mcpSampling,
+            spawnFn: deps.spawnFn,
+          });
+        }
+
+        for await (const delta of tokenStream) {
           if (turnState.stop || abortController.signal.aborted) break;
           if (now() >= deadline) {
             abortController.abort();
@@ -434,6 +477,7 @@ export async function runGoal(input: RunGoalInput, deps: RunGoalDeps): Promise<G
 
     return makeResult("max_turns", `Reached maximum turns (${maxTurns}) without completing goal`);
   } finally {
+    agySession?.close();
     subscription?.close();
   }
 }

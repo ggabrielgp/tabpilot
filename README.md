@@ -262,15 +262,25 @@ Add `tabpilot` as a `stdio` MCP server in **Claude Code**, **Cursor**, **Claude 
 
 For multi-step tasks where turn-by-turn MCP round-trips feel slow, owned Agent Space tabs continuously push structural DOM updates (guarded by an owned-tab-only `ChangeGate` and debounce) into the native host's in-RAM live state store. Calling `browser_run_goal` runs TabPilot's local streaming Brain directly over that live push stream: it streams compact single-line DSL actions as the model generates tokens, dispatches them sequentially while the model continues streaming, and waits reactively on push events between turns instead of polling.
 
-**Provider configuration (environment variables only — never stored in config files, never echoed in logs or errors):**
+**Zero-config provider resolution (no extra API key required when running under a coding agent):**
+
+1. **Explicit override:** `provider` / `model` tool arguments or `TABPILOT_BRAIN_PROVIDER` / `TABPILOT_BRAIN_MODEL`.
+2. **Active host agent & model inheritance:** detects the current agent environment (`PI_PROVIDER` / `PI_MODEL` / `PI_REASONING_LEVEL`, Claude Code `CLAUDECODE` / `ANTHROPIC_MODEL`, Antigravity `AGY_*`, Codex `CODEX_*`, and MCP `clientInfo.name`) and streams directly through the matching authenticated local CLI (`agy-cli`, `claude-cli`, or `codex-cli`).
+   - `agy-cli` keeps one persistent `--input-format stream-json --output-format stream-json` session warm across turns of a single goal.
+   - `claude-cli` disables tools, session persistence, slash commands, and MCP config to stay fast and isolated.
+   - All CLI invocations use `shell: false`, strict `--model`/`--effort` identifier validation, and send prompts strictly over `stdin`.
+3. **MCP Sampling fallback:** when the connected MCP client advertises `capabilities.sampling`, uses `server.createMessage(...)` (`mcp-sampling`).
+4. **Local CLI auto-detection:** falls back to any installed CLI on `PATH` (`agy` → `claude` → `codex`).
+5. **API-key SSE fallback (environment variables only — never stored in config files, never echoed in logs or errors):**
 
 | Environment variable | Purpose |
 |----------------------|---------|
-| `GEMINI_API_KEY` | Google Gemini API key (default model: `gemini-2.5-flash`, sent via `x-goog-api-key` header) |
-| `OPENAI_API_KEY` | OpenAI-compatible API key (default model: `gpt-4o-mini`, sent via `Authorization: Bearer` header) |
-| `ANTHROPIC_API_KEY` | Anthropic API key (default model: `claude-3-5-haiku-latest`, sent via `x-api-key` header) |
-| `TABPILOT_BRAIN_PROVIDER` | Optional explicit provider (`gemini`, `openai`, or `anthropic`; auto-detected from the first configured API key when omitted) |
-| `TABPILOT_BRAIN_MODEL` | Optional model override for the selected provider |
+| `TABPILOT_BRAIN_PROVIDER` | Optional explicit backend (`auto`, `agy-cli`, `claude-cli`, `codex-cli`, `mcp-sampling`, `gemini`, `openai`, or `anthropic`) |
+| `TABPILOT_BRAIN_MODEL` | Optional model override for the selected backend |
+| `AGY_BIN` / `CLAUDE_BIN` / `CODEX_BIN` | Optional binary path overrides for `agy`, `claude`, or `codex` CLIs |
+| `GEMINI_API_KEY` | Google Gemini API key fallback (default model: `gemini-2.5-flash`, sent via `x-goog-api-key` header) |
+| `OPENAI_API_KEY` | OpenAI-compatible API key fallback (default model: `gpt-4o-mini`, sent via `Authorization: Bearer` header) |
+| `ANTHROPIC_API_KEY` | Anthropic API key fallback (default model: `claude-3-5-haiku-latest`, sent via `x-api-key` header) |
 | `TABPILOT_BRAIN_BASE_URL` | Optional `http(s)` base URL for OpenAI-compatible endpoints (e.g., OpenRouter, Ollama, LM Studio) |
 
 **Mechanical safety gate (always enforced in code before every turn and every action):**

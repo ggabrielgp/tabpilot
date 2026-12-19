@@ -25,6 +25,7 @@ import {
   runGoal,
   type BrainBridge,
   type LiveStateSnapshot,
+  type McpSamplingFn,
   type StateSubscription as BrainStateSubscription,
 } from "./brain/index.js";
 import type {
@@ -373,7 +374,7 @@ const LIVE_BROWSER_TOOLS: readonly Tool[] = [
   {
     name: "browser_run_goal" satisfies LiveToolName,
     description:
-      'Run a multi-step browser goal autonomously in real time using TabPilot\'s local streaming Brain over live DOM push state (eliminating turn-by-turn MCP latency). Streams compact DSL actions as the model generates them and stops automatically with status: "handoff_required" on passwords, 2FA/OTP/CAPTCHA challenges, or irreversible payment/purchase/account-deletion actions. Requires a Brain LLM API key in the environment (GEMINI_API_KEY, OPENAI_API_KEY, or ANTHROPIC_API_KEY).',
+      'Run a multi-step browser goal autonomously in real time using TabPilot\'s local streaming Brain over live DOM push state (eliminating turn-by-turn MCP latency). Streams compact DSL actions as the model generates them and stops automatically with status: "handoff_required" on passwords, 2FA/OTP/CAPTCHA challenges, or irreversible payment/purchase/account-deletion actions. Zero-config: dynamically inherits the active host agent subscription/model (agy, claude, or codex CLI), falls back to MCP sampling when supported, and finally to API-key SSE (GEMINI_API_KEY, OPENAI_API_KEY, or ANTHROPIC_API_KEY).',
     inputSchema: {
       type: "object",
       properties: {
@@ -409,14 +410,15 @@ const LIVE_BROWSER_TOOLS: readonly Tool[] = [
         },
         provider: {
           type: "string",
-          enum: ["gemini", "openai", "anthropic"],
-          description: "Optional Brain LLM provider override (defaults to TABPILOT_BRAIN_PROVIDER or first configured API key).",
+          enum: ["auto", "agy-cli", "claude-cli", "codex-cli", "mcp-sampling", "gemini", "openai", "anthropic"],
+          description:
+            "Optional Brain backend override (defaults to TABPILOT_BRAIN_PROVIDER or auto-detected host CLI/model -> MCP sampling -> PATH CLI -> API key).",
         },
         model: {
           type: "string",
           minLength: 1,
           maxLength: 128,
-          description: "Optional Brain model override (defaults to TABPILOT_BRAIN_MODEL or provider default).",
+          description: "Optional Brain model override (defaults to TABPILOT_BRAIN_MODEL, active host model, or provider default).",
         },
       },
       required: ["goal"],
@@ -845,8 +847,34 @@ export function createMcpServer({
       pollTracker.resetBrowser(browserKey);
 
       const brainBridge = createBrainBridge(browser, getLiveState, subscribeState);
+      const clientInfo = server.getClientVersion();
+      const supportsSampling = Boolean(server.getClientCapabilities()?.sampling);
+      const mcpSampling: McpSamplingFn | undefined = supportsSampling
+        ? async (req) => {
+            const response = await server.createMessage(
+              {
+                systemPrompt: req.systemPrompt,
+                messages: req.messages.map((m) => ({
+                  role: m.role,
+                  content: { type: "text" as const, text: m.content },
+                })),
+                maxTokens: req.maxTokens,
+                ...(req.modelHint
+                  ? { modelPreferences: { hints: [{ name: req.modelHint }] } }
+                  : {}),
+              },
+              req.signal ? { signal: req.signal } : undefined,
+            );
+            return response.content.type === "text" ? response.content.text : "";
+          }
+        : undefined;
+
       try {
-        const result = await runGoalFn(parsed.data, { bridge: brainBridge });
+        const result = await runGoalFn(parsed.data, {
+          bridge: brainBridge,
+          ...(clientInfo ? { clientInfo } : {}),
+          ...(mcpSampling ? { hasMcpSampling: true, mcpSampling } : {}),
+        });
         if (result.status === "error") {
           const safeResult = {
             ...result,
