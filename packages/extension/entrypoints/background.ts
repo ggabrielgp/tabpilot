@@ -193,9 +193,12 @@ export default defineBackground(() => {
     },
   });
 
-  // Tell the sidebar whenever the real connection state changes.
+  // Tell the sidebar and every owned Agent Space tab whenever the real connection state changes.
   connection.subscribe((state) => {
     void browser.runtime.sendMessage({ type: "tabpilot:connection-state", state }).catch(() => {});
+    for (const tabId of agentSpace.getOwnedTabIds()) {
+      void browser.tabs.sendMessage(tabId, { type: "tabpilot:connection-state", state }).catch(() => {});
+    }
   });
 
   browser.runtime.onMessage.addListener((raw: unknown, sender) => {
@@ -220,8 +223,10 @@ export default defineBackground(() => {
     }
 
     if (msg.type === "tabpilot:connection") {
-      // Security: only extension pages (sidebar), never content scripts in web tabs.
-      if (sender.tab) return undefined;
+      // Security: allow extension pages (sidebar, no sender.tab) and owned Agent Space tabs only.
+      if (sender.tab && (sender.tab.id === undefined || !agentSpace.isTabOwned(sender.tab.id))) {
+        return undefined;
+      }
       if (msg.action === "connect") return connection.connect().then(() => connection.getState());
       if (msg.action === "disconnect") return connection.disconnect().then(() => connection.getState());
       if (msg.action === "get") return Promise.resolve(connection.getState());

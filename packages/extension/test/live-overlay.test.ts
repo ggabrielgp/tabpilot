@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { JSDOM } from "jsdom";
+import { createLiveActor } from "../lib/live-actor.js";
 import { createLiveOverlay } from "../lib/live-overlay.js";
 import { isVisible } from "../lib/locate.js";
 
@@ -491,5 +492,164 @@ describe("createLiveOverlay", () => {
     expect(onCornerChange).not.toHaveBeenCalled();
 
     overlay.destroy();
+  });
+
+  it("displays native-host ConnectionState (connected/disconnected/unavailable), localized labels/tooltips with cause, and triggers onToggleConnection", () => {
+    const { doc } = makeDoc();
+    const onToggleConnection = vi.fn();
+    const overlay = createLiveOverlay(doc, { animationMs: 0, onToggleConnection });
+    overlay.setStandby();
+
+    const pill = doc.querySelector('[data-tabpilot-role="pill"]') as HTMLElement;
+    const connGroup = pill.querySelector('[data-tabpilot-role="connection"]') as HTMLElement | null;
+    const connLabel = pill.querySelector('[data-tabpilot-role="connection-label"]') as HTMLElement | null;
+    const connBtn = pill.querySelector('[data-tabpilot-action="toggle-connection"]') as HTMLButtonElement | null;
+    expect(connGroup).not.toBeNull();
+    expect(connLabel).not.toBeNull();
+    expect(connBtn).not.toBeNull();
+
+    // Hidden until a connection state is provided
+    expect(connGroup!.style.display).toBe("none");
+
+    // Connected state -> shows Connected + Disconnect button; clicking emits "disconnect" and keeps pill visible
+    overlay.setConnectionState({ status: "connected" });
+    expect(connGroup!.style.display).not.toBe("none");
+    expect(connGroup!.getAttribute("data-tabpilot-connection-state")).toBe("connected");
+    expect(connLabel!.textContent).toBe("Connected");
+    expect(connBtn!.textContent).toBe("Disconnect");
+    expect(connBtn!.getAttribute("data-tabpilot-connection-action")).toBe("disconnect");
+    expect(connGroup!.getAttribute("title")).toContain("Connected to the agent");
+
+    connBtn!.click();
+    expect(onToggleConnection).toHaveBeenCalledTimes(1);
+    expect(onToggleConnection).toHaveBeenLastCalledWith("disconnect");
+    expect(pill.style.display).not.toBe("none");
+
+    // Disconnected state -> shows Disconnected + Connect button; clicking emits "connect"
+    overlay.setConnectionState({ status: "disconnected" });
+    expect(connGroup!.getAttribute("data-tabpilot-connection-state")).toBe("disconnected");
+    expect(connLabel!.textContent).toBe("Disconnected");
+    expect(connBtn!.textContent).toBe("Connect");
+    expect(connBtn!.getAttribute("data-tabpilot-connection-action")).toBe("connect");
+    expect(connGroup!.getAttribute("title")).toContain("Disconnected by you");
+
+    connBtn!.click();
+    expect(onToggleConnection).toHaveBeenCalledTimes(2);
+    expect(onToggleConnection).toHaveBeenLastCalledWith("connect");
+
+    // Unavailable state with untrusted cause & retryInMs -> safe text/title, Retry button emits "connect"
+    const cause = 'Native host exited <img src=x onerror="1">';
+    overlay.setConnectionState({ status: "unavailable", cause, retryInMs: 4000 });
+    expect(connGroup!.getAttribute("data-tabpilot-connection-state")).toBe("unavailable");
+    expect(connLabel!.textContent).toBe("Unavailable");
+    expect(connBtn!.textContent).toBe("Retry");
+    expect(connBtn!.getAttribute("data-tabpilot-connection-action")).toBe("connect");
+    expect(connGroup!.getAttribute("title")).toContain(cause);
+    expect(connGroup!.getAttribute("title")).toContain("4 s");
+    expect(connBtn!.getAttribute("title")).toContain(cause);
+    expect(pill.querySelector("img")).toBeNull();
+
+    connBtn!.click();
+    expect(onToggleConnection).toHaveBeenCalledTimes(3);
+    expect(onToggleConnection).toHaveBeenLastCalledWith("connect");
+
+    // Dynamic locale switching updates connection label, button, and tooltip in neutral Spanish
+    overlay.setLocale("es");
+    expect(connLabel!.textContent).toBe("No disponible");
+    expect(connBtn!.textContent).toBe("Reintentar");
+    expect(connGroup!.getAttribute("title")).toContain("Causa:");
+    expect(connGroup!.getAttribute("title")).toContain(cause);
+
+    overlay.setConnectionState({ status: "connected" });
+    expect(connLabel!.textContent).toBe("Conectado");
+    expect(connBtn!.textContent).toBe("Desconectar");
+
+    overlay.setConnectionState({ status: "disconnected" });
+    expect(connLabel!.textContent).toBe("Desconectado");
+    expect(connBtn!.textContent).toBe("Conectar");
+
+    // Every node created for connection controls still carries data-tabpilot-ui="true"
+    const root = doc.querySelector('[data-tabpilot-ui="true"]') as HTMLElement;
+    for (const node of root.querySelectorAll("*")) {
+      expect(node.getAttribute("data-tabpilot-ui")).toBe("true");
+    }
+
+    overlay.destroy();
+  });
+
+  it("omits callback safely, preserves pause/resume/handoff/release/drag/hide with connection controls active, and forwards through LiveActor", () => {
+    const { doc } = makeDoc();
+    const view = doc.defaultView!;
+    Object.defineProperty(view, "innerWidth", { value: 1200, configurable: true });
+    Object.defineProperty(view, "innerHeight", { value: 800, configurable: true });
+
+    const onPause = vi.fn();
+    const onRelease = vi.fn();
+    const onCornerChange = vi.fn();
+    const overlay = createLiveOverlay(doc, {
+      animationMs: 0,
+      onPause,
+      onRelease,
+      onCornerChange,
+    });
+    overlay.setConnectionState({ status: "connected" });
+    overlay.setStandby();
+
+    const pill = doc.querySelector('[data-tabpilot-role="pill"]') as HTMLElement;
+    const connBtn = pill.querySelector('[data-tabpilot-action="toggle-connection"]') as HTMLButtonElement;
+    const releaseBtn = pill.querySelector('[data-tabpilot-action="release"]') as HTMLButtonElement;
+    const pauseBtn = pill.querySelector('[data-tabpilot-action="pause"]') as HTMLButtonElement;
+    const resumeBtn = pill.querySelector('[data-tabpilot-action="resume"]') as HTMLButtonElement;
+
+    // Clicking connection button when onToggleConnection is omitted does not throw
+    expect(() => connBtn.click()).not.toThrow();
+
+    // Mousedown on connection button must NOT start a drag
+    connBtn.dispatchEvent(new view.MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 1000, clientY: 750 }));
+    view.dispatchEvent(new view.MouseEvent("mousemove", { bubbles: true, clientX: 100, clientY: 100 }));
+    view.dispatchEvent(new view.MouseEvent("mouseup", { bubbles: true, clientX: 100, clientY: 100 }));
+    expect(onCornerChange).not.toHaveBeenCalled();
+
+    // Existing controls still work: handoff -> resume, active -> pause, standby -> release, hide
+    const onResume = vi.fn();
+    overlay.showHandoffBanner("Solve 2FA", onResume);
+    expect(pill.getAttribute("data-tabpilot-pill-mode")).toBe("handoff");
+    resumeBtn.click();
+    expect(onResume).toHaveBeenCalledTimes(1);
+    expect(pill.getAttribute("data-tabpilot-pill-mode")).toBe("standby");
+
+    overlay.showStatus("Step 1/1: Clicking…");
+    pauseBtn.click();
+    expect(onPause).toHaveBeenCalledTimes(1);
+    expect(pill.style.display).toBe("none");
+
+    overlay.setStandby();
+    releaseBtn.click();
+    expect(onRelease).toHaveBeenCalledTimes(1);
+    expect(pill.style.display).toBe("none");
+
+    overlay.setStandby();
+    overlay.hide();
+    expect(pill.style.display).toBe("none");
+    overlay.destroy();
+
+    // LiveActor forwards setConnectionState and onToggleConnection to LiveOverlay
+    const onToggleConnection = vi.fn();
+    const actor = createLiveActor(doc, { animationMs: 0, onToggleConnection });
+    actor.setStandby();
+    actor.setConnectionState({ status: "disconnected" });
+
+    const actorConnGroup = doc.querySelector('[data-tabpilot-role="connection"]') as HTMLElement;
+    const actorConnBtn = doc.querySelector('[data-tabpilot-action="toggle-connection"]') as HTMLButtonElement;
+    expect(actorConnGroup.getAttribute("data-tabpilot-connection-state")).toBe("disconnected");
+    actorConnBtn.click();
+    expect(onToggleConnection).toHaveBeenCalledWith("connect");
+
+    actor.setConnectionState({ status: "connected" });
+    expect(actorConnGroup.getAttribute("data-tabpilot-connection-state")).toBe("connected");
+    actorConnBtn.click();
+    expect(onToggleConnection).toHaveBeenLastCalledWith("disconnect");
+
+    actor.destroy();
   });
 });

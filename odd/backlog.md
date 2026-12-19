@@ -2,36 +2,15 @@
 
 Items noted for later. Each becomes an `odd/tasks/<feature>.md` when work starts.
 
-## B1. Several browsers connected at once, plus disconnect
+## B1. Several browsers connected at once, plus disconnect — DONE
 
-Requested by the user (2026-12-15, verbatim): "veo que nos falta un desconectar, por si tenemos varios navegadores con la extension, actualmente nos permite solo tener 1 conexion... hay que ver como mejorar eso, anotalo para abordarlo mas tarde"
+Resolved across `feat/agent-reliability` (per-browser host endpoints and registry, `browser_browsers` MCP tool and `browser` routing param, real `ConnectionState` + sidebar Connect/Disconnect toggle) and `feat/pill-connection-toggle` (in-page pill connection status + Connect/Disconnect/Retry toggle with owned-tab-only broadcast and ownership-checked control).
 
-Current behavior:
-- Each browser launches its own native host. All hosts share one endpoint (Windows: `%LOCALAPPDATA%\tabpilot\run\endpoint`; POSIX: the private `host.sock`). A new host refuses to start while another answers (`packages/server/src/host.ts`), so only one browser is reachable by the agent.
-- With Firefox, Edge and Chrome all installed, which one the agent drives depends on which started first. There is no way to disconnect a browser or pick another from the agent or the extension UI.
+## B3. Findings from the real-use evaluation on qa.starken.cl (Chrome) — DONE
 
-Ideas to evaluate:
-- A browser registry: each host registers under its own id (browser name, profile, pid) instead of owning the single endpoint; the MCP server lists connected browsers and routes each call by `browserId` (default: last used or the only one).
-- MCP tools such as `browser_list_connections` and a `browser` argument on `browser_open`.
-- A "Disconnect" / "Connect" toggle in the extension sidebar (Agent tab) and the in-page pill, which closes or reopens the native port without disabling the extension.
-- Clear status in the sidebar: "Connected to the agent" vs "Another browser is connected".
-- Keep the security rules: local-only, per-user endpoints, no predictable names.
+Source: `odd/evaluations/2026-12-15-qa-starken-chrome.md`. All 9 recommendations were implemented in `feat/agent-reliability` (and the remaining in-page pill toggle in `feat/pill-connection-toggle`), plus realtime DOM push + `browser_run_goal` in `feat/realtime-push-brain`.
 
-## B3. Findings from the real-use evaluation on qa.starken.cl (Chrome)
-
-Source, verbatim as written by the user: `odd/evaluations/2026-12-15-qa-starken-chrome.md`. Task done (3 shipments created, stopped before payment); fast actions and stable refs, but long multi-step flows are unreliable. Its recommendations, in the user's priority order:
-
-1. Page text misses the main content (only header and footer); `waitFor` by text must search everything visible. (High)
-2. Waits resolved by the extension: element appears/disappears (`waitFor { target }`, `waitFor { ref, gone: true }`) and "page stopped changing / finished loading". The agent polled 300 snapshots in ~30 s. (High)
-3. Show the real disconnect cause ("another browser is already connected: Edge") or allow several browsers. Same as B1. (High)
-4. Always reply in JSON, errors included, with codes (`step_failed`, `tab_lost`, `timeout`...) and `isError` set. (Medium)
-5. Keep the tab owned by Agent Space after `goto` (2 cases of `browser_tabs` returning `[]`). (Medium)
-6. Screenshots after the page has rendered, or a clear error instead of a stale image (`image readback failed`, one 31 s capture). (Medium)
-7. Mark in each snapshot whether the page is still loading. (Medium)
-8. Warn the agent on excessive polling without changes. (Low)
-9. Show the selected option of antd-style selects; fix the "Firefox" text in `browser_wait_for_human`. (Low; text overlaps B2)
-
-To confirm separately: "Crear otro envío" stopped opening its dialog the second time, probably a QA Starken site issue. Suggested: repeat the same 3 shipments in ego lite and time them for a fair comparison.
+Remaining manual follow-up: repeat the 3-shipment flow on `qa.starken.cl` to compare end-to-end timing and confirm whether the second "Crear otro envío" click was a site-side issue.
 
 ## B2. Small follow-ups from the cross-platform work
 

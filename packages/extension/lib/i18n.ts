@@ -122,6 +122,12 @@ export interface UiStrings {
   continueBtn: string;
   dragPillHint: string;
   actionNeededTitlePrefix: string;
+  connectionConnectedShort: string;
+  connectionDisconnectedShort: string;
+  connectionUnavailableShort: string;
+  connectionDisconnectBtn: string;
+  connectionConnectBtn: string;
+  connectionRetryBtn: string;
   stepLabel(step: number, total: number, op: StepOp, detail?: string): string;
   browserPromptReason(kind: "geolocation" | "notifications"): string;
   sidebar: SidebarStrings;
@@ -161,6 +167,12 @@ const EN_STRINGS: UiStrings = {
   continueBtn: "Continue",
   dragPillHint: "Drag to move to any corner",
   actionNeededTitlePrefix: "🔔 [Action needed] ",
+  connectionConnectedShort: "Connected",
+  connectionDisconnectedShort: "Disconnected",
+  connectionUnavailableShort: "Unavailable",
+  connectionDisconnectBtn: "Disconnect",
+  connectionConnectBtn: "Connect",
+  connectionRetryBtn: "Retry",
   stepLabel(step, total, op, detail) {
     const verb = EN_STEP_VERBS[op];
     const suffix = op === "press" && detail ? ` ${detail}` : "";
@@ -297,6 +309,12 @@ const ES_STRINGS: UiStrings = {
   continueBtn: "Continuar",
   dragPillHint: "Arrastra para mover a cualquier esquina",
   actionNeededTitlePrefix: "🔔 [Acción requerida] ",
+  connectionConnectedShort: "Conectado",
+  connectionDisconnectedShort: "Desconectado",
+  connectionUnavailableShort: "No disponible",
+  connectionDisconnectBtn: "Desconectar",
+  connectionConnectBtn: "Conectar",
+  connectionRetryBtn: "Reintentar",
   stepLabel(step, total, op, detail) {
     const verb = ES_STEP_VERBS[op];
     const suffix = op === "press" && detail ? ` ${detail}` : "";

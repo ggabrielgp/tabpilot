@@ -16,6 +16,7 @@ import {
   type LiveOverlay,
   type PillCorner,
 } from "./live-overlay.js";
+import type { ConnectionState } from "./native-bridge.js";
 import {
   createPageActivity,
   createRefRegistry,
@@ -107,6 +108,8 @@ export interface LiveActorOptions {
   onPause?: () => void;
   onRelease?: () => void;
   onCornerChange?: (corner: PillCorner) => void;
+  connectionState?: ConnectionState;
+  onToggleConnection?: (action: "connect" | "disconnect") => void;
 }
 
 export interface BatchProgress {
@@ -138,6 +141,7 @@ export interface LiveActor {
   snapshot(opts?: SnapshotOptions): PageSnapshot;
   setLocale(locale: Locale): void;
   setCorner(corner: PillCorner): void;
+  setConnectionState(state: ConnectionState): void;
   setStandby(text?: string): void;
   hideOverlay(): void;
   startHandoff(reason: string, onResume?: () => void): void;
@@ -527,6 +531,7 @@ export function createLiveActor(doc: Document, options: LiveActorOptions = {}): 
     animationMs: options.animationMs,
     locale,
     corner: options.corner,
+    connectionState: options.connectionState,
     onPause: () => {
       paused = true;
       bannerHandoffActive = false;
@@ -543,6 +548,9 @@ export function createLiveActor(doc: Document, options: LiveActorOptions = {}): 
     },
     onCornerChange: (corner) => {
       options.onCornerChange?.(corner);
+    },
+    onToggleConnection: (action) => {
+      options.onToggleConnection?.(action);
     },
   });
 
@@ -684,6 +692,10 @@ export function createLiveActor(doc: Document, options: LiveActorOptions = {}): 
 
     setCorner(nextCorner: PillCorner): void {
       overlay.setCorner(normalizePillCorner(nextCorner));
+    },
+
+    setConnectionState(state: ConnectionState): void {
+      overlay.setConnectionState(state);
     },
 
     setStandby(text?: string): void {

@@ -176,7 +176,14 @@ describe("i18n", () => {
   });
 
   it("has English and neutral Spanish strings for the connection control", () => {
-    const en = getStrings("en").sidebar;
+    const enAll = getStrings("en");
+    const en = enAll.sidebar;
+    expect(enAll.connectionConnectedShort).toBe("Connected");
+    expect(enAll.connectionDisconnectedShort).toBe("Disconnected");
+    expect(enAll.connectionUnavailableShort).toBe("Unavailable");
+    expect(enAll.connectionDisconnectBtn).toBe("Disconnect");
+    expect(enAll.connectionConnectBtn).toBe("Connect");
+    expect(enAll.connectionRetryBtn).toBe("Retry");
     expect(en.connectionTitle).toBe("Agent connection");
     expect(en.connectionConnected).toBe("Connected to the agent");
     expect(en.connectionDisconnected).toBe("Disconnected by you");
@@ -188,7 +195,14 @@ describe("i18n", () => {
     expect(en.connectionConnectBtn).toBe("Connect");
     expect(en.connectionRetryBtn).toBe("Retry now");
 
-    const es = getStrings("es").sidebar;
+    const esAll = getStrings("es");
+    const es = esAll.sidebar;
+    expect(esAll.connectionConnectedShort).toBe("Conectado");
+    expect(esAll.connectionDisconnectedShort).toBe("Desconectado");
+    expect(esAll.connectionUnavailableShort).toBe("No disponible");
+    expect(esAll.connectionDisconnectBtn).toBe("Desconectar");
+    expect(esAll.connectionConnectBtn).toBe("Conectar");
+    expect(esAll.connectionRetryBtn).toBe("Reintentar");
     expect(es.connectionTitle).toBe("Conexión con el agente");
     expect(es.connectionConnected).toBe("Conectado al agente");
     expect(es.connectionDisconnected).toBe("Desconectado por ti");

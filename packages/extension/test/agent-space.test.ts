@@ -1734,4 +1734,35 @@ describe("createAgentSpace: ownership survives navigation (S5)", () => {
     expect(seenMessages[1]!.afterPendingNavigation).toBe(true);
     expect(seenMessages[2]!.afterPendingNavigation).toBeUndefined();
   });
+
+  it("returns currently owned tab IDs via getOwnedTabIds() across open, replace, release, remove, and closeAll", async () => {
+    const { adapter } = createFakeAdapter();
+    const space = createAgentSpace(adapter);
+
+    expect(space.getOwnedTabIds()).toEqual([]);
+
+    await space.execute({ action: "open", url: "https://example.com/a" });
+    await space.execute({ action: "open", url: "https://example.com/b" });
+    await space.execute({ action: "open", url: "https://example.com/c" });
+    expect(space.getOwnedTabIds()).toEqual([10, 11, 12]);
+
+    // Returned array is a defensive copy
+    const snapshot = space.getOwnedTabIds();
+    snapshot.push(999);
+    expect(space.getOwnedTabIds()).toEqual([10, 11, 12]);
+
+    // Tab replacement preserves order with the new id
+    space.onTabReplaced(21, 11);
+    expect(space.getOwnedTabIds()).toEqual([10, 21, 12]);
+
+    // Releasing and removing drop those ids
+    await space.releaseTab(10);
+    expect(space.getOwnedTabIds()).toEqual([21, 12]);
+
+    space.onTabRemoved(21);
+    expect(space.getOwnedTabIds()).toEqual([12]);
+
+    await space.closeAll();
+    expect(space.getOwnedTabIds()).toEqual([]);
+  });
 });

@@ -100,6 +100,7 @@ export interface AgentSpaceOptions {
 export interface AgentSpace {
   execute(command: BrowserCommand): Promise<RunOutcome>;
   isTabOwned(tabId: number): boolean;
+  getOwnedTabIds(): number[];
   pause(): Promise<void>;
   resumeHuman(): Promise<void>;
   releaseTab(tabId: number): Promise<void>;
@@ -1272,10 +1273,12 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
   };
 
   const isTabOwned = (tabId: number): boolean => ownedTabs.has(tabId);
+  const getOwnedTabIds = (): number[] => [...ownedTabs];
 
   return {
     execute,
     isTabOwned,
+    getOwnedTabIds,
     pause,
     resumeHuman,
     releaseTab,

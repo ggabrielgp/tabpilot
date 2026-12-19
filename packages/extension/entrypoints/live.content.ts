@@ -4,8 +4,17 @@ import { createDomStream, type DomStream } from "@/lib/dom-stream";
 import { normalizeLocale } from "@/lib/i18n";
 import { createLiveActor } from "@/lib/live-actor";
 import { normalizePillCorner } from "@/lib/live-overlay";
+import type { ConnectionState } from "@/lib/native-bridge";
 import { createPermissionBridge, type PermissionBridge } from "@/lib/permission-watcher";
 import { pickSnapshotOptions } from "@/lib/snapshot-diff";
+
+function isConnectionState(raw: unknown): raw is ConnectionState {
+  if (!raw || typeof raw !== "object") return false;
+  const status = (raw as { status?: unknown }).status;
+  if (status === "connected" || status === "disconnected") return true;
+  if (status === "unavailable") return typeof (raw as { cause?: unknown }).cause === "string";
+  return false;
+}
 
 /**
  * Runtime-injected live agent content script (S2, S3, S4).
@@ -21,6 +30,7 @@ export default defineContentScript({
     scope[flag] = true;
 
     let domStream: DomStream | null = null;
+    let connectionEpoch = 0;
     const actor = createLiveActor(document, {
       animationMs: 100,
       onPause: () => {
@@ -40,8 +50,30 @@ export default defineContentScript({
           .sendMessage({ type: "tabpilot:live-event", event: "pill_corner_changed", corner })
           .catch(() => {});
       },
+      onToggleConnection: (action) => {
+        const reqEpoch = ++connectionEpoch;
+        void browser.runtime
+          .sendMessage({ type: "tabpilot:connection", action })
+          .then((reply: unknown) => {
+            if (connectionEpoch === reqEpoch && isConnectionState(reply)) {
+              actor.setConnectionState(reply);
+            }
+          })
+          .catch(() => {});
+      },
     });
     let permissionBridge: PermissionBridge | null = null;
+
+    const initialConnectionEpoch = connectionEpoch;
+    void browser.runtime
+      .sendMessage({ type: "tabpilot:connection", action: "get" })
+      .then((reply: unknown) => {
+        if (connectionEpoch === initialConnectionEpoch && isConnectionState(reply)) {
+          connectionEpoch += 1;
+          actor.setConnectionState(reply);
+        }
+      })
+      .catch(() => {});
 
     domStream = createDomStream(
       document,
@@ -59,35 +91,46 @@ export default defineContentScript({
     window.addEventListener("beforeunload", stopDomStream);
 
     browser.runtime.onMessage.addListener((raw: unknown) => {
-      const msg = raw as LiveContentMessage | null;
-      if (!msg || typeof msg !== "object" || msg.type !== "tabpilot:live") return undefined;
+      const msg = raw as (LiveContentMessage | { type?: string; state?: unknown }) | null;
+      if (!msg || typeof msg !== "object") return undefined;
 
-      switch (msg.action) {
+      if (msg.type === "tabpilot:connection-state") {
+        if (isConnectionState(msg.state)) {
+          connectionEpoch += 1;
+          actor.setConnectionState(msg.state);
+        }
+        return undefined;
+      }
+
+      if (msg.type !== "tabpilot:live") return undefined;
+      const liveMsg = msg as LiveContentMessage;
+
+      switch (liveMsg.action) {
         case "ping":
           return Promise.resolve({ ok: true });
 
         case "snapshot":
-          return Promise.resolve(actor.snapshot(pickSnapshotOptions(msg)));
+          return Promise.resolve(actor.snapshot(pickSnapshotOptions(liveMsg)));
 
         case "act":
           // Mark this document as the one running the batch, before any action: after a click navigates,
           // the background can load this script into the NEW document as well, and the readiness probe
           // (lib/firefox-agent-adapter.ts) tells the two apart by this id.
-          if (msg.progressId !== undefined) scope.__tabpilotBatch = msg.progressId;
-          if (msg.locale !== undefined) actor.setLocale(normalizeLocale(msg.locale));
-          return actor.runBatch(msg.actions, {
-            ...(msg.visual !== undefined ? { visual: msg.visual } : {}),
-            ...(msg.snapshotAfter !== undefined ? { snapshotAfter: msg.snapshotAfter } : {}),
-            snapshotOptions: pickSnapshotOptions(msg),
-            ...(msg.snapshotBase !== undefined ? { snapshotBase: msg.snapshotBase } : {}),
-            ...(msg.progressId !== undefined
+          if (liveMsg.progressId !== undefined) scope.__tabpilotBatch = liveMsg.progressId;
+          if (liveMsg.locale !== undefined) actor.setLocale(normalizeLocale(liveMsg.locale));
+          return actor.runBatch(liveMsg.actions, {
+            ...(liveMsg.visual !== undefined ? { visual: liveMsg.visual } : {}),
+            ...(liveMsg.snapshotAfter !== undefined ? { snapshotAfter: liveMsg.snapshotAfter } : {}),
+            snapshotOptions: pickSnapshotOptions(liveMsg),
+            ...(liveMsg.snapshotBase !== undefined ? { snapshotBase: liveMsg.snapshotBase } : {}),
+            ...(liveMsg.progressId !== undefined
               ? {
                   // A click/key press may navigate and unload this script before the batch replies.
                   onProgress: (progress) => {
                     void browser.runtime
                       .sendMessage({
                         type: LIVE_PROGRESS_MESSAGE_TYPE,
-                        progressId: msg.progressId,
+                        progressId: liveMsg.progressId,
                         completedSteps: progress.completedSteps,
                         recordedSteps: progress.recordedSteps,
                       })
@@ -102,8 +145,8 @@ export default defineContentScript({
           return Promise.resolve({ ok: true });
 
         case "set_standby":
-          if (msg.locale !== undefined) actor.setLocale(normalizeLocale(msg.locale));
-          actor.setStandby(msg.text);
+          if (liveMsg.locale !== undefined) actor.setLocale(normalizeLocale(liveMsg.locale));
+          actor.setStandby(liveMsg.text);
           return Promise.resolve({ ok: true });
 
         case "hide_overlay":
@@ -111,8 +154,8 @@ export default defineContentScript({
           return Promise.resolve({ ok: true });
 
         case "start_handoff":
-          if (msg.locale !== undefined) actor.setLocale(normalizeLocale(msg.locale));
-          actor.startHandoff(msg.reason, () => {
+          if (liveMsg.locale !== undefined) actor.setLocale(normalizeLocale(liveMsg.locale));
+          actor.startHandoff(liveMsg.reason, () => {
             permissionBridge?.clear();
             void browser.runtime
               .sendMessage({ type: "tabpilot:live-event", event: "handoff_resumed" })
@@ -121,8 +164,8 @@ export default defineContentScript({
           return Promise.resolve({ ok: true, waiting: true });
 
         case "wait_for_human":
-          if (msg.locale !== undefined) actor.setLocale(normalizeLocale(msg.locale));
-          return actor.waitForHuman(msg.reason, msg.timeoutMs);
+          if (liveMsg.locale !== undefined) actor.setLocale(normalizeLocale(liveMsg.locale));
+          return actor.waitForHuman(liveMsg.reason, liveMsg.timeoutMs);
 
         case "resume_human":
           permissionBridge?.clear();
@@ -130,18 +173,18 @@ export default defineContentScript({
           return Promise.resolve({ ok: true, resumed: true });
 
         case "set_locale":
-          actor.setLocale(normalizeLocale(msg.locale));
+          actor.setLocale(normalizeLocale(liveMsg.locale));
           return Promise.resolve({ ok: true });
 
         case "set_corner":
-          actor.setCorner(normalizePillCorner(msg.corner));
+          actor.setCorner(normalizePillCorner(liveMsg.corner));
           return Promise.resolve({ ok: true });
 
         case "init_permission_bridge":
           if (permissionBridge) {
             return Promise.resolve({ ok: true, reused: true });
           }
-          permissionBridge = createPermissionBridge(window, msg.channelToken, {
+          permissionBridge = createPermissionBridge(window, liveMsg.channelToken, {
             onEvent(ev) {
               void browser.runtime
                 .sendMessage({
@@ -160,7 +203,7 @@ export default defineContentScript({
           return permissionBridge.getPending().then((pending) => ({ pending }));
 
         case "wait_for_paint":
-          return actor.waitForPaint(msg.quietMs, msg.timeoutMs);
+          return actor.waitForPaint(liveMsg.quietMs, liveMsg.timeoutMs);
       }
     });
   },

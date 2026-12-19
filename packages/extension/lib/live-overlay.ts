@@ -1,4 +1,5 @@
 import { getStrings, normalizeLocale, type Locale } from "./i18n.js";
+import type { ConnectionState } from "./native-bridge.js";
 
 /**
  * Glass-box visual overlay for live agent actions (S3, S4).
@@ -23,14 +24,17 @@ export interface LiveOverlayOptions {
   animationMs?: number;
   locale?: Locale;
   corner?: PillCorner;
+  connectionState?: ConnectionState;
   onPause?: () => void;
   onRelease?: () => void;
   onCornerChange?: (corner: PillCorner) => void;
+  onToggleConnection?: (action: "connect" | "disconnect") => void;
 }
 
 export interface LiveOverlay {
   setLocale(locale: Locale): void;
   setCorner(corner: PillCorner): void;
+  setConnectionState(state: ConnectionState): void;
   setStandby(text?: string): void;
   showStatus(text: string): void;
   moveTo(el: Element): Promise<void>;
@@ -58,6 +62,10 @@ const STANDBY_PILL_BORDER = "rgba(148, 163, 184, 0.35)";
 const HANDOFF_PILL_BORDER = "rgba(245, 158, 11, 0.9)";
 const HANDOFF_PILL_SHADOW = "0 14px 36px rgba(15, 23, 42, 0.56), 0 0 28px rgba(245, 158, 11, 0.44)";
 const HANDOFF_DOT_BG = "linear-gradient(135deg, #fbbf24, #f59e0b)";
+
+const CONNECTION_CONNECTED_DOT_BG = "#22c55e";
+const CONNECTION_DISCONNECTED_DOT_BG = "#94a3b8";
+const CONNECTION_UNAVAILABLE_DOT_BG = "#f87171";
 
 const OVERLAY_STYLES = `
 @keyframes tabpilot-aura-active {
@@ -259,6 +267,7 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
   let locale: Locale = normalizeLocale(options.locale);
   let strings = getStrings(locale);
   let corner: PillCorner = normalizePillCorner(options.corner);
+  let connectionState: ConnectionState | null = options.connectionState ?? null;
   let destroyed = false;
   let cursorPositioned = false;
   let pillMode: "standby" | "active" = "standby";
@@ -378,7 +387,7 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
     display: "none",
     alignItems: "center",
     gap: "10px",
-    maxWidth: "min(460px, calc(100vw - 36px))",
+    maxWidth: "min(580px, calc(100vw - 36px))",
     padding: "8px 12px 8px 14px",
     borderRadius: "9999px",
     backgroundColor: "rgba(15, 23, 42, 0.90)",
@@ -605,12 +614,150 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
     pointerEvents: "auto",
   });
 
+  const connectionGroup = createUiElement("div");
+  connectionGroup.setAttribute("data-tabpilot-role", "connection");
+  Object.assign(connectionGroup.style, {
+    display: "none",
+    alignItems: "center",
+    gap: "6px",
+    paddingLeft: "8px",
+    borderLeft: "1px solid rgba(148, 163, 184, 0.28)",
+    flexShrink: "0",
+  });
+
+  const connectionStatus = createUiElement("span");
+  connectionStatus.setAttribute("data-tabpilot-role", "connection-status");
+  Object.assign(connectionStatus.style, {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: "5px",
+    fontSize: "11px",
+    fontWeight: "600",
+    color: "#cbd5e1",
+    whiteSpace: "nowrap",
+  });
+
+  const connectionDot = createUiElement("span");
+  connectionDot.setAttribute("data-tabpilot-role", "connection-dot");
+  connectionDot.setAttribute("aria-hidden", "true");
+  Object.assign(connectionDot.style, {
+    width: "7px",
+    height: "7px",
+    borderRadius: "9999px",
+    backgroundColor: CONNECTION_DISCONNECTED_DOT_BG,
+    flexShrink: "0",
+  });
+
+  const connectionLabel = createUiElement("span");
+  connectionLabel.setAttribute("data-tabpilot-role", "connection-label");
+  Object.assign(connectionLabel.style, {
+    whiteSpace: "nowrap",
+  });
+
+  connectionStatus.appendChild(connectionDot);
+  connectionStatus.appendChild(connectionLabel);
+
+  const connectionBtn = createUiElement("button");
+  connectionBtn.setAttribute("type", "button");
+  connectionBtn.setAttribute("data-tabpilot-action", "toggle-connection");
+  Object.assign(connectionBtn.style, {
+    cursor: "pointer",
+    border: "1px solid rgba(148, 163, 184, 0.35)",
+    borderRadius: "9999px",
+    padding: "4px 9px",
+    fontSize: "11px",
+    fontWeight: "600",
+    backgroundColor: "rgba(30, 41, 59, 0.9)",
+    color: "#e2e8f0",
+    whiteSpace: "nowrap",
+    flexShrink: "0",
+    pointerEvents: "auto",
+  });
+
+  const onConnectionClick = () => {
+    if (destroyed) return;
+    const action: "connect" | "disconnect" =
+      connectionState?.status === "connected" ? "disconnect" : "connect";
+    options.onToggleConnection?.(action);
+  };
+  connectionBtn.addEventListener("click", onConnectionClick);
+
+  connectionGroup.appendChild(connectionStatus);
+  connectionGroup.appendChild(connectionBtn);
+
+  const formatConnectionTooltip = (state: ConnectionState): string => {
+    const copy = strings.sidebar;
+    if (state.status === "connected") return copy.connectionConnected;
+    if (state.status === "disconnected") {
+      return `${copy.connectionDisconnected} — ${copy.connectionDisconnectedHint}`;
+    }
+    const parts = [copy.connectionUnavailable];
+    if (state.cause && state.cause.trim()) parts.push(copy.connectionCause(state.cause));
+    if (state.retryInMs !== undefined) parts.push(copy.connectionRetryIn(state.retryInMs));
+    return parts.join(" · ");
+  };
+
+  const applyConnectionVisuals = () => {
+    if (!connectionState) {
+      connectionGroup.style.display = "none";
+      connectionGroup.removeAttribute("data-tabpilot-connection-state");
+      connectionGroup.removeAttribute("title");
+      connectionBtn.removeAttribute("data-tabpilot-connection-action");
+      connectionBtn.removeAttribute("title");
+      return;
+    }
+    const state = connectionState;
+    const action: "connect" | "disconnect" = state.status === "connected" ? "disconnect" : "connect";
+    const shortLabel =
+      state.status === "connected"
+        ? strings.connectionConnectedShort
+        : state.status === "disconnected"
+          ? strings.connectionDisconnectedShort
+          : strings.connectionUnavailableShort;
+    const btnLabel =
+      state.status === "connected"
+        ? strings.connectionDisconnectBtn
+        : state.status === "disconnected"
+          ? strings.connectionConnectBtn
+          : strings.connectionRetryBtn;
+    const tooltip = formatConnectionTooltip(state);
+
+    connectionGroup.style.display = "inline-flex";
+    connectionGroup.setAttribute("data-tabpilot-connection-state", state.status);
+    connectionGroup.setAttribute("title", tooltip);
+
+    connectionDot.style.backgroundColor =
+      state.status === "connected"
+        ? CONNECTION_CONNECTED_DOT_BG
+        : state.status === "disconnected"
+          ? CONNECTION_DISCONNECTED_DOT_BG
+          : CONNECTION_UNAVAILABLE_DOT_BG;
+    connectionLabel.textContent = shortLabel;
+    connectionStatus.style.color =
+      state.status === "connected"
+        ? "#86efac"
+        : state.status === "disconnected"
+          ? "#cbd5e1"
+          : "#fca5a5";
+
+    connectionBtn.textContent = btnLabel;
+    connectionBtn.setAttribute("data-tabpilot-connection-action", action);
+    connectionBtn.setAttribute("title", tooltip);
+    connectionBtn.style.backgroundColor =
+      action === "disconnect" ? "rgba(30, 41, 59, 0.9)" : "rgba(56, 189, 248, 0.18)";
+    connectionBtn.style.borderColor =
+      action === "disconnect" ? "rgba(148, 163, 184, 0.35)" : "rgba(56, 189, 248, 0.55)";
+    connectionBtn.style.color = action === "disconnect" ? "#e2e8f0" : "#e0f2fe";
+  };
+
   pill.appendChild(gripIcon);
   pill.appendChild(statusDot);
   pill.appendChild(textStack);
   pill.appendChild(pauseBtn);
   pill.appendChild(releaseBtn);
   pill.appendChild(resumeBtn);
+  pill.appendChild(connectionGroup);
+  applyConnectionVisuals();
 
   root.appendChild(styleEl);
   root.appendChild(aura);
@@ -781,11 +928,18 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
       } else if (pillMode === "standby" && customStandbyText === null) {
         statusText.textContent = strings.agentStandby;
       }
+      applyConnectionVisuals();
     },
 
     setCorner(nextCorner: PillCorner): void {
       if (destroyed) return;
       applyCorner(nextCorner);
+    },
+
+    setConnectionState(state: ConnectionState): void {
+      if (destroyed) return;
+      connectionState = state;
+      applyConnectionVisuals();
     },
 
     setStandby(text?: string): void {
@@ -943,6 +1097,7 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
       timers.clear();
       pauseBtn.removeEventListener("click", onPauseClick);
       releaseBtn.removeEventListener("click", onReleaseClick);
+      connectionBtn.removeEventListener("click", onConnectionClick);
       pill.removeEventListener("mousedown", onPillMouseDown);
       activeDragCleanup?.();
       const resolvePending = pendingHandoffResolve;
