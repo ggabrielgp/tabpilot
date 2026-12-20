@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>TabPilot — Benchmark 2026</title>
+<style>
+  :root {
+    --bg: var(--color-background-primary, #0f111a);
+    --surface: var(--color-background-secondary, #171a26);
+    --surface-2: rgba(255,255,255,0.04);
+    --border: rgba(148,163,184,0.18);
+    --text: var(--color-text-primary, #f1f5f9);
+    --muted: var(--color-text-secondary, #94a3b8);
+    --accent: var(--color-ring-primary, #6366f1);
+    --accent-2: #38bdf8;
+    --good: #22c55e;
+    --warn: #f59e0b;
+    --bad: #ef4444;
+    --font: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 20px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font);
+    line-height: 1.45;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
+  .hero {
+    background: linear-gradient(135deg, rgba(99,102,241,0.18), rgba(56,189,248,0.10));
+    border: 1px solid rgba(99,102,241,0.35);
+    border-radius: 16px;
+    padding: 20px 22px;
+  }
+  .badge-top {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: #c7d2fe;
+    background: rgba(99,102,241,0.28);
+    padding: 4px 10px;
+    border-radius: 999px;
+    margin-bottom: 8px;
+  }
+  h1 { margin: 0 0 6px; font-size: 22px; font-weight: 800; }
+  .sub { margin: 0; color: var(--muted); font-size: 13.5px; }
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 10px;
+    margin-top: 16px;
+  }
+  .kpi {
+    background: rgba(15, 23, 42, 0.55);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 12px 14px;
+  }
+  .kpi-val { font-size: 20px; font-weight: 800; color: #e0f2fe; }
+  .kpi-lbl { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+  .section {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 18px 20px;
+  }
+  .sec-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  h2 { margin: 0; font-size: 16px; font-weight: 700; }
+  .filters { display: flex; gap: 6px; flex-wrap: wrap; }
+  .fbtn {
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--muted);
+    border-radius: 999px;
+    padding: 5px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 140ms ease;
+  }
+  .fbtn.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  .scores { display: flex; flex-direction: column; gap: 10px; }
+  .score-row {
+    display: grid;
+    grid-template-columns: 190px 1fr 56px;
+    align-items: center;
+    gap: 12px;
+    padding: 9px 12px;
+    border-radius: 10px;
+    background: var(--surface-2);
+    border: 1px solid transparent;
+  }
+  .score-row.highlight {
+    border-color: rgba(99,102,241,0.55);
+    background: rgba(99,102,241,0.12);
+  }
+  .tool-name { font-weight: 700; font-size: 13px; display: flex; align-items: center; gap: 6px; }
+  .tool-sub { font-size: 11px; color: var(--muted); font-weight: 400; display: block; }
+  .bar-bg { height: 10px; border-radius: 999px; background: rgba(148,163,184,0.16); overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 999px; transition: width 350ms ease; }
+  .score-num { font-weight: 800; font-size: 13px; text-align: right; }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { padding: 10px 9px; text-align: left; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
+  tr.hl td { background: rgba(99,102,241,0.09); }
+  .pill {
+    display: inline-block;
+    padding: 3px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    white-space: nowrap;
+  }
+  .ok { background: rgba(34,197,94,0.16); color: #86efac; }
+  .mid { background: rgba(245,158,11,0.16); color: #fcd34d; }
+  .no { background: rgba(239,68,68,0.16); color: #fca5a5; }
+  .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
+  .card {
+    border-radius: 14px;
+    padding: 16px 18px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+  }
+  .card.win { border-color: rgba(34,197,94,0.35); }
+  .card.gap { border-color: rgba(245,158,11,0.35); }
+  .card h3 { margin: 0 0 10px; font-size: 14.5px; }
+  .card ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 7px; font-size: 12.8px; color: var(--text); }
+  .card li span { color: var(--muted); }
+  .foot { font-size: 11.5px; color: var(--muted); text-align: center; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hero">
+    <span class="badge-top">Benchmark 2026 · Pruebas reales en Firefox</span>
+    <h1>¿Qué tan bueno es TabPilot frente a las alternativas?</h1>
+    <p class="sub">Comparativa clara y directa contra las extensiones y motores de automatización con IA más usados hoy.</p>
+    <div class="kpis">
+      <div class="kpi"><div class="kpi-val">4,6 s</div><div class="kpi-lbl">Abrir Starken.cl en Firefox</div></div>
+      <div class="kpi"><div class="kpi-val">28,5 s</div><div class="kpi-lbl">Flujo completo en Wikipedia (0 errores)</div></div>
+      <div class="kpi"><div class="kpi-val">2 envíos</div><div class="kpi-lbl">Creados en Starken · frenó antes de pagar</div></div>
+      <div class="kpi"><div class="kpi-val">0 API keys</div><div class="kpi-lbl">Usa tu misma suscripción automáticamente</div></div>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="sec-head">
+      <h2>Puntaje general para uso diario en tu navegador</h2>
+      <div class="filters" id="filters">
+        <button class="fbtn active" data-cat="all">Todos (7)</button>
+        <button class="fbtn" data-cat="ext">Extensiones (3)</button>
+        <button class="fbtn" data-cat="engine">Motores / Apps (4)</button>
+      </div>
+    </div>
+    <div class="scores" id="scores"></div>
+  </div>
+
+  <div class="section">
+    <div class="sec-head"><h2>Comparativa rápida (sin tecnicismos)</h2></div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Herramienta</th>
+            <th>Navegadores</th>
+            <th>Usa tus cuentas</th>
+            <th>Sin API key extra</th>
+            <th>Frena antes de pagar</th>
+            <th>Recetas rápidas</th>
+          </tr>
+        </thead>
+        <tbody id="tbody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="cols">
+    <div class="card win">
+      <h3>🏆 Dónde TabPilot gana hoy</h3>
+      <ul>
+        <li><strong>Funciona en Firefox y Chrome:</strong> <span>casi todas las extensiones rivales solo funcionan en Chrome.</span></li>
+        <li><strong>Cero fricción ni pagos extra:</strong> <span>reutiliza tu suscripción actual y elige el modelo rápido automáticamente.</span></li>
+        <li><strong>Seguridad real en código:</strong> <span>se detiene solo ante contraseñas, 2FA, captchas o pagos y te cede el control.</span></li>
+        <li><strong>Aprende y acelera:</strong> <span>puede guardar tareas repetitivas como recetas que luego corren en pocos segundos.</span></li>
+      </ul>
+    </div>
+    <div class="card gap">
+      <h3>🔧 Qué le falta para ser imbatible</h3>
+      <ul>
+        <li><strong>Ver la pantalla cuando el sitio es confuso:</strong> <span>herramientas como Browser Use usan visión (capturas) si una tienda no pone texto claro.</span></li>
+        <li><strong>Instalación en 1 clic:</strong> <span>publicar en Firefox Add-ons y Chrome Web Store evitará la carga manual.</span></li>
+        <li><strong>Soporte de iframes y carga de archivos:</strong> <span>Playwright sigue siendo superior para pruebas automáticas pesadas.</span></li>
+        <li><strong>Inspección técnica avanzada:</strong> <span>Chrome DevTools MCP gana si el objetivo es depurar red o rendimiento.</span></li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="foot">Evaluación basada en pruebas reales en Firefox 159 (Starken, IKEA Chile, Casaideas y Wikipedia) + documentación pública 2026.</div>
+</div>
+
+<script>
+const DATA = [
+  { id: 'tabpilot', name: 'TabPilot', sub: 'Extensión + Brain streaming + Recetas', cat: 'ext', score: 9.0, color: 'linear-gradient(90deg,#6366f1,#38bdf8)', hl: true,
+    browsers: ['Firefox + Chrome', 'ok'], session: ['Sí, aislado', 'ok'], nokey: ['Sí, automático', 'ok'], safety: ['Sí, mecánico', 'ok'], recipes: ['Sí (~3-5 s)', 'ok'] },
+  { id: 'browser-use', name: 'Browser Use', sub: 'Agente autónomo con visión', cat: 'engine', score: 8.2, color: '#38bdf8',
+    browsers: ['Solo Chrome', 'mid'], session: ['Opcional', 'mid'], nokey: ['No (API/Cloud)', 'no'], safety: ['Manual', 'mid'], recipes: ['No', 'no'] },
+  { id: 'playwright', name: 'Playwright MCP', sub: 'Estándar de Microsoft para QA', cat: 'engine', score: 8.0, color: '#60a5fa',
+    browsers: ['Todos', 'ok'], session: ['Perfil limpio', 'no'], nokey: ['Usa tu agente', 'ok'], safety: ['Aislado', 'mid'], recipes: ['Scripts aparte', 'mid'] },
+  { id: 'claude-chrome', name: 'Claude in Chrome', sub: 'Extensión oficial de Anthropic', cat: 'ext', score: 7.6, color: '#a78bfa',
+    browsers: ['Solo Chrome', 'mid'], session: ['Sí, directo', 'ok'], nokey: ['Solo Claude', 'mid'], safety: ['Aprobaciones', 'mid'], recipes: ['No', 'no'] },
+  { id: 'devtools', name: 'Chrome DevTools MCP', sub: 'Debugger oficial de Google', cat: 'engine', score: 7.4, color: '#818cf8',
+    browsers: ['Solo Chrome', 'mid'], session: ['Manual', 'mid'], nokey: ['Usa tu agente', 'ok'], safety: ['Sin guardrails', 'no'], recipes: ['No', 'no'] },
+  { id: 'browsermcp', name: 'BrowserMCP', sub: 'Extensión MCP comunitaria', cat: 'ext', score: 6.9, color: '#94a3b8',
+    browsers: ['Solo Chrome', 'mid'], session: ['Sí, directo', 'ok'], nokey: ['Usa tu agente', 'ok'], safety: ['Básica', 'no'], recipes: ['No', 'no'] },
+  { id: 'freefall', name: 'Freefall', sub: 'Control visual de pantalla (Mac)', cat: 'engine', score: 6.8, color: '#f59e0b',
+    browsers: ['Cualquiera (Mac)', 'mid'], session: ['Sí, pantalla', 'ok'], nokey: ['API / Ollama', 'mid'], safety: ['Dry-run visual', 'mid'], recipes: ['No', 'no'] }
+];
+
+let currentCat = 'all';
+function render() {
+  const items = currentCat === 'all' ? DATA : DATA.filter(d => d.cat === currentCat);
+  document.getElementById('scores').innerHTML = items.map(d => `
+    <div class="score-row ${d.hl ? 'highlight' : ''}">
+      <div class="tool-name"><div>${d.name}<span class="tool-sub">${d.sub}</span></div></div>
+      <div class="bar-bg"><div class="bar-fill" style="width:${d.score * 10}%;background:${d.color}"></div></div>
+      <div class="score-num">${d.score.toFixed(1)}/10</div>
+    </div>`).join('');
+  const pill = ([txt, cls]) => `<span class="pill ${cls}">${txt}</span>`;
+  document.getElementById('tbody').innerHTML = items.map(d => `
+    <tr class="${d.hl ? 'hl' : ''}">
+      <td><strong>${d.name}</strong></td>
+      <td>${pill(d.browsers)}</td>
+      <td>${pill(d.session)}</td>
+      <td>${pill(d.nokey)}</td>
+      <td>${pill(d.safety)}</td>
+      <td>${pill(d.recipes)}</td>
+    </tr>`).join('');
+  notifySize();
+}
+
+document.getElementById('filters').addEventListener('click', (e) => {
+  const btn = e.target.closest('.fbtn');
+  if (!btn) return;
+  currentCat = btn.dataset.cat;
+  document.querySelectorAll('.fbtn').forEach(b => b.classList.toggle('active', b === btn));
+  render();
+});
+
+// MCP App handshake for Gentle Shell
+let reqId = 1;
+function post(msg) { window.parent.postMessage(msg, '*'); }
+function notifySize() {
+  const h = Math.ceil(document.documentElement.scrollHeight);
+  post({ jsonrpc: '2.0', method: 'ui/notifications/size-changed', params: { height: h } });
+}
+window.addEventListener('message', (e) => {
+  const m = e.data;
+  if (!m || typeof m !== 'object') return;
+  if (m.id === 1 && m.result?.hostContext?.styles?.variables) {
+    const vars = m.result.hostContext.styles.variables;
+    for (const [k, v] of Object.entries(vars)) document.documentElement.style.setProperty(k, v);
+    post({ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} });
+    notifySize();
+  }
+});
+post({ jsonrpc: '2.0', id: reqId++, method: 'ui/initialize', params: { protocolVersion: '2026-01-26', appInfo: { name: 'tabpilot-benchmark', version: '1.0.0' }, appCapabilities: {} } });
+if (typeof ResizeObserver !== 'undefined') new ResizeObserver(notifySize).observe(document.body);
+render();
+</script>
+</body>
+</html>
