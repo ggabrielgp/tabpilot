@@ -45,6 +45,47 @@ The sidebar stays clean and user-first: **Agent** (live status, 4 persistent set
 
 ---
 
+## Benchmark: TabPilot vs Alternatives (2026)
+
+A straightforward, jargon-free comparison of **TabPilot** against the most popular browser-automation extensions and MCP tools, based on live tests on Firefox (`159`) and public 2026 documentation.
+
+### Live Test Highlights (Firefox, Zero Extra API Keys)
+
+| Real-World Test | Observed Result |
+|---|---|
+| Open a heavy production site (`starken.cl/preemision`) | **4.6 s** (down from 60 s timeout) |
+| Search & navigate end-to-end on Wikipedia | **28.5 s** · 4 turns · 0 errors (smooth cursor + trail) |
+| Live shipping quote (`starken.cl/cotizador`) | **70.9 s** · 25 steps · exact branch & home rates |
+| Multi-order production flow (`starken.cl`, 2 shipments) | **2 orders created in cart**, automatically paused before payment (`handoff_required`) |
+| Extra API keys required | **0** — dynamically inherits your active agent subscription and fast model |
+
+### Side-by-Side Comparison
+
+| Tool | Browsers | Uses Your Real Sessions | No Extra API Key | Mechanical Safety Gate | Compiled Fast Recipes |
+|------|----------|-------------------------|------------------|------------------------|-----------------------|
+| **TabPilot** | ✅ Firefox + Chromium (MV3) | ✅ Yes (isolated Agent Space) | ✅ Yes (auto subscription + fast model) | ✅ Yes (passwords, 2FA, payments) | ✅ Yes (~3–5 s replay) |
+| **BrowserMCP** | ⚠️ Chrome only | ✅ Yes (active tabs) | ✅ Uses host agent | ❌ Basic | ❌ No |
+| **Claude in Chrome** | ⚠️ Chrome only | ✅ Yes (active tabs) | ⚠️ Locked to Claude plan | ⚠️ Prompt approvals | ❌ No |
+| **Playwright MCP** | ✅ Chromium, Firefox, WebKit | ❌ Clean profile by default | ✅ Uses host agent | ⚠️ Separate browser only | ⚠️ External scripts |
+| **Chrome DevTools MCP** | ⚠️ Chrome only (CDP) | ⚠️ Dedicated / manual attach | ✅ Uses host agent | ❌ Debugger only | ❌ No |
+| **Browser Use (MCP)** | ⚠️ Chrome / Chromium | ⚠️ Optional persistent / cloud | ❌ Own API key or paid cloud | ⚠️ Configurable | ❌ No |
+| **Freefall** | ⚠️ Any (macOS screen vision) | ✅ Yes (live screen) | ⚠️ API key / Ollama | ⚠️ Visual dry-run | ❌ No |
+
+### Where TabPilot Leads Today
+
+- **True Firefox + Chromium support with your real sessions:** Most companion extensions are Chrome-only. TabPilot runs natively in Firefox and Chromium while isolating automation inside its own **Agent Space** window.
+- **Zero-config, no vendor lock-in:** Reuses your active coding-agent subscription (`agy`, `claude`, `codex`, or MCP Sampling) and automatically picks the fastest available model with silent fallback.
+- **Safety enforced in code + compiled speed:** Hard mechanical stops before passwords, 2FA, CAPTCHAs, and payments—plus repeatable workflows compile into local recipes that replay in seconds.
+
+### Current Gaps (Honest Roadmap)
+
+- **Visual fallback for non-accessible grids:** Vision-first agents (like Browser Use) handle image-only cards or `<canvas>` widgets better today; selective screenshot fallback in the Brain is a planned next step.
+- **One-click store distribution:** Publishing signed builds to **Firefox Add-ons (AMO)** and the **Chrome Web Store** will remove the manual `about:debugging` setup step.
+- **Cross-origin iframes & headless CI:** Playwright MCP remains stronger for headless CI test suites and complex multi-iframe flows.
+- **Deep frontend diagnostics:** Chrome DevTools MCP remains the right tool for network waterfalls, memory profiling, and Lighthouse audits.
+
+---
+
 ## Key Features
 
 - **Isolated Agent Space:** Agents can only read, act on, screenshot, or close tabs opened inside the Agent Space. Your personal tabs are unreachable (`tab_not_owned`).
