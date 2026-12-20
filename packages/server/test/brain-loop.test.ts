@@ -257,4 +257,47 @@ describe("Streaming Brain Loop (runGoal)", () => {
     );
     expect(timeoutRes.status).toBe("timeout");
   });
+
+  it("aborts a silently hung stream at the wall-clock deadline and returns timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      let aborted = false;
+      const bridge: BrainBridge = {
+        open: vi.fn(async (url) => ({ tabId: 5, url })),
+        snapshot: vi.fn(async () => ({
+          url: "https://example.com",
+          elementCount: 1,
+          elements: [{ ref: "e1", role: "button", name: "Go" }],
+          text: "Home",
+        })),
+        act: vi.fn(async () => ({ ok: true })),
+      };
+
+      const pending = runGoal(
+        { goal: "Silently hanging stream", tabId: 5, maxTurns: 5, maxSeconds: 5 },
+        {
+          bridge,
+          providerConfig: TEST_PROVIDER,
+          now: () => Date.now(),
+          stream: (_cfg, opts) =>
+            (async function* () {
+              await new Promise<void>((_, reject) => {
+                opts.signal?.addEventListener("abort", () => {
+                  aborted = true;
+                  reject(new Error("aborted"));
+                });
+              });
+              yield "click e1\n";
+            })(),
+        },
+      );
+
+      await vi.advanceTimersByTimeAsync(5_100);
+      const res = await pending;
+      expect(aborted).toBe(true);
+      expect(res.status).toBe("timeout");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

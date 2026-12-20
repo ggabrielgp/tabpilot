@@ -143,10 +143,25 @@ export function parseDslLine(rawLine: string): ParseDslResult {
 
   switch (verb) {
     case "goto": {
-      if (args.length !== 1 || args[0]?.kind !== "string" || args[0].value.trim().length === 0) {
-        return { ok: false, error: 'goto requires a single quoted URL: goto "https://..."' };
+      if (args.length !== 1) {
+        return { ok: false, error: 'goto requires a single URL: goto "https://..."' };
       }
-      return { ok: true, command: { kind: "action", action: "goto", url: args[0].value.trim() } };
+      const rawUrl = args[0]!;
+      let url = rawUrl.value.trim();
+      if (rawUrl.kind === "word") {
+        if (
+          (url.startsWith("'") && url.endsWith("'")) ||
+          (url.startsWith("`") && url.endsWith("`"))
+        ) {
+          url = url.slice(1, -1).trim();
+        }
+      } else if (rawUrl.kind !== "string") {
+        return { ok: false, error: 'goto requires a single URL: goto "https://..."' };
+      }
+      if (url.length === 0) {
+        return { ok: false, error: 'goto requires a single URL: goto "https://..."' };
+      }
+      return { ok: true, command: { kind: "action", action: "goto", url } };
     }
 
     case "click": {

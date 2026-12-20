@@ -647,8 +647,16 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
         const initialLive = await getLiveOwnedTab(resolved.tabId);
         if (!initialLive.ok) return initialLive.outcome;
         resolved.tabId = initialLive.tab.tabId;
-        const initialDenied = await ensureHostAccess(initialLive.tab.url);
-        if (initialDenied) return initialDenied;
+        const firstAction = command.actions[0];
+        const startWithDirectGoto =
+          Boolean(httpUrlProblem(initialLive.tab.url)) && firstAction?.op === "goto";
+        if (startWithDirectGoto && firstAction?.op === "goto") {
+          const gotoDenied = await ensureHostAccess(firstAction.url);
+          if (gotoDenied) return gotoDenied;
+        } else {
+          const initialDenied = await ensureHostAccess(initialLive.tab.url);
+          if (initialDenied) return initialDenied;
+        }
 
         const promptBlocked = await checkPendingBrowserPrompt(resolved.tabId);
         if (promptBlocked) return promptBlocked;
@@ -667,6 +675,18 @@ export function createAgentSpace(adapter: AgentBrowserAdapter, options: AgentSpa
           let afterPendingNavigation = false;
           const maxRounds = command.actions.length + 1;
           const effectiveVisual = config.showVisualOverlay ? command.visual : false;
+
+          if (startWithDirectGoto && firstAction?.op === "goto") {
+            currentTab = await adapter.navigate(resolved.tabId, firstAction.url);
+            if (currentTab.tabId !== resolved.tabId) {
+              adoptReplacement(resolved.tabId, currentTab.tabId);
+              resolved.tabId = currentTab.tabId;
+            }
+            appendTraceSteps(resolved.tabId, [{ op: "goto", url: firstAction.url }]);
+            remaining = command.actions.slice(1);
+            completedOffset = 1;
+            afterPendingNavigation = true;
+          }
 
           for (let round = 0; round < maxRounds; round++) {
             const midPromptBlocked = await checkPendingBrowserPrompt(resolved.tabId);

@@ -1844,4 +1844,31 @@ describe("createAgentSpace: bounded standby aura and setup (S5)", () => {
       vi.useRealTimers();
     }
   });
+
+  it("allows act starting with goto when the owned tab is transiently on about:blank", async () => {
+    const { adapter } = createFakeAdapter();
+    const space = createAgentSpace(adapter);
+    await space.execute({ action: "open", url: "https://www.starken.cl/cart" });
+
+    // Simulate a tab mid-transition reporting about:blank before navigating to the goto target.
+    const origGetTab = adapter.getTab;
+    let firstLookup = true;
+    adapter.getTab = async (tabId) => {
+      const tab = await origGetTab(tabId);
+      if (tab && firstLookup) {
+        firstLookup = false;
+        return { ...tab, url: "about:blank" };
+      }
+      return tab;
+    };
+
+    const res = await space.execute({
+      action: "act",
+      tabId: 10,
+      actions: [{ op: "goto", url: "https://www.starken.cl/preemision" }],
+      snapshotAfter: false,
+    });
+    expect(res).toMatchObject({ ok: true });
+    expect((await origGetTab(10))?.url).toBe("https://www.starken.cl/preemision");
+  });
 });

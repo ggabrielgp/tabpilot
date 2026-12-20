@@ -137,8 +137,15 @@ function buildCliConfig(
   rawModel: string | undefined,
   rawEffort: string | undefined,
   env: Record<string, string | undefined>,
+  options?: { fallbackInvalidModel?: boolean },
 ): BrainProviderConfig {
-  const cliModel = normalizeCliModel(rawModel);
+  let cliModel: string | undefined;
+  try {
+    cliModel = normalizeCliModel(rawModel);
+  } catch (err) {
+    if (!options?.fallbackInvalidModel) throw err;
+    cliModel = undefined;
+  }
   const effort = provider === "codex-cli" ? undefined : normalizeCliEffort(rawEffort);
   const bin = resolveCliBinary(provider, env);
   return {
@@ -189,27 +196,28 @@ export function resolveBrainProvider(options?: ResolveBrainProviderOptions): Bra
   }
 
   // 2. Host agent env & MCP clientInfo inheritance
+  const inheritedCliOpts = { fallbackInvalidModel: !explicitModel };
   const piProvider = env.PI_PROVIDER?.trim().toLowerCase();
   if (piProvider) {
     const piModel = explicitModel || env.PI_MODEL?.trim() || undefined;
     const piEffort = explicitEffort ?? env.PI_REASONING_LEVEL;
 
     if (piProvider === "antigravity" && hasCli("agy-cli")) {
-      return buildCliConfig("agy-cli", piModel, piEffort, env);
+      return buildCliConfig("agy-cli", piModel, piEffort, env, inheritedCliOpts);
     }
     if (piProvider === "claude-bridge" && hasCli("claude-cli")) {
-      return buildCliConfig("claude-cli", piModel, piEffort, env);
+      return buildCliConfig("claude-cli", piModel, piEffort, env, inheritedCliOpts);
     }
     if (piProvider === "anthropic") {
       if (env.ANTHROPIC_API_KEY?.trim()) return buildApiConfig("anthropic", piModel, env);
-      if (hasCli("claude-cli")) return buildCliConfig("claude-cli", piModel, piEffort, env);
+      if (hasCli("claude-cli")) return buildCliConfig("claude-cli", piModel, piEffort, env, inheritedCliOpts);
     }
     if (piProvider === "openai-codex" && hasCli("codex-cli")) {
-      return buildCliConfig("codex-cli", piModel, undefined, env);
+      return buildCliConfig("codex-cli", piModel, undefined, env, inheritedCliOpts);
     }
     if (piProvider === "google" || piProvider === "gemini") {
       if (env.GEMINI_API_KEY?.trim()) return buildApiConfig("gemini", piModel, env);
-      if (hasCli("agy-cli")) return buildCliConfig("agy-cli", piModel, piEffort, env);
+      if (hasCli("agy-cli")) return buildCliConfig("agy-cli", piModel, piEffort, env, inheritedCliOpts);
     }
     if (piProvider === "openai" && env.OPENAI_API_KEY?.trim()) {
       return buildApiConfig("openai", piModel, env);
@@ -224,7 +232,7 @@ export function resolveBrainProvider(options?: ResolveBrainProviderOptions): Bra
       /claude/i.test(clientName)) &&
     hasCli("claude-cli")
   ) {
-    return buildCliConfig("claude-cli", explicitModel || env.ANTHROPIC_MODEL?.trim(), explicitEffort, env);
+    return buildCliConfig("claude-cli", explicitModel || env.ANTHROPIC_MODEL?.trim(), explicitEffort, env, inheritedCliOpts);
   }
 
   // Antigravity host
@@ -232,12 +240,12 @@ export function resolveBrainProvider(options?: ResolveBrainProviderOptions): Bra
     (env.AGY_MODEL?.trim() || env.AGY_SESSION_ID?.trim() || /antigravity|\bagy\b/i.test(clientName)) &&
     hasCli("agy-cli")
   ) {
-    return buildCliConfig("agy-cli", explicitModel || env.AGY_MODEL?.trim(), explicitEffort, env);
+    return buildCliConfig("agy-cli", explicitModel || env.AGY_MODEL?.trim(), explicitEffort, env, inheritedCliOpts);
   }
 
   // Codex host
   if ((env.CODEX_MODEL?.trim() || /codex/i.test(clientName)) && hasCli("codex-cli")) {
-    return buildCliConfig("codex-cli", explicitModel || env.CODEX_MODEL?.trim(), undefined, env);
+    return buildCliConfig("codex-cli", explicitModel || env.CODEX_MODEL?.trim(), undefined, env, inheritedCliOpts);
   }
 
   // 3. MCP Sampling fallback
@@ -250,13 +258,13 @@ export function resolveBrainProvider(options?: ResolveBrainProviderOptions): Bra
 
   // 4. Auto-detected local CLI on PATH: agy -> claude -> codex
   if (hasCli("agy-cli")) {
-    return buildCliConfig("agy-cli", explicitModel || env.AGY_MODEL?.trim(), explicitEffort, env);
+    return buildCliConfig("agy-cli", explicitModel || env.AGY_MODEL?.trim(), explicitEffort, env, inheritedCliOpts);
   }
   if (hasCli("claude-cli")) {
-    return buildCliConfig("claude-cli", explicitModel || env.ANTHROPIC_MODEL?.trim(), explicitEffort, env);
+    return buildCliConfig("claude-cli", explicitModel || env.ANTHROPIC_MODEL?.trim(), explicitEffort, env, inheritedCliOpts);
   }
   if (hasCli("codex-cli")) {
-    return buildCliConfig("codex-cli", explicitModel || env.CODEX_MODEL?.trim(), undefined, env);
+    return buildCliConfig("codex-cli", explicitModel || env.CODEX_MODEL?.trim(), undefined, env, inheritedCliOpts);
   }
 
   // 5. Existing API-key SSE fallback: GEMINI -> OPENAI -> ANTHROPIC

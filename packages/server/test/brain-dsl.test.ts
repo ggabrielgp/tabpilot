@@ -190,4 +190,19 @@ describe("StreamGuard & LineStreamParser", () => {
     expect(guard.push("click e1\n", 2)).toBe("click e1\n");
     expect(guard.push("click e1\n", 1)).toBe("");
   });
+
+  it("accepts unquoted, single-quoted, and backtick-wrapped goto URLs", () => {
+    expect(parseDslLine("goto https://www.starken.cl/preemision")).toEqual({
+      ok: true,
+      command: { kind: "action", action: "goto", url: "https://www.starken.cl/preemision" },
+    });
+    expect(parseDslLine("goto 'https://www.starken.cl/preemision'")).toEqual({
+      ok: true,
+      command: { kind: "action", action: "goto", url: "https://www.starken.cl/preemision" },
+    });
+    expect(parseDslLine("goto `https://www.starken.cl/preemision`")).toEqual({
+      ok: true,
+      command: { kind: "action", action: "goto", url: "https://www.starken.cl/preemision" },
+    });
+  });
 });

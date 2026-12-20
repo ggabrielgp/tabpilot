@@ -335,4 +335,25 @@ describe("mcp-sampling stream and runGoal wiring", () => {
     expect(spawnCount).toBe(1);
     expect(killSignals[0]).toBe("SIGTERM");
   });
+
+  it("falls back to CLI default when host env exports a human display name instead of a CLI slug", () => {
+    const resolved = resolveBrainProvider({
+      env: { PI_PROVIDER: "antigravity", PI_MODEL: "Gemini Neon (High)", PI_REASONING_LEVEL: "high" },
+      hasBinary: (bin) => bin === "agy",
+    });
+    expect(resolved.provider).toBe("agy-cli");
+    expect(resolved.model).toBe("default");
+    expect(resolved.cliModel).toBeUndefined();
+    expect(resolved.effort).toBe("high");
+
+    // Explicit unsafe overrides still throw loudly.
+    expect(() =>
+      resolveBrainProvider({
+        provider: "agy-cli",
+        model: "--dangerously-skip-permissions",
+        env: {},
+        hasBinary: (bin) => bin === "agy",
+      }),
+    ).toThrow(/Invalid CLI model/);
+  });
 });

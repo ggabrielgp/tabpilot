@@ -355,6 +355,12 @@ export async function runGoal(input: RunGoalInput, deps: RunGoalDeps): Promise<G
       };
 
       const beforeFingerprint = pageFingerprint(lastSnapshot);
+      const remainingMs = Math.max(1, deadline - now());
+      let timedOut = false;
+      const turnDeadlineTimer = setTimeout(() => {
+        timedOut = true;
+        abortController.abort();
+      }, remainingMs);
 
       try {
         let tokenStream: AsyncIterable<string>;
@@ -392,6 +398,7 @@ export async function runGoal(input: RunGoalInput, deps: RunGoalDeps): Promise<G
         for await (const delta of tokenStream) {
           if (turnState.stop || abortController.signal.aborted) break;
           if (now() >= deadline) {
+            timedOut = true;
             abortController.abort();
             break;
           }
@@ -412,6 +419,8 @@ export async function runGoal(input: RunGoalInput, deps: RunGoalDeps): Promise<G
           const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err), deps.env);
           return makeResult("error", `Brain stream failed: ${safeMsg}`);
         }
+      } finally {
+        clearTimeout(turnDeadlineTimer);
       }
 
       await dispatchChain;
@@ -423,7 +432,7 @@ export async function runGoal(input: RunGoalInput, deps: RunGoalDeps): Promise<G
         return makeResult("done", turnState.stop.summary);
       }
 
-      if (now() >= deadline) {
+      if (timedOut || now() >= deadline) {
         return makeResult("timeout", `Goal timed out after ${maxSeconds}s`);
       }
 
