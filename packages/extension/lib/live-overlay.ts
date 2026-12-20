@@ -50,8 +50,11 @@ export interface LiveOverlay {
 }
 
 const SVG_NS = "http://www.w3.org/2000/svg";
-const DEFAULT_ANIMATION_MS = 280;
+const DEFAULT_ANIMATION_MS = 340;
 const CURSOR_OPACITY_MS = 140;
+const CURSOR_TRAIL_MS = 300;
+const CURSOR_FRAME_FALLBACK_MS = 32;
+const CURSOR_STORAGE_KEY = "__tabpilot_cursor_pos";
 const HIGHLIGHT_PAD = 4;
 
 const NORMAL_PILL_BORDER = "rgba(165, 180, 252, 0.40)";
@@ -176,6 +179,7 @@ const OVERLAY_STYLES = `
   [data-tabpilot-role="pill"],
   [data-tabpilot-role="status-dot"],
   [data-tabpilot-role="cursor"],
+  [data-tabpilot-role="cursor-trail"],
   [data-tabpilot-role="ripple"] {
     animation: none !important;
     transition: none !important;
@@ -273,6 +277,8 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
   let connectionState: ConnectionState | null = options.connectionState ?? null;
   let destroyed = false;
   let cursorPositioned = false;
+  let cursorX: number | null = null;
+  let cursorY: number | null = null;
   let pillMode: "standby" | "active" = "standby";
   let customStandbyText: string | null = null;
   let lastActiveText = "";
@@ -283,6 +289,38 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
   let pendingHandoffResolve: (() => void) | null = null;
   let pendingResumeCleanup: (() => void) | null = null;
   let rippleTimer: ReturnType<typeof setTimeout> | null = null;
+  let trailTimer: ReturnType<typeof setTimeout> | null = null;
+  const cursorTransition =
+    animationMs > 0
+      ? `transform ${animationMs}ms cubic-bezier(0.22, 1, 0.36, 1), opacity ${Math.min(animationMs, CURSOR_OPACITY_MS)}ms ease`
+      : "transform 0ms cubic-bezier(0.22, 1, 0.36, 1), opacity 0ms ease";
+
+  const readStoredCursorPos = (): { x: number; y: number } | null => {
+    try {
+      const raw = doc.defaultView?.sessionStorage?.getItem(CURSOR_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { x?: unknown; y?: unknown };
+      if (typeof parsed.x !== "number" || typeof parsed.y !== "number" || !Number.isFinite(parsed.x) || !Number.isFinite(parsed.y)) {
+        return null;
+      }
+      const vw = doc.defaultView?.innerWidth || 1280;
+      const vh = doc.defaultView?.innerHeight || 720;
+      return {
+        x: Math.max(0, Math.min(vw, Math.round(parsed.x))),
+        y: Math.max(0, Math.min(vh, Math.round(parsed.y))),
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  const writeStoredCursorPos = (x: number, y: number): void => {
+    try {
+      doc.defaultView?.sessionStorage?.setItem(CURSOR_STORAGE_KEY, JSON.stringify({ x, y }));
+    } catch {
+      // Ignore storage restrictions on opaque/sandboxed frames.
+    }
+  };
 
   const createUiElement = <K extends keyof HTMLElementTagNameMap>(tag: K): HTMLElementTagNameMap[K] => {
     const el = doc.createElement(tag);
@@ -367,6 +405,28 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
         : "none",
   });
 
+  // Smooth fading motion trail between previous and next cursor positions
+  const cursorTrail = createUiElement("div");
+  cursorTrail.setAttribute("data-tabpilot-role", "cursor-trail");
+  cursorTrail.setAttribute("aria-hidden", "true");
+  Object.assign(cursorTrail.style, {
+    position: "fixed",
+    top: "0",
+    left: "0",
+    width: "0px",
+    height: "3px",
+    borderRadius: "9999px",
+    background: "linear-gradient(90deg, rgba(56, 189, 248, 0), rgba(99, 102, 241, 0.55), rgba(56, 189, 248, 0.9))",
+    boxShadow: "0 0 10px rgba(56, 189, 248, 0.45)",
+    transformOrigin: "0 50%",
+    display: "none",
+    visibility: "hidden",
+    opacity: "0",
+    willChange: "opacity",
+    pointerEvents: "none",
+    zIndex: "2147483645",
+  });
+
   // Smooth animated SVG agent cursor (kept mounted with display: block so CSS always interpolates transforms)
   const cursor = createUiElement("div");
   cursor.setAttribute("data-tabpilot-role", "cursor");
@@ -381,10 +441,7 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
     pointerEvents: "none",
     zIndex: "2147483646",
     transform: "translate3d(0px, 0px, 0)",
-    transition:
-      animationMs > 0
-        ? `transform ${animationMs}ms cubic-bezier(0.22, 1, 0.36, 1), opacity ${Math.min(animationMs, CURSOR_OPACITY_MS)}ms ease`
-        : "transform 0ms cubic-bezier(0.22, 1, 0.36, 1), opacity 0ms ease",
+    transition: cursorTransition,
     filter: "drop-shadow(0 0 6px rgba(56, 189, 248, 0.72)) drop-shadow(0 3px 8px rgba(99, 102, 241, 0.55))",
   });
   cursor.appendChild(buildCursorSvg(doc));
@@ -597,6 +654,68 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
     ripple.style.display = "none";
   };
 
+  const clearTrailTimer = () => {
+    if (trailTimer !== null) {
+      clearTimeout(trailTimer);
+      timers.delete(trailTimer);
+      trailTimer = null;
+    }
+  };
+
+  const hideTrail = () => {
+    clearTrailTimer();
+    cursorTrail.style.opacity = "0";
+    cursorTrail.style.visibility = "hidden";
+    cursorTrail.style.display = "none";
+  };
+
+  const showTrail = (fromX: number, fromY: number, toX: number, toY: number) => {
+    if (animationMs === 0) return;
+    const dx = toX - fromX;
+    const dy = toY - fromY;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 12) return;
+    clearTrailTimer();
+    const angle = Math.atan2(dy, dx);
+    const duration = Math.min(animationMs, CURSOR_TRAIL_MS);
+    cursorTrail.style.transition = "none";
+    cursorTrail.style.display = "block";
+    cursorTrail.style.visibility = "visible";
+    cursorTrail.style.opacity = "0.9";
+    cursorTrail.style.width = `${Math.round(dist)}px`;
+    cursorTrail.style.transform = `translate3d(${fromX}px, ${fromY}px, 0) rotate(${angle}rad)`;
+    void cursorTrail.offsetWidth;
+    cursorTrail.style.transition = `opacity ${duration}ms ease-out`;
+    cursorTrail.style.opacity = "0";
+    const id = setTimeout(() => {
+      timers.delete(id);
+      if (trailTimer === id) trailTimer = null;
+      cursorTrail.style.visibility = "hidden";
+      cursorTrail.style.display = "none";
+    }, duration);
+    trailTimer = id;
+    timers.add(id);
+  };
+
+  const yieldFrame = (): Promise<void> => {
+    if (destroyed || animationMs === 0) return Promise.resolve();
+    const raf = doc.defaultView?.requestAnimationFrame;
+    if (typeof raf !== "function") return Promise.resolve();
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(fallbackId);
+        timers.delete(fallbackId);
+        resolve();
+      };
+      const fallbackId = setTimeout(done, CURSOR_FRAME_FALLBACK_MS);
+      timers.add(fallbackId);
+      raf(done);
+    });
+  };
+
   const hideCursor = () => {
     cursor.style.opacity = "0";
     cursor.style.visibility = "hidden";
@@ -613,6 +732,7 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
     pillVisibleBeforeHandoff = false;
     cleanupHandoffListener();
     hideCursor();
+    hideTrail();
     hideRipple();
     ring.style.display = "none";
     handoffReason.textContent = "";
@@ -824,6 +944,7 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
   root.appendChild(aura);
   root.appendChild(ring);
   root.appendChild(ripple);
+  root.appendChild(cursorTrail);
   root.appendChild(cursor);
   root.appendChild(pill);
 
@@ -873,15 +994,26 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
     aura.style.display = "block";
   };
 
+  const seedCursorPosition = () => {
+    if (cursorPositioned) return;
+    const stored = readStoredCursorPos();
+    const vw = doc.defaultView?.innerWidth || 1280;
+    const vh = doc.defaultView?.innerHeight || 720;
+    const x = stored ? stored.x : Math.round(vw * 0.5);
+    const y = stored ? stored.y : Math.round(vh * 0.5);
+    cursor.style.transition = "none";
+    cursor.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+    cursorX = x;
+    cursorY = y;
+    cursorPositioned = true;
+    revealCursor();
+    // Commit start position before restoring CSS transition so the very first move glides smoothly.
+    void cursor.offsetWidth;
+    cursor.style.transition = cursorTransition;
+  };
+
   const showPersistentCursor = () => {
-    if (!cursorPositioned) {
-      const vw = doc.defaultView?.innerWidth || 1280;
-      const vh = doc.defaultView?.innerHeight || 720;
-      const x = Math.round(vw * 0.5);
-      const y = Math.round(vh * 0.5);
-      cursor.style.transform = `translate3d(${x}px, ${y}px, 0)`;
-      cursorPositioned = true;
-    }
+    seedCursorPosition();
     revealCursor();
   };
 
@@ -1001,6 +1133,7 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
         restoreHandoffTitle();
       }
       customStandbyText = text ?? null;
+      hideTrail();
       hideRipple();
       ring.style.display = "none";
       showPersistentCursor();
@@ -1025,12 +1158,25 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
     moveTo(el: Element): Promise<void> {
       if (destroyed) return Promise.resolve();
       ensureMounted();
+      const wasHidden = cursor.style.visibility === "hidden" || cursor.style.opacity === "0";
+      if (!cursorPositioned) {
+        seedCursorPosition();
+      } else if (wasHidden) {
+        revealCursor();
+        void cursor.offsetWidth;
+      }
+      const prevX = cursorX;
+      const prevY = cursorY;
       const { x, y } = elementCenter(el);
-      cursorPositioned = true;
-      revealCursor();
+      if (prevX !== null && prevY !== null) {
+        showTrail(prevX, prevY, x, y);
+      }
+      cursorX = x;
+      cursorY = y;
       cursor.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+      writeStoredCursorPos(x, y);
       setAuraMode("active");
-      return Promise.resolve();
+      return yieldFrame();
     },
 
     pulseClick(el: Element): Promise<void> {
@@ -1156,6 +1302,7 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
       for (const id of timers) clearTimeout(id);
       timers.clear();
       rippleTimer = null;
+      trailTimer = null;
       pauseBtn.removeEventListener("click", onPauseClick);
       releaseBtn.removeEventListener("click", onReleaseClick);
       connectionBtn.removeEventListener("click", onConnectionClick);

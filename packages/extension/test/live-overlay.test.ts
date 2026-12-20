@@ -657,12 +657,17 @@ describe("createLiveOverlay", () => {
     actor.destroy();
   });
 
-  it("uses smooth GPU CSS transition on cursor, keeps it mounted via opacity/visibility, and makes moveTo/pulseClick non-blocking", async () => {
+  it("uses smooth GPU CSS transition, cursor label, motion trail, sessionStorage continuity, and 1-frame paint commit without blocking 340ms", async () => {
     vi.useFakeTimers();
     try {
       const { doc, btn } = makeDoc();
+      // Pre-seed cross-page cursor position in sessionStorage
+      doc.defaultView?.sessionStorage?.setItem("__tabpilot_cursor_pos", JSON.stringify({ x: 40, y: 60 }));
+
       const overlay = createLiveOverlay(doc);
       const cursor = doc.querySelector('[data-tabpilot-role="cursor"]') as HTMLElement;
+      const cursorLabel = doc.querySelector('[data-tabpilot-role="cursor-label"]') as HTMLElement;
+      const trail = doc.querySelector('[data-tabpilot-role="cursor-trail"]') as HTMLElement;
       const ripple = doc.querySelector('[data-tabpilot-role="ripple"]') as HTMLElement;
 
       // Mounted from creation and hidden via opacity/visibility rather than display: none
@@ -670,32 +675,39 @@ describe("createLiveOverlay", () => {
       expect(cursor.style.visibility).toBe("hidden");
       expect(cursor.style.opacity).toBe("0");
       expect(cursor.style.willChange).toBe("transform, opacity");
-      expect(cursor.style.transition).toContain("transform 280ms cubic-bezier(0.22, 1, 0.36, 1)");
+      expect(cursor.style.transition).toContain("transform 340ms cubic-bezier(0.22, 1, 0.36, 1)");
       expect(cursor.style.transition).toMatch(/opacity 140ms(?: ease)?/);
+      expect(cursorLabel.textContent).toBe("TabPilot");
 
-      const baselineTimers = vi.getTimerCount();
-
-      // moveTo resolves immediately (0ms blocking wait) without scheduling any timer
+      // moveTo yields at most 1 animation frame (~16ms), NOT the full 340ms glide, and draws a motion trail
       let moveResolved = false;
       const movePromise = overlay.moveTo(btn).then(() => {
         moveResolved = true;
       });
+      await vi.advanceTimersByTimeAsync(35);
       await movePromise;
       expect(moveResolved).toBe(true);
-      expect(vi.getTimerCount()).toBe(baselineTimers);
       expect(cursor.style.display).toBe("block");
       expect(cursor.style.visibility).toBe("visible");
       expect(cursor.style.opacity).toBe("1");
       expect(cursor.style.transform).toContain("160px");
       expect(cursor.style.transform).toContain("220px");
+      expect(trail.style.display).toBe("block");
+      expect(trail.style.transform).toContain("40px");
+      expect(trail.style.transform).toContain("60px");
+      expect(doc.defaultView?.sessionStorage?.getItem("__tabpilot_cursor_pos")).toBe(
+        JSON.stringify({ x: 160, y: 220 }),
+      );
 
-      // hide keeps display: block so the next moveTo smoothly interpolates from the previous position
+      // hide keeps display: block and hides trail so the next moveTo smoothly interpolates
       overlay.hide();
       expect(cursor.style.display).toBe("block");
       expect(cursor.style.visibility).toBe("hidden");
       expect(cursor.style.opacity).toBe("0");
+      expect(trail.style.display).toBe("none");
 
       // pulseClick resolves immediately without blocking on ripple animation timer
+      const timersBeforePulse = vi.getTimerCount();
       let pulseResolved = false;
       const pulsePromise = overlay.pulseClick(btn).then(() => {
         pulseResolved = true;
@@ -703,20 +715,21 @@ describe("createLiveOverlay", () => {
       await pulsePromise;
       expect(pulseResolved).toBe(true);
       expect(ripple.style.display).toBe("block");
-      expect(vi.getTimerCount()).toBe(baselineTimers + 1);
+      expect(vi.getTimerCount()).toBe(timersBeforePulse + 1);
 
       // Rapid consecutive pulseClick replaces the previous ripple timer cleanly
       await overlay.pulseClick(btn);
-      expect(vi.getTimerCount()).toBe(baselineTimers + 1);
+      expect(vi.getTimerCount()).toBe(timersBeforePulse + 1);
 
-      // destroy cancels pending ripple timers cleanly
+      // destroy cancels pending ripple & trail timers cleanly
       overlay.destroy();
-      expect(vi.getTimerCount()).toBe(baselineTimers);
+      expect(vi.getTimerCount()).toBe(timersBeforePulse);
 
-      // When animationMs === 0, cursor transition uses 0ms
+      // When animationMs === 0, cursor transition uses 0ms and moveTo resolves without waiting
       const instantOverlay = createLiveOverlay(doc, { animationMs: 0 });
       const instantCursor = doc.querySelector('[data-tabpilot-role="cursor"]') as HTMLElement;
       expect(instantCursor.style.transition).toContain("0ms");
+      await instantOverlay.moveTo(btn);
       instantOverlay.destroy();
     } finally {
       vi.useRealTimers();
