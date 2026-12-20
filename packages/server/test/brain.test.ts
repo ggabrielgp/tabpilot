@@ -392,7 +392,7 @@ describe("resolveBrainProviderForGoal dynamic fast-model selection", () => {
     });
   });
 
-  it("discovers fastest agy-cli model from catalog with medium effort default and preserves inherited model as fallbackConfig", async () => {
+  it("discovers fastest agy-cli model from catalog with low effort default and preserves inherited model as fallbackConfig", async () => {
     const resolved = await resolveBrainProviderForGoal({
       env: {
         PI_PROVIDER: "antigravity",
@@ -411,7 +411,7 @@ describe("resolveBrainProviderForGoal dynamic fast-model selection", () => {
       provider: "agy-cli",
       model: "gemini-helium",
       cliModel: "gemini-helium",
-      effort: "medium",
+      effort: "low",
       fallbackConfig: {
         provider: "agy-cli",
         model: "gemini-4-neon",
@@ -421,7 +421,7 @@ describe("resolveBrainProviderForGoal dynamic fast-model selection", () => {
     });
   });
 
-  it("selects haiku alias with medium effort default for claude-cli and preserves inherited model as fallbackConfig", async () => {
+  it("selects haiku alias with low effort default for claude-cli and preserves inherited model as fallbackConfig", async () => {
     const resolved = await resolveBrainProviderForGoal({
       env: {
         PI_PROVIDER: "claude-bridge",
@@ -431,6 +431,53 @@ describe("resolveBrainProviderForGoal dynamic fast-model selection", () => {
       hasBinary: (bin) => bin === "claude",
     });
     expect(resolved).toMatchObject({
+      provider: "claude-cli",
+      model: "haiku",
+      cliModel: "haiku",
+      effort: "low",
+      fallbackConfig: {
+        provider: "claude-cli",
+        model: "claude-opus-4-6",
+        cliModel: "claude-opus-4-6",
+        effort: "high",
+      },
+    });
+  });
+
+  it("allows explicit effort to override the default low effort during fast-model auto-selection", async () => {
+    const agyResolved = await resolveBrainProviderForGoal({
+      effort: "high",
+      env: {
+        PI_PROVIDER: "antigravity",
+        PI_MODEL: "antigravity/gemini-4-neon",
+        PI_REASONING_LEVEL: "medium",
+      },
+      hasBinary: (bin) => bin === "agy",
+      listAgyModels: async () => "gemini-helium-medium  Gemini Helium\n",
+    });
+    expect(agyResolved).toMatchObject({
+      provider: "agy-cli",
+      model: "gemini-helium",
+      cliModel: "gemini-helium",
+      effort: "high",
+      fallbackConfig: {
+        provider: "agy-cli",
+        model: "gemini-4-neon",
+        cliModel: "gemini-4-neon",
+        effort: "medium",
+      },
+    });
+
+    const claudeResolved = await resolveBrainProviderForGoal({
+      effort: "medium",
+      env: {
+        PI_PROVIDER: "claude-bridge",
+        PI_MODEL: "claude-opus-4-6",
+        PI_REASONING_LEVEL: "high",
+      },
+      hasBinary: (bin) => bin === "claude",
+    });
+    expect(claudeResolved).toMatchObject({
       provider: "claude-cli",
       model: "haiku",
       cliModel: "haiku",

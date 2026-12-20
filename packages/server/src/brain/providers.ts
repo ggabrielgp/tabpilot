@@ -299,7 +299,7 @@ function isSameCliTarget(a: BrainProviderConfig, b: BrainProviderConfig): boolea
  *    `fallbackConfig` so a bad slug recovers cleanly on turn 1.
  * 2. When no explicit model is set, dynamically selects the fastest available model
  *    (`agy models` catalog discovery for `agy-cli`, stable `haiku` alias for `claude-cli`),
- *    defaulting effort to `"medium"` and preserving the inherited model as `fallbackConfig`.
+ *    defaulting effort to `"low"` and preserving the inherited model as `fallbackConfig`.
  * 3. `codex-cli`, `mcp-sampling`, and API providers keep `baseConfig`.
  */
 export async function resolveBrainProviderForGoal(
@@ -321,7 +321,11 @@ export async function resolveBrainProviderForGoal(
   }
 
   const baseConfig = resolveBrainProvider(options);
-  const fastEffort = normalizeCliEffort(options?.effort) ?? "medium";
+  const fastEffort = normalizeCliEffort(options?.effort) ?? "low";
+  const inheritedConfig =
+    options?.effort !== undefined
+      ? resolveBrainProvider({ ...options, model: undefined, effort: undefined })
+      : baseConfig;
 
   if (baseConfig.provider === "agy-cli") {
     let catalog = "";
@@ -344,8 +348,8 @@ export async function resolveBrainProviderForGoal(
       cliModel: fastSlug,
       effort: fastEffort,
     };
-    if (!isSameCliTarget(fastConfig, baseConfig) || fastConfig.effort !== baseConfig.effort) {
-      return { ...fastConfig, fallbackConfig: baseConfig };
+    if (!isSameCliTarget(fastConfig, inheritedConfig) || fastConfig.effort !== inheritedConfig.effort) {
+      return { ...fastConfig, fallbackConfig: inheritedConfig };
     }
     return fastConfig;
   }
@@ -357,8 +361,8 @@ export async function resolveBrainProviderForGoal(
       cliModel: "haiku",
       effort: fastEffort,
     };
-    if (!isSameCliTarget(fastConfig, baseConfig) || fastConfig.effort !== baseConfig.effort) {
-      return { ...fastConfig, fallbackConfig: baseConfig };
+    if (!isSameCliTarget(fastConfig, inheritedConfig) || fastConfig.effort !== inheritedConfig.effort) {
+      return { ...fastConfig, fallbackConfig: inheritedConfig };
     }
     return fastConfig;
   }

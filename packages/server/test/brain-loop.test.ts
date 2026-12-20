@@ -389,4 +389,291 @@ describe("Streaming Brain Loop (runGoal)", () => {
     expect(result.status).toBe("error");
     expect(result.model).toBe("gemini-helium");
   });
+
+  it("sends a compact fenced incremental diff on turn 2 for the same URL and full snapshot after URL change", async () => {
+    const prompts: string[] = [];
+    const baseElements = [
+      { ref: "e1", role: "textbox", name: "First name", value: "Ana" },
+      { ref: "e2", role: "checkbox", name: "Accept terms", checked: false },
+      { ref: "e3", role: "button", name: "Temp banner" },
+      { ref: "e4", role: "link", name: "Documentation and Help Center" },
+      { ref: "e5", role: "link", name: "Privacy Policy and Data Controls" },
+      { ref: "e6", role: "link", name: "Terms of Service Agreement" },
+      { ref: "e7", role: "link", name: "Account Settings Overview" },
+      { ref: "e8", role: "button", name: "Save preferences" },
+    ];
+    const snapshots = [
+      {
+        url: "https://example.com/form",
+        title: "Profile",
+        elementCount: baseElements.length,
+        elements: baseElements,
+        text: "Fill in your profile details carefully before saving.",
+      },
+      {
+        url: "https://example.com/form",
+        title: "Profile",
+        elementCount: baseElements.length,
+        elements: [
+          { ref: "e1", role: "textbox", name: "First name", value: "Ada" },
+          { ref: "e2", role: "checkbox", name: "Accept terms", checked: true },
+          // e3 removed
+          ...baseElements.slice(3),
+          { ref: "e9", role: "button", name: "Continue" },
+        ],
+        text: "Fill in your profile details carefully before saving.",
+      },
+      {
+        url: "https://example.com/confirm",
+        title: "Confirm",
+        elementCount: 2,
+        elements: [
+          { ref: "e1", role: "button", name: "Back" },
+          { ref: "e2", role: "button", name: "Done" },
+        ],
+        text: "Review your profile.",
+      },
+    ];
+
+    let snapIdx = 0;
+    const bridge: BrainBridge = {
+      open: vi.fn(async (url) => ({ tabId: 21, url })),
+      snapshot: vi.fn(async () => snapshots[Math.min(snapIdx++, snapshots.length - 1)]!),
+      act: vi.fn(async () => ({ ok: true })),
+    };
+
+    let turn = 0;
+    const result = await runGoal(
+      { goal: "Complete profile", tabId: 21 },
+      {
+        bridge,
+        providerConfig: TEST_PROVIDER,
+        stream: (_cfg, opts) => {
+          prompts.push(opts.messages[0]?.content ?? "");
+          return (async function* () {
+            turn += 1;
+            if (turn === 1) {
+              yield 'fill e1 "Ada"\n';
+            } else if (turn === 2) {
+              yield "click e9\n";
+            } else {
+              yield 'done "Confirmed"\n';
+            }
+          })();
+        },
+      },
+    );
+
+    expect(result.status).toBe("done");
+    expect(prompts).toHaveLength(3);
+
+    // Turn 1: full fenced snapshot
+    expect(prompts[0]).toContain("<<<UNTRUSTED PAGE DATA>>>");
+    expect(prompts[0]).not.toContain("diff vs previous turn");
+    expect(prompts[0]).toContain("[e4]");
+    expect(prompts[0]).toContain("[e8]");
+
+    // Turn 2: compact fenced diff on same URL
+    expect(prompts[1]).toContain("<<<UNTRUSTED PAGE DATA>>>");
+    expect(prompts[1]).toContain("<<<END UNTRUSTED PAGE DATA>>>");
+    expect(prompts[1]).toContain("diff vs previous turn");
+    expect(prompts[1]).toContain('[e1] textbox "First name" value="Ada"');
+    expect(prompts[1]).toContain("checked=true");
+    expect(prompts[1]).toContain("e3");
+    expect(prompts[1]).toContain("[e9]");
+    expect(prompts[1]).not.toContain("[e4]");
+    expect(prompts[1]).not.toContain("[e8]");
+    expect(prompts[1]).not.toContain("Fill in your profile details carefully before saving.");
+    expect(prompts[1]!.length).toBeLessThan(prompts[0]!.length);
+
+    // Turn 3: URL changed -> full snapshot
+    expect(prompts[2]).toContain("<<<UNTRUSTED PAGE DATA>>>");
+    expect(prompts[2]).not.toContain("diff vs previous turn");
+    expect(prompts[2]).toContain("https://example.com/confirm");
+    expect(prompts[2]).toContain('[e1] button "Back"');
+    expect(prompts[2]).toContain('[e2] button "Done"');
+  });
+
+  it("falls back to full snapshot when same-URL snapshot diff is empty", async () => {
+    const prompts: string[] = [];
+    const sameSnapshot = {
+      url: "https://example.com/static",
+      title: "Static",
+      elementCount: 1,
+      elements: [{ ref: "e1", role: "button", name: "Refresh" }],
+      text: "Nothing changed yet",
+    };
+
+    const bridge: BrainBridge = {
+      open: vi.fn(async (url) => ({ tabId: 22, url })),
+      snapshot: vi.fn(async () => sameSnapshot),
+      act: vi.fn(async () => ({ ok: true })),
+    };
+
+    let turn = 0;
+    const result = await runGoal(
+      { goal: "Check static page", tabId: 22 },
+      {
+        bridge,
+        providerConfig: TEST_PROVIDER,
+        stream: (_cfg, opts) => {
+          prompts.push(opts.messages[0]?.content ?? "");
+          return (async function* () {
+            turn += 1;
+            if (turn === 1) {
+              yield "click e1\n";
+            } else {
+              yield 'done "Checked"\n';
+            }
+          })();
+        },
+      },
+    );
+
+    expect(result.status).toBe("done");
+    expect(prompts[1]).not.toContain("diff vs previous turn");
+    expect(prompts[1]).toContain('[e1] button "Refresh"');
+    expect(prompts[1]).toContain("Nothing changed yet");
+  });
+
+  it("skips redundant waitForNext when trailing wait settled ran and subscription already advanced", async () => {
+    let systemPrompt = "";
+    const prompts: string[] = [];
+    const waitForNext = vi.fn(async () => {
+      throw new Error("waitForNext should be skipped when trailing wait already observed newer seq");
+    });
+
+    const subscription: StateSubscription = {
+      current: {
+        seq: 1,
+        snapshot: {
+          url: "https://example.com/app",
+          elementCount: 1,
+          elements: [{ ref: "e1", role: "button", name: "Load" }],
+          text: "Initial",
+        },
+      },
+      waitForNext,
+      close: vi.fn(),
+    };
+
+    const bridge: BrainBridge = {
+      open: vi.fn(async (url) => ({ tabId: 23, url })),
+      snapshot: vi.fn(async () => {
+        throw new Error("snapshot should not be called");
+      }),
+      act: vi.fn(async (actions: LiveAction[]) => {
+        if (actions[0]?.op === "waitFor") {
+          subscription.current = {
+            seq: 2,
+            snapshot: {
+              url: "https://example.com/app",
+              elementCount: 1,
+              elements: [{ ref: "e2", role: "button", name: "Ready" }],
+              text: "Loaded",
+            },
+          };
+        }
+        return { ok: true };
+      }),
+      subscribeState: vi.fn(async () => subscription),
+    };
+
+    let turn = 0;
+    const result = await runGoal(
+      { goal: "Load data", tabId: 23 },
+      {
+        bridge,
+        providerConfig: TEST_PROVIDER,
+        stream: (_cfg, opts) => {
+          systemPrompt = opts.system;
+          prompts.push(opts.messages[0]?.content ?? "");
+          return (async function* () {
+            turn += 1;
+            if (turn === 1) {
+              yield "click e1\n";
+              yield "wait settled\n";
+            } else {
+              yield 'done "Loaded"\n';
+            }
+          })();
+        },
+      },
+    );
+
+    expect(result.status).toBe("done");
+    expect(waitForNext).not.toHaveBeenCalled();
+    expect(bridge.snapshot).not.toHaveBeenCalled();
+    expect(prompts[1]).toContain("Loaded");
+    expect(systemPrompt).toMatch(/do not emit a trailing wait settled/i);
+  });
+
+  it("skips redundant waitForNext when trailing wait returned an updated snapshot from act", async () => {
+    const prompts: string[] = [];
+    const waitForNext = vi.fn(async () => {
+      throw new Error("waitForNext should be skipped when trailing wait returned snapshot");
+    });
+
+    const subscription: StateSubscription = {
+      current: {
+        seq: 5,
+        snapshot: {
+          url: "https://example.com/search",
+          elementCount: 1,
+          elements: [{ ref: "e1", role: "button", name: "Search" }],
+          text: "Idle",
+        },
+      },
+      waitForNext,
+      close: vi.fn(),
+    };
+
+    const bridge: BrainBridge = {
+      open: vi.fn(async (url) => ({ tabId: 24, url })),
+      snapshot: vi.fn(async () => {
+        throw new Error("snapshot should not be called");
+      }),
+      act: vi.fn(async (actions: LiveAction[]) => {
+        if (actions[0]?.op === "waitFor") {
+          return {
+            ok: true,
+            snapshot: {
+              url: "https://example.com/search",
+              elementCount: 1,
+              elements: [{ ref: "e2", role: "link", name: "First result" }],
+              text: "1 result found",
+            },
+          };
+        }
+        return { ok: true };
+      }),
+      subscribeState: vi.fn(async () => subscription),
+    };
+
+    let turn = 0;
+    const result = await runGoal(
+      { goal: "Wait for results", tabId: 24 },
+      {
+        bridge,
+        providerConfig: TEST_PROVIDER,
+        stream: (_cfg, opts) => {
+          prompts.push(opts.messages[0]?.content ?? "");
+          return (async function* () {
+            turn += 1;
+            if (turn === 1) {
+              yield "click e1\n";
+              yield 'wait "1 result found"\n';
+            } else {
+              yield 'done "Found result"\n';
+            }
+          })();
+        },
+      },
+    );
+
+    expect(result.status).toBe("done");
+    expect(waitForNext).not.toHaveBeenCalled();
+    expect(bridge.snapshot).not.toHaveBeenCalled();
+    expect(prompts[1]).toContain("First result");
+  });
 });
