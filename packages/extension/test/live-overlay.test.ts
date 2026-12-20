@@ -148,7 +148,9 @@ describe("createLiveOverlay", () => {
     expect(ring.style.display).toBe("none");
 
     overlay.hide();
-    expect(cursor.style.display).toBe("none");
+    expect(cursor.style.display).toBe("block");
+    expect(cursor.style.visibility).toBe("hidden");
+    expect(cursor.style.opacity).toBe("0");
 
     overlay.destroy();
   });
@@ -260,9 +262,11 @@ describe("createLiveOverlay", () => {
     expect(pauseBtn.style.display).toBe("none");
     expect(cursor.style.display).not.toBe("none");
 
-    // hide() removes cursor, aura, and pill when visual overlay is turned off or paused
+    // hide() hides cursor via visibility/opacity without unmounting display, plus aura and pill
     overlay.hide();
-    expect(cursor.style.display).toBe("none");
+    expect(cursor.style.display).toBe("block");
+    expect(cursor.style.visibility).toBe("hidden");
+    expect(cursor.style.opacity).toBe("0");
 
     overlay.destroy();
   });
@@ -651,5 +655,71 @@ describe("createLiveOverlay", () => {
     expect(onToggleConnection).toHaveBeenLastCalledWith("disconnect");
 
     actor.destroy();
+  });
+
+  it("uses smooth GPU CSS transition on cursor, keeps it mounted via opacity/visibility, and makes moveTo/pulseClick non-blocking", async () => {
+    vi.useFakeTimers();
+    try {
+      const { doc, btn } = makeDoc();
+      const overlay = createLiveOverlay(doc);
+      const cursor = doc.querySelector('[data-tabpilot-role="cursor"]') as HTMLElement;
+      const ripple = doc.querySelector('[data-tabpilot-role="ripple"]') as HTMLElement;
+
+      // Mounted from creation and hidden via opacity/visibility rather than display: none
+      expect(cursor.style.display).toBe("block");
+      expect(cursor.style.visibility).toBe("hidden");
+      expect(cursor.style.opacity).toBe("0");
+      expect(cursor.style.willChange).toBe("transform, opacity");
+      expect(cursor.style.transition).toContain("transform 280ms cubic-bezier(0.22, 1, 0.36, 1)");
+      expect(cursor.style.transition).toMatch(/opacity 140ms(?: ease)?/);
+
+      const baselineTimers = vi.getTimerCount();
+
+      // moveTo resolves immediately (0ms blocking wait) without scheduling any timer
+      let moveResolved = false;
+      const movePromise = overlay.moveTo(btn).then(() => {
+        moveResolved = true;
+      });
+      await movePromise;
+      expect(moveResolved).toBe(true);
+      expect(vi.getTimerCount()).toBe(baselineTimers);
+      expect(cursor.style.display).toBe("block");
+      expect(cursor.style.visibility).toBe("visible");
+      expect(cursor.style.opacity).toBe("1");
+      expect(cursor.style.transform).toContain("160px");
+      expect(cursor.style.transform).toContain("220px");
+
+      // hide keeps display: block so the next moveTo smoothly interpolates from the previous position
+      overlay.hide();
+      expect(cursor.style.display).toBe("block");
+      expect(cursor.style.visibility).toBe("hidden");
+      expect(cursor.style.opacity).toBe("0");
+
+      // pulseClick resolves immediately without blocking on ripple animation timer
+      let pulseResolved = false;
+      const pulsePromise = overlay.pulseClick(btn).then(() => {
+        pulseResolved = true;
+      });
+      await pulsePromise;
+      expect(pulseResolved).toBe(true);
+      expect(ripple.style.display).toBe("block");
+      expect(vi.getTimerCount()).toBe(baselineTimers + 1);
+
+      // Rapid consecutive pulseClick replaces the previous ripple timer cleanly
+      await overlay.pulseClick(btn);
+      expect(vi.getTimerCount()).toBe(baselineTimers + 1);
+
+      // destroy cancels pending ripple timers cleanly
+      overlay.destroy();
+      expect(vi.getTimerCount()).toBe(baselineTimers);
+
+      // When animationMs === 0, cursor transition uses 0ms
+      const instantOverlay = createLiveOverlay(doc, { animationMs: 0 });
+      const instantCursor = doc.querySelector('[data-tabpilot-role="cursor"]') as HTMLElement;
+      expect(instantCursor.style.transition).toContain("0ms");
+      instantOverlay.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

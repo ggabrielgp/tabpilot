@@ -686,3 +686,76 @@ describe("compact snapshot (S7)", () => {
     expect(ratio).toBeLessThan(0.65);
   });
 });
+
+describe("clickable ecommerce card naming", () => {
+  it("combines meaningful img[alt] with bare price on role=button product cards", () => {
+    const dom = new JSDOM(
+      `<!doctype html><body>
+        <div role="button" id="card-1">
+          <img alt="Organizador de cubiertos bambú" src="/img1.jpg" />
+          <span>$5.790</span>
+        </div>
+        <div role="button" id="card-2">
+          <img alt="logo" src="/logo.png" />
+          <img alt="icon" src="/badge.png" />
+          <img alt="Set de frascos vidrio" src="/img2.jpg" />
+          <span>12.990 CLP</span>
+        </div>
+        <div role="button" id="card-3">
+          <img alt="icon" src="/only-icon.png" />
+          <span>$1.990</span>
+        </div>
+      </body>`,
+      { url: "https://www.casaideas.cl/" },
+    );
+    const snap = takeSnapshot(dom.window.document, createRefRegistry());
+    expect(snap.elements.map((e) => e.name)).toEqual([
+      "Organizador de cubiertos bambú — $5.790",
+      "Set de frascos vidrio — 12.990 CLP",
+      "$1.990",
+    ]);
+  });
+
+  it("uses img[alt], heading, or title fallback for empty-text and bare-price clickable elements while skipping hidden traps", () => {
+    const dom = new JSDOM(
+      `<!doctype html><body>
+        <a href="/p/1" id="empty-img"><img alt="Mesa de centro" src="/mesa.jpg" /></a>
+        <div role="button" id="heading-card" aria-label="$19.990">
+          <h3>Lámpara velador</h3>
+          <span>$19.990</span>
+        </div>
+        <div role="button" id="title-card" title="Taza cerámica">$3.490</div>
+        <a href="/p/hidden" id="hidden-alt">
+          <img alt="INJECTED HIDDEN ALT" style="display:none" src="/x.jpg" />
+          <img alt="Producto visible" src="/ok.jpg" />
+          <span>$4.500</span>
+        </a>
+        <button id="normal-btn">Add to cart</button>
+        <button id="labeled-price">Buy $5.790</button>
+      </body>`,
+      { url: "https://shop.example/" },
+    );
+    const snap = takeSnapshot(dom.window.document, createRefRegistry());
+    expect(snap.elements.map((e) => e.name)).toEqual([
+      "Mesa de centro",
+      "Lámpara velador — $19.990",
+      "Taza cerámica — $3.490",
+      "Producto visible — $4.500",
+      "Add to cart",
+      "Buy $5.790",
+    ]);
+  });
+
+  it("truncates enriched ecommerce card names at MAX_NAME_CHARS (200)", () => {
+    const longAlt = "A".repeat(220);
+    const dom = new JSDOM(
+      `<!doctype html><body>
+        <div role="button"><img alt="${longAlt}" src="/x.jpg" /><span>$9.990</span></div>
+      </body>`,
+      { url: "https://shop.example/" },
+    );
+    const snap = takeSnapshot(dom.window.document, createRefRegistry());
+    expect(snap.elements).toHaveLength(1);
+    expect(snap.elements[0]!.name!.length).toBe(200);
+  });
+});

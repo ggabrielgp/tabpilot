@@ -50,7 +50,8 @@ export interface LiveOverlay {
 }
 
 const SVG_NS = "http://www.w3.org/2000/svg";
-const DEFAULT_ANIMATION_MS = 220;
+const DEFAULT_ANIMATION_MS = 280;
+const CURSOR_OPACITY_MS = 140;
 const HIGHLIGHT_PAD = 4;
 
 const NORMAL_PILL_BORDER = "rgba(165, 180, 252, 0.40)";
@@ -173,7 +174,9 @@ const OVERLAY_STYLES = `
 @media (prefers-reduced-motion: reduce) {
   [data-tabpilot-role="aura"],
   [data-tabpilot-role="pill"],
-  [data-tabpilot-role="status-dot"] {
+  [data-tabpilot-role="status-dot"],
+  [data-tabpilot-role="cursor"],
+  [data-tabpilot-role="ripple"] {
     animation: none !important;
     transition: none !important;
     filter: none !important;
@@ -279,6 +282,7 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
   let savedTitle: string | null = null;
   let pendingHandoffResolve: (() => void) | null = null;
   let pendingResumeCleanup: (() => void) | null = null;
+  let rippleTimer: ReturnType<typeof setTimeout> | null = null;
 
   const createUiElement = <K extends keyof HTMLElementTagNameMap>(tag: K): HTMLElementTagNameMap[K] => {
     const el = doc.createElement(tag);
@@ -351,9 +355,11 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
     backgroundColor: "rgba(139, 92, 246, 0.24)",
     boxShadow: "0 0 14px rgba(56, 189, 248, 0.48)",
     display: "none",
+    visibility: "hidden",
     pointerEvents: "none",
     zIndex: "2147483646",
     opacity: "0",
+    willChange: "transform, opacity",
     transform: "translate3d(0px, 0px, 0) scale(0.4)",
     transition:
       animationMs > 0
@@ -361,18 +367,24 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
         : "none",
   });
 
-  // Smooth animated SVG agent cursor
+  // Smooth animated SVG agent cursor (kept mounted with display: block so CSS always interpolates transforms)
   const cursor = createUiElement("div");
   cursor.setAttribute("data-tabpilot-role", "cursor");
   Object.assign(cursor.style, {
     position: "fixed",
     top: "0",
     left: "0",
-    display: "none",
+    display: "block",
+    visibility: "hidden",
+    opacity: "0",
+    willChange: "transform, opacity",
     pointerEvents: "none",
     zIndex: "2147483646",
     transform: "translate3d(0px, 0px, 0)",
-    transition: animationMs > 0 ? `transform ${animationMs}ms cubic-bezier(0.22, 1, 0.36, 1)` : "none",
+    transition:
+      animationMs > 0
+        ? `transform ${animationMs}ms cubic-bezier(0.22, 1, 0.36, 1), opacity ${Math.min(animationMs, CURSOR_OPACITY_MS)}ms ease`
+        : "transform 0ms cubic-bezier(0.22, 1, 0.36, 1), opacity 0ms ease",
     filter: "drop-shadow(0 0 6px rgba(56, 189, 248, 0.72)) drop-shadow(0 3px 8px rgba(99, 102, 241, 0.55))",
   });
   cursor.appendChild(buildCursorSvg(doc));
@@ -547,12 +559,38 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
     flexShrink: "0",
     pointerEvents: "auto",
   });
+  const clearRippleTimer = () => {
+    if (rippleTimer !== null) {
+      clearTimeout(rippleTimer);
+      timers.delete(rippleTimer);
+      rippleTimer = null;
+    }
+  };
+
+  const hideRipple = () => {
+    clearRippleTimer();
+    ripple.style.opacity = "0";
+    ripple.style.visibility = "hidden";
+    ripple.style.display = "none";
+  };
+
+  const hideCursor = () => {
+    cursor.style.opacity = "0";
+    cursor.style.visibility = "hidden";
+  };
+
+  const revealCursor = () => {
+    cursor.style.display = "block";
+    cursor.style.visibility = "visible";
+    cursor.style.opacity = "1";
+  };
+
   const hideOverlayVisuals = () => {
     handoffActive = false;
     pillVisibleBeforeHandoff = false;
     cleanupHandoffListener();
-    cursor.style.display = "none";
-    ripple.style.display = "none";
+    hideCursor();
+    hideRipple();
     ring.style.display = "none";
     handoffReason.textContent = "";
     handoffReason.style.display = "none";
@@ -821,7 +859,7 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
       cursor.style.transform = `translate3d(${x}px, ${y}px, 0)`;
       cursorPositioned = true;
     }
-    cursor.style.display = "block";
+    revealCursor();
   };
 
   const applyPillNormalVisuals = (mode: "standby" | "active", label: string) => {
@@ -879,17 +917,6 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
       pill.removeAttribute("data-tabpilot-pill-mode");
       setAuraMode("hidden");
     }
-  };
-
-  const waitAnimation = (ms: number): Promise<void> => {
-    if (destroyed || ms <= 0) return Promise.resolve();
-    return new Promise((resolve) => {
-      const id = setTimeout(() => {
-        timers.delete(id);
-        resolve();
-      }, ms);
-      timers.add(id);
-    });
   };
 
   const cleanupHandoffListener = () => {
@@ -951,7 +978,7 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
         restoreHandoffTitle();
       }
       customStandbyText = text ?? null;
-      ripple.style.display = "none";
+      hideRipple();
       ring.style.display = "none";
       showPersistentCursor();
       applyPillNormalVisuals("standby", customStandbyText ?? strings.agentStandby);
@@ -977,31 +1004,41 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
       ensureMounted();
       const { x, y } = elementCenter(el);
       cursorPositioned = true;
-      cursor.style.display = "block";
+      revealCursor();
       cursor.style.transform = `translate3d(${x}px, ${y}px, 0)`;
       setAuraMode("active");
-      return waitAnimation(animationMs);
+      return Promise.resolve();
     },
 
     pulseClick(el: Element): Promise<void> {
       if (destroyed) return Promise.resolve();
       ensureMounted();
+      clearRippleTimer();
       const { x, y } = elementCenter(el);
-      ripple.style.display = "block";
-      ripple.style.opacity = "1";
-      ripple.style.transform = `translate3d(${x}px, ${y}px, 0) scale(0.4)`;
       if (animationMs === 0) {
         ripple.style.transform = `translate3d(${x}px, ${y}px, 0) scale(1.6)`;
-        ripple.style.opacity = "0";
-        ripple.style.display = "none";
+        hideRipple();
         return Promise.resolve();
       }
       const duration = Math.min(animationMs, 180);
+      ripple.style.transition = "none";
+      ripple.style.display = "block";
+      ripple.style.visibility = "visible";
+      ripple.style.opacity = "1";
+      ripple.style.transform = `translate3d(${x}px, ${y}px, 0) scale(0.4)`;
+      // Force layout commit so the browser animates smoothly from scale(0.4) to scale(1.6).
+      void ripple.offsetWidth;
+      ripple.style.transition = `transform ${duration}ms ease-out, opacity ${duration}ms ease-out`;
       ripple.style.transform = `translate3d(${x}px, ${y}px, 0) scale(1.6)`;
       ripple.style.opacity = "0";
-      return waitAnimation(duration).then(() => {
-        if (!destroyed) ripple.style.display = "none";
-      });
+      const id = setTimeout(() => {
+        timers.delete(id);
+        rippleTimer = null;
+        if (!destroyed) hideRipple();
+      }, duration);
+      rippleTimer = id;
+      timers.add(id);
+      return Promise.resolve();
     },
 
     highlight(el: Element): void {
@@ -1095,6 +1132,7 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
       pillVisibleBeforeHandoff = false;
       for (const id of timers) clearTimeout(id);
       timers.clear();
+      rippleTimer = null;
       pauseBtn.removeEventListener("click", onPauseClick);
       releaseBtn.removeEventListener("click", onReleaseClick);
       connectionBtn.removeEventListener("click", onConnectionClick);

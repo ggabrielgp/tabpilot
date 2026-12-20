@@ -60,6 +60,9 @@ const INTERACTIVE_ROLES = new Set([
   "tab",
   "menuitem",
 ]);
+const CLICKABLE_ROLES = new Set(["button", "link", "menuitem", "tab"]);
+const BARE_PRICE_RE = /^[$€£¥]?\s*[\d.,]+(?:\s*(?:CLP|USD|ARS|MXN))?$/i;
+const GENERIC_ALT_RE = /^(?:icon|icono|logo|image|imagen|img|photo|foto|picture|placeholder)$/i;
 const NON_TEXT_INPUT_TYPES = new Set(["button", "submit", "reset", "image", "checkbox", "radio", "file", "hidden"]);
 const CANDIDATE_SELECTOR =
   'a[href], button, input, textarea, select, [contenteditable="true"], [contenteditable=""], [role], [aria-selected], h1, h2, h3, h4, h5, h6';
@@ -593,6 +596,62 @@ function customSelectValue(el: Element, ancestorCache?: WeakMap<Element, boolean
   return undefined;
 }
 
+function isVisibleInside(el: Element, ancestorCache?: WeakMap<Element, boolean>): boolean {
+  return !isTabPilotUi(el) && isVisible(el, ancestorCache) && hasVisibleLayout(el);
+}
+
+/** Finds a meaningful fallback label (img[alt], heading, or title) inside a clickable card. */
+function findClickableFallbackLabel(
+  el: Element,
+  allowGenericAlt: boolean,
+  ancestorCache?: WeakMap<Element, boolean>,
+): string {
+  let firstGenericAlt = "";
+  for (const img of Array.from(el.querySelectorAll("img[alt]"))) {
+    if (!isVisibleInside(img, ancestorCache)) continue;
+    const alt = normalize(img.getAttribute("alt") ?? "");
+    if (!alt) continue;
+    if (!GENERIC_ALT_RE.test(alt)) return alt;
+    if (!firstGenericAlt) firstGenericAlt = alt;
+  }
+
+  for (const heading of Array.from(el.querySelectorAll("h1, h2, h3, h4, h5, h6"))) {
+    if (!isVisibleInside(heading, ancestorCache)) continue;
+    const text = normalize(visiblePageText(heading));
+    if (text && !BARE_PRICE_RE.test(text)) return text;
+  }
+
+  const ownTitle = normalize(el.getAttribute("title") ?? "");
+  if (ownTitle && !GENERIC_ALT_RE.test(ownTitle) && !BARE_PRICE_RE.test(ownTitle)) return ownTitle;
+
+  for (const titled of Array.from(el.querySelectorAll("[title]"))) {
+    if (!isVisibleInside(titled, ancestorCache)) continue;
+    const title = normalize(titled.getAttribute("title") ?? "");
+    if (title && !GENERIC_ALT_RE.test(title) && !BARE_PRICE_RE.test(title)) return title;
+  }
+
+  return allowGenericAlt ? firstGenericAlt : "";
+}
+
+function enrichClickableName(
+  el: Element,
+  role: string,
+  rawName: string,
+  ancestorCache?: WeakMap<Element, boolean>,
+): string {
+  const tag = el.localName;
+  if (tag !== "a" && tag !== "button" && !CLICKABLE_ROLES.has(role)) return rawName;
+  const trimmed = rawName.trim();
+  const isEmpty = trimmed === "";
+  const isBarePrice = !isEmpty && BARE_PRICE_RE.test(trimmed);
+  if (!isEmpty && !isBarePrice) return rawName;
+
+  const label = findClickableFallbackLabel(el, isEmpty, ancestorCache);
+  if (!label) return rawName;
+  if (isEmpty || label.toLowerCase().includes(trimmed.toLowerCase())) return label;
+  return `${label} — ${trimmed}`;
+}
+
 function buildSnapshotElement(
   ref: string,
   el: Element,
@@ -605,11 +664,12 @@ function buildSnapshotElement(
   const role =
     roleOf(el) ?? (isEditableContent(el) ? "textbox" : el.hasAttribute("aria-selected") ? "option" : tag);
   const hostText = visualHost ? normalize(visiblePageText(visualHost)) : "";
-  const rawName =
+  const baseName =
     accessibleName(el, ancestorCache) ||
     labelTexts(el, ancestorCache)[0] ||
     hostText ||
     (role === "option" ? normalize(visiblePageText(el)) : "");
+  const rawName = enrichClickableName(el, role, baseName, ancestorCache);
   const name = rawName.length > MAX_NAME_CHARS ? rawName.slice(0, MAX_NAME_CHARS) : rawName;
 
   const item: SnapshotElement = { ref, role, tag, name };
