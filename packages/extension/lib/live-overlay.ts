@@ -699,8 +699,8 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
 
   const yieldFrame = (): Promise<void> => {
     if (destroyed || animationMs === 0) return Promise.resolve();
-    const raf = doc.defaultView?.requestAnimationFrame;
-    if (typeof raf !== "function") return Promise.resolve();
+    const win = doc.defaultView;
+    if (!win || typeof win.requestAnimationFrame !== "function") return Promise.resolve();
     return new Promise((resolve) => {
       let settled = false;
       const done = () => {
@@ -712,7 +712,7 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
       };
       const fallbackId = setTimeout(done, CURSOR_FRAME_FALLBACK_MS);
       timers.add(fallbackId);
-      raf(done);
+      win.requestAnimationFrame(done);
     });
   };
 

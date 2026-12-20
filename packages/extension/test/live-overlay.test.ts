@@ -661,8 +661,16 @@ describe("createLiveOverlay", () => {
     vi.useFakeTimers();
     try {
       const { doc, btn } = makeDoc();
-      // Pre-seed cross-page cursor position in sessionStorage
+      // Pre-seed cross-page cursor position in sessionStorage and enforce strict Window `this` binding on rAF (Firefox WebIDL)
       doc.defaultView?.sessionStorage?.setItem("__tabpilot_cursor_pos", JSON.stringify({ x: 40, y: 60 }));
+      const win = doc.defaultView!;
+      const origRaf = win.requestAnimationFrame;
+      win.requestAnimationFrame = function (this: unknown, cb: FrameRequestCallback) {
+        if (this !== win) {
+          throw new TypeError("'requestAnimationFrame' called on an object that does not implement interface Window.");
+        }
+        return typeof origRaf === "function" ? origRaf.call(win, cb) : (setTimeout(() => cb(16), 16) as unknown as number);
+      };
 
       const overlay = createLiveOverlay(doc);
       const cursor = doc.querySelector('[data-tabpilot-role="cursor"]') as HTMLElement;
