@@ -991,6 +991,10 @@ describe("live browser_* MCP tools", () => {
     expect(props.maxSeconds).toBeDefined();
     expect(props.provider).toBeDefined();
     expect(props.model).toBeDefined();
+    expect(props.effort).toMatchObject({ type: "string", enum: ["low", "medium", "high", "xhigh"] });
+    expect(runGoalTool!.description).toMatch(/fast/i);
+    expect(runGoalTool!.description).toMatch(/effort/i);
+    expect(runGoalTool!.description).toMatch(/fallback/i);
 
     const runGoalFn = vi.fn();
     const goalServer = createMcpServer({
@@ -1302,6 +1306,32 @@ describe("live browser_* MCP tools", () => {
       expect(res.isError).toBeFalsy();
       expect(JSON.parse(text(res))).toMatchObject({ status: "done", provider: "mcp-sampling" });
       expect(createMessageSpy).toHaveBeenCalledTimes(1);
+      expect(createMessageSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          params: expect.objectContaining({
+            modelPreferences: {
+              speedPriority: 1,
+              costPriority: 0.7,
+              intelligencePriority: 0.5,
+              hints: [{ name: "claude-sonnet-4-5" }],
+            },
+          }),
+        }),
+        expect.anything(),
+      );
+
+      // When explicit model is passed, keep hints-only modelPreferences
+      createMessageSpy.mockClear();
+      const explicitRes = await cli.callTool({
+        name: "browser_run_goal",
+        arguments: { goal: "Run with explicit model", provider: "mcp-sampling", model: "claude-opus-4" },
+      });
+      expect(explicitRes.isError).toBeFalsy();
+      expect(createMessageSpy).toHaveBeenCalledTimes(1);
+      const explicitCallParams = (createMessageSpy.mock.calls[0] as unknown as [{ params: { modelPreferences?: Record<string, unknown> } }])[0].params;
+      expect(explicitCallParams.modelPreferences).toEqual({
+        hints: [{ name: "claude-sonnet-4-5" }],
+      });
     } finally {
       await cli.close();
       await srv.close();

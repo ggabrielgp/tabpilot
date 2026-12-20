@@ -2,7 +2,12 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import type { CliChildProcess, SpawnFn } from "../src/brain/cli-providers.js";
-import { resolveBrainProvider, streamCompletion, type BrainProviderConfig } from "../src/brain/providers.js";
+import {
+  resolveBrainProvider,
+  resolveBrainProviderForGoal,
+  streamCompletion,
+  type BrainProviderConfig,
+} from "../src/brain/providers.js";
 import { runGoal, type BrainBridge } from "../src/brain/loop.js";
 
 async function collect(iter: AsyncIterable<string>): Promise<string[]> {
@@ -355,5 +360,142 @@ describe("mcp-sampling stream and runGoal wiring", () => {
         hasBinary: (bin) => bin === "agy",
       }),
     ).toThrow(/Invalid CLI model/);
+  });
+});
+
+describe("resolveBrainProviderForGoal dynamic fast-model selection", () => {
+  it("respects explicit input.model and attaches inherited session model as fallbackConfig on CLI providers", async () => {
+    const listAgyModels = vi.fn(async () => "gemini-helium-medium\n");
+    const resolved = await resolveBrainProviderForGoal({
+      model: "gemini-2.5-flash",
+      effort: "low",
+      env: {
+        PI_PROVIDER: "antigravity",
+        PI_MODEL: "antigravity/gemini-4-neon",
+        PI_REASONING_LEVEL: "high",
+      },
+      hasBinary: (bin) => bin === "agy",
+      listAgyModels,
+    });
+    expect(listAgyModels).not.toHaveBeenCalled();
+    expect(resolved).toMatchObject({
+      provider: "agy-cli",
+      model: "gemini-2.5-flash",
+      cliModel: "gemini-2.5-flash",
+      effort: "low",
+      fallbackConfig: {
+        provider: "agy-cli",
+        model: "gemini-4-neon",
+        cliModel: "gemini-4-neon",
+        effort: "high",
+      },
+    });
+  });
+
+  it("discovers fastest agy-cli model from catalog with medium effort default and preserves inherited model as fallbackConfig", async () => {
+    const resolved = await resolveBrainProviderForGoal({
+      env: {
+        PI_PROVIDER: "antigravity",
+        PI_MODEL: "antigravity/gemini-4-neon",
+        PI_REASONING_LEVEL: "high",
+      },
+      hasBinary: (bin) => bin === "agy",
+      listAgyModels: async () =>
+        [
+          "gemini-4-neon-high    Gemini Neon",
+          "gemini-2.5-flash-low  Gemini Flash",
+          "gemini-helium-high    Gemini Helium",
+        ].join("\n"),
+    });
+    expect(resolved).toMatchObject({
+      provider: "agy-cli",
+      model: "gemini-helium",
+      cliModel: "gemini-helium",
+      effort: "medium",
+      fallbackConfig: {
+        provider: "agy-cli",
+        model: "gemini-4-neon",
+        cliModel: "gemini-4-neon",
+        effort: "high",
+      },
+    });
+  });
+
+  it("selects haiku alias with medium effort default for claude-cli and preserves inherited model as fallbackConfig", async () => {
+    const resolved = await resolveBrainProviderForGoal({
+      env: {
+        PI_PROVIDER: "claude-bridge",
+        PI_MODEL: "claude-opus-4-6",
+        PI_REASONING_LEVEL: "high",
+      },
+      hasBinary: (bin) => bin === "claude",
+    });
+    expect(resolved).toMatchObject({
+      provider: "claude-cli",
+      model: "haiku",
+      cliModel: "haiku",
+      effort: "medium",
+      fallbackConfig: {
+        provider: "claude-cli",
+        model: "claude-opus-4-6",
+        cliModel: "claude-opus-4-6",
+        effort: "high",
+      },
+    });
+  });
+
+  it("falls back cleanly to inherited session model when agy models discovery fails or returns no match", async () => {
+    const onError = await resolveBrainProviderForGoal({
+      env: {
+        PI_PROVIDER: "antigravity",
+        PI_MODEL: "antigravity/gemini-4-neon",
+        PI_REASONING_LEVEL: "high",
+      },
+      hasBinary: (bin) => bin === "agy",
+      listAgyModels: async () => {
+        throw new Error("agy models failed");
+      },
+    });
+    expect(onError).toMatchObject({
+      provider: "agy-cli",
+      model: "gemini-4-neon",
+      cliModel: "gemini-4-neon",
+      effort: "high",
+    });
+    expect(onError.fallbackConfig).toBeUndefined();
+
+    const onEmpty = await resolveBrainProviderForGoal({
+      env: {
+        PI_PROVIDER: "antigravity",
+        PI_MODEL: "antigravity/gemini-4-neon",
+      },
+      hasBinary: (bin) => bin === "agy",
+      listAgyModels: async () => "gemini-4-neon-high\n",
+    });
+    expect(onEmpty).toMatchObject({
+      provider: "agy-cli",
+      model: "gemini-4-neon",
+      cliModel: "gemini-4-neon",
+    });
+    expect(onEmpty.fallbackConfig).toBeUndefined();
+  });
+
+  it("respects TABPILOT_BRAIN_MODEL without overriding it with fast-model discovery", async () => {
+    const listAgyModels = vi.fn(async () => "gemini-helium-medium\n");
+    const resolved = await resolveBrainProviderForGoal({
+      env: {
+        PI_PROVIDER: "antigravity",
+        PI_MODEL: "antigravity/gemini-4-neon",
+        TABPILOT_BRAIN_MODEL: "gemini-2.5-pro",
+      },
+      hasBinary: (bin) => bin === "agy",
+      listAgyModels,
+    });
+    expect(listAgyModels).not.toHaveBeenCalled();
+    expect(resolved).toMatchObject({
+      provider: "agy-cli",
+      model: "gemini-2.5-pro",
+      cliModel: "gemini-2.5-pro",
+    });
   });
 });

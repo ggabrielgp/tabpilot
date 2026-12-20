@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  BrainEffortSchema,
   BrainProviderSchema,
   GoalResultSchema,
   GoalStatusSchema,
   GoalStepRecordSchema,
   RunGoalInputSchema,
+  type BrainEffort,
   type BrainProvider,
   type GoalResult,
   type GoalStatus,
@@ -32,6 +34,17 @@ describe("BrainProviderSchema", () => {
   });
 });
 
+describe("BrainEffortSchema", () => {
+  it.each(["low", "medium", "high", "xhigh"] as const)("accepts effort %s", (effort) => {
+    const parsed: BrainEffort = BrainEffortSchema.parse(effort);
+    expect(parsed).toBe(effort);
+  });
+
+  it.each(["", "off", "none", "max", "MEDIUM"])("rejects invalid effort %j", (effort) => {
+    expect(BrainEffortSchema.safeParse(effort).success).toBe(false);
+  });
+});
+
 describe("RunGoalInputSchema", () => {
   it("accepts minimal and full valid inputs", () => {
     const minimal: RunGoalInput = { goal: "Find the cheapest flight to SCL" };
@@ -46,6 +59,7 @@ describe("RunGoalInputSchema", () => {
       maxSeconds: 300,
       provider: "gemini",
       model: "gemini-2.5-flash",
+      effort: "medium",
     };
     expect(RunGoalInputSchema.parse(full)).toEqual(full);
     expect(RunGoalInputSchema.parse({ goal: "x", maxTurns: 1, maxSeconds: 5 })).toEqual({
@@ -73,6 +87,7 @@ describe("RunGoalInputSchema", () => {
     expect(RunGoalInputSchema.safeParse({ goal: "ok", provider: "unknown" }).success).toBe(false);
     expect(RunGoalInputSchema.safeParse({ goal: "ok", model: "" }).success).toBe(false);
     expect(RunGoalInputSchema.safeParse({ goal: "ok", model: "m".repeat(129) }).success).toBe(false);
+    expect(RunGoalInputSchema.safeParse({ goal: "ok", effort: "turbo" }).success).toBe(false);
     expect(RunGoalInputSchema.safeParse({ goal: "ok", extra: true }).success).toBe(false);
   });
 });

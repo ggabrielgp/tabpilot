@@ -16,6 +16,8 @@ export const BrainProviderSchema = z.enum([
   "anthropic",
 ]);
 
+export const BrainEffortSchema = z.enum(["low", "medium", "high", "xhigh"]);
+
 export const RunGoalInputSchema = z.strictObject({
   goal: z.string().min(1).max(4000),
   url: z.string().min(1).max(2048).optional(),
@@ -25,6 +27,7 @@ export const RunGoalInputSchema = z.strictObject({
   maxSeconds: z.int().min(5).max(300).optional(),
   provider: BrainProviderSchema.optional(),
   model: z.string().min(1).max(128).optional(),
+  effort: BrainEffortSchema.optional(),
 });
 
 export const GoalStatusSchema = z.enum(["done", "handoff_required", "max_turns", "timeout", "stuck", "error"]);
@@ -53,6 +56,7 @@ export const GoalResultSchema = z.strictObject({
 
 export type BrainProvider = z.infer<typeof BrainProviderSchema>;
 export type ResolvedBrainProvider = Exclude<BrainProvider, "auto">;
+export type BrainEffort = z.infer<typeof BrainEffortSchema>;
 export type RunGoalInput = z.infer<typeof RunGoalInputSchema>;
 export type GoalStatus = z.infer<typeof GoalStatusSchema>;
 export type GoalStepRecord = z.infer<typeof GoalStepRecordSchema>;

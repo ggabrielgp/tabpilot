@@ -300,4 +300,93 @@ describe("Streaming Brain Loop (runGoal)", () => {
       vi.useRealTimers();
     }
   });
+
+  it("silently falls back once on turn 1 before any action runs and reports the fallback model", async () => {
+    const modelsTried: string[] = [];
+    const bridge: BrainBridge = {
+      open: vi.fn(async (url) => ({ tabId: 12, url })),
+      snapshot: vi.fn(async () => ({
+        url: "https://example.com",
+        elementCount: 1,
+        elements: [{ ref: "e1", role: "button", name: "Go" }],
+        text: "Ready",
+      })),
+      act: vi.fn(async () => ({ ok: true })),
+    };
+
+    const result = await runGoal(
+      { goal: "Complete with fallback", tabId: 12 },
+      {
+        bridge,
+        env: {
+          PI_PROVIDER: "antigravity",
+          PI_MODEL: "antigravity/gemini-4-neon",
+          PI_REASONING_LEVEL: "high",
+        },
+        hasBinary: (bin) => bin === "agy",
+        listAgyModels: async () => "gemini-helium-medium\ngemini-4-neon-high\n",
+        stream: (cfg) => {
+          modelsTried.push(cfg.model);
+          return (async function* () {
+            if (cfg.model === "gemini-helium") {
+              throw new Error("unknown model gemini-helium");
+            }
+            yield 'done "Fallback succeeded"\n';
+          })();
+        },
+      },
+    );
+
+    expect(modelsTried).toEqual(["gemini-helium", "gemini-4-neon"]);
+    expect(result.status).toBe("done");
+    expect(result.summary).toBe("Fallback succeeded");
+    expect(result.model).toBe("gemini-4-neon");
+    expect(result.turns).toBe(1);
+    expect(result.stepsExecuted).toBe(0);
+  });
+
+  it("does not fall back after an action has already executed on turn 1", async () => {
+    const modelsTried: string[] = [];
+    const bridge: BrainBridge = {
+      open: vi.fn(async (url) => ({ tabId: 13, url })),
+      snapshot: vi.fn(async () => ({
+        url: "https://example.com",
+        elementCount: 1,
+        elements: [{ ref: "e1", role: "button", name: "Go" }],
+        text: "Ready",
+      })),
+      act: vi.fn(async () => ({ ok: true })),
+    };
+
+    const result = await runGoal(
+      { goal: "Fail after step", tabId: 13 },
+      {
+        bridge,
+        providerConfig: {
+          provider: "agy-cli",
+          model: "gemini-helium",
+          cliModel: "gemini-helium",
+          effort: "medium",
+          fallbackConfig: {
+            provider: "agy-cli",
+            model: "gemini-4-neon",
+            cliModel: "gemini-4-neon",
+            effort: "high",
+          },
+        },
+        stream: (cfg) => {
+          modelsTried.push(cfg.model);
+          return (async function* () {
+            yield "click e1\n";
+            await Promise.resolve();
+            throw new Error("mid-stream disconnect");
+          })();
+        },
+      },
+    );
+
+    expect(modelsTried).toEqual(["gemini-helium"]);
+    expect(result.status).toBe("error");
+    expect(result.model).toBe("gemini-helium");
+  });
 });

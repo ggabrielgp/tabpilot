@@ -374,7 +374,7 @@ const LIVE_BROWSER_TOOLS: readonly Tool[] = [
   {
     name: "browser_run_goal" satisfies LiveToolName,
     description:
-      'Run a multi-step browser goal autonomously in real time using TabPilot\'s local streaming Brain over live DOM push state (eliminating turn-by-turn MCP latency). Streams compact DSL actions as the model generates them and stops automatically with status: "handoff_required" on passwords, 2FA/OTP/CAPTCHA challenges, or irreversible payment/purchase/account-deletion actions. Zero-config: dynamically inherits the active host agent subscription/model (agy, claude, or codex CLI), falls back to MCP sampling when supported, and finally to API-key SSE (GEMINI_API_KEY, OPENAI_API_KEY, or ANTHROPIC_API_KEY).',
+      'Run a multi-step browser goal autonomously in real time using TabPilot\'s local streaming Brain over live DOM push state (eliminating turn-by-turn MCP latency). Streams compact DSL actions as the model generates them and stops automatically with status: "handoff_required" on passwords, 2FA/OTP/CAPTCHA challenges, or irreversible payment/purchase/account-deletion actions. Fast-model guidance: if you know a faster model slug in the current subscription (e.g. helium, flash, haiku, mini), pass it in model (and optional effort, e.g. "medium" or "low"); otherwise omit them and TabPilot automatically discovers the fastest available model with silent turn-1 fallback to the session model. Zero-config: dynamically inherits the active host agent subscription/model (agy, claude, or codex CLI), falls back to MCP sampling (speedPriority: 1) when supported, and finally to API-key SSE (GEMINI_API_KEY, OPENAI_API_KEY, or ANTHROPIC_API_KEY).',
     inputSchema: {
       type: "object",
       properties: {
@@ -418,7 +418,14 @@ const LIVE_BROWSER_TOOLS: readonly Tool[] = [
           type: "string",
           minLength: 1,
           maxLength: 128,
-          description: "Optional Brain model override (defaults to TABPILOT_BRAIN_MODEL, active host model, or provider default).",
+          description:
+            "Optional Brain model override (pass a fast slug such as helium/flash/haiku/mini if known; otherwise omit for automatic fast-model discovery with silent fallback to the session model).",
+        },
+        effort: {
+          type: "string",
+          enum: ["low", "medium", "high", "xhigh"],
+          description:
+            'Optional reasoning effort for CLI Brain providers (e.g. "low" or "medium" for faster browser actions).',
         },
       },
       required: ["goal"],
@@ -849,8 +856,19 @@ export function createMcpServer({
       const brainBridge = createBrainBridge(browser, getLiveState, subscribeState);
       const clientInfo = server.getClientVersion();
       const supportsSampling = Boolean(server.getClientCapabilities()?.sampling);
+      const explicitModel = Boolean(parsed.data.model?.trim());
       const mcpSampling: McpSamplingFn | undefined = supportsSampling
         ? async (req) => {
+            const modelPreferences = explicitModel
+              ? req.modelHint
+                ? { hints: [{ name: req.modelHint }] }
+                : undefined
+              : {
+                  speedPriority: 1,
+                  costPriority: 0.7,
+                  intelligencePriority: 0.5,
+                  ...(req.modelHint ? { hints: [{ name: req.modelHint }] } : {}),
+                };
             const response = await server.createMessage(
               {
                 systemPrompt: req.systemPrompt,
@@ -859,9 +877,7 @@ export function createMcpServer({
                   content: { type: "text" as const, text: m.content },
                 })),
                 maxTokens: req.maxTokens,
-                ...(req.modelHint
-                  ? { modelPreferences: { hints: [{ name: req.modelHint }] } }
-                  : {}),
+                ...(modelPreferences ? { modelPreferences } : {}),
               },
               req.signal ? { signal: req.signal } : undefined,
             );

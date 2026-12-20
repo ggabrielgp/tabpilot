@@ -256,7 +256,7 @@ Add `tabpilot` as a `stdio` MCP server in **Claude Code**, **Cursor**, **Claude 
 | `browser_wait_for_human` | Raise the browser window and switch the aura/badge to amber for login, 2FA, CAPTCHA, or confirmation | `reason`, `mode?` (`"notify"` \| `"block"`), `tabId?`, `timeoutMs?` |
 | `browser_get_trace` | Retrieve recorded multi-locator steps and `hasSelections` from an Agent Space tab | `tabId?` |
 | `browser_save_recipe` | Validate and save a parameterized JIT workflow (`read-only` or `side-effects`), enforcing LRU & emitting `tools/list_changed` | `recipe` |
-| `browser_run_goal` | Run a multi-step browser goal autonomously in real time via the local streaming Brain over live DOM push state (eliminating turn-by-turn MCP latency) | `goal`, `url?`, `tabId?`, `browser?`, `maxTurns?`, `maxSeconds?`, `provider?`, `model?` |
+| `browser_run_goal` | Run a multi-step browser goal autonomously in real time via the local streaming Brain over live DOM push state (eliminating turn-by-turn MCP latency) | `goal`, `url?`, `tabId?`, `browser?`, `maxTurns?`, `maxSeconds?`, `provider?`, `model?`, `effort?` |
 
 ### Real-Time DOM Push & Local Streaming Brain (`browser_run_goal`)
 
@@ -282,6 +282,12 @@ For multi-step tasks where turn-by-turn MCP round-trips feel slow, owned Agent S
 | `OPENAI_API_KEY` | OpenAI-compatible API key fallback (default model: `gpt-4o-mini`, sent via `Authorization: Bearer` header) |
 | `ANTHROPIC_API_KEY` | Anthropic API key fallback (default model: `claude-3-5-haiku-latest`, sent via `x-api-key` header) |
 | `TABPILOT_BRAIN_BASE_URL` | Optional `http(s)` base URL for OpenAI-compatible endpoints (e.g., OpenRouter, Ollama, LM Studio) |
+
+**3-layer fast-model selection & silent fallback:**
+
+1. **Agent hint:** the calling agent can pass `model` (and optional `effort`, e.g. `"low"` or `"medium"`) when it knows a faster model slug in the current subscription (`helium`, `flash`, `haiku`, `mini`).
+2. **Automatic fast-model discovery:** when `model` and `TABPILOT_BRAIN_MODEL` are omitted, TabPilot queries `agy models` (cached in memory for 5 minutes) to pick the fastest available `agy-cli` base slug (`helium` → `hydrogen` → `flash` → `mini`/`lite`/`fast`), uses the stable `haiku` alias for `claude-cli` (default effort `"medium"`), and sends `speedPriority: 1` (`costPriority: 0.7`, `intelligencePriority: 0.5`) for `mcp-sampling`.
+3. **Silent turn-1 fallback:** if a hinted or auto-selected fast model fails on turn 1 before any browser action executes, TabPilot silently retries once with the inherited session model / CLI default and reports the model that actually ran.
 
 **Mechanical safety gate (always enforced in code before every turn and every action):**
 - **Passwords & payment fields:** Refuses filling password, PIN, CVV/CVC, or card inputs and stops immediately with `status: "handoff_required"`.

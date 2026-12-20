@@ -119,6 +119,164 @@ export function resolveCliBinary(
   return override || CLI_DEFAULT_BIN[provider];
 }
 
+const DEFAULT_AGY_MODELS_TIMEOUT_MS = 5_000;
+const DEFAULT_AGY_MODELS_MAX_BYTES = 256 * 1024;
+const DEFAULT_AGY_MODELS_CACHE_TTL_MS = 5 * 60 * 1000;
+const AGY_EFFORT_SUFFIX_RE = /-(?:low|medium|high|xhigh)$/i;
+const FAST_AGY_MODEL_PRIORITIES: readonly RegExp[] = [
+  /helium/i,
+  /hydrogen/i,
+  /flash/i,
+  /(?:^|[-_./:])(?:mini|lite|fast)(?=$|[-_./:\d])/i,
+];
+
+const agyModelsCache = new Map<string, { raw: string; expiresAt: number }>();
+
+export interface DiscoverAgyModelsOptions {
+  timeoutMs?: number;
+  maxBytes?: number;
+  cacheTtlMs?: number;
+  now?: () => number;
+  forceRefresh?: boolean;
+}
+
+/**
+ * Parses `agy models` stdout (column-1 slugs), strips trailing reasoning effort
+ * suffixes (`-low|-medium|-high|-xhigh`), validates each candidate with
+ * `normalizeCliModel`, and returns the fastest available base slug by priority.
+ */
+export function pickFastestAgyModel(rawCatalog: string): string | undefined {
+  if (!rawCatalog) return undefined;
+  const seen = new Set<string>();
+  const baseSlugs: string[] = [];
+
+  for (const rawLine of rawCatalog.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const firstCol = /^(\S+)/.exec(trimmed)?.[1];
+    if (!firstCol || firstCol.startsWith("-") || firstCol.endsWith(":")) continue;
+
+    let validatedRaw: string;
+    try {
+      validatedRaw = normalizeCliModel(firstCol) ?? "";
+    } catch {
+      continue;
+    }
+    if (!validatedRaw) continue;
+
+    const baseCandidate = validatedRaw.replace(AGY_EFFORT_SUFFIX_RE, "");
+    let baseSlug: string;
+    try {
+      baseSlug = normalizeCliModel(baseCandidate) ?? "";
+    } catch {
+      continue;
+    }
+    if (!baseSlug || seen.has(baseSlug)) continue;
+    seen.add(baseSlug);
+    baseSlugs.push(baseSlug);
+  }
+
+  for (const pattern of FAST_AGY_MODEL_PRIORITIES) {
+    const match = baseSlugs.find((slug) => pattern.test(slug));
+    if (match) return match;
+  }
+  return undefined;
+}
+
+/**
+ * Queries `<bin> models` without a shell, enforcing a 5s timeout and 256 KiB
+ * stdout cap, with a 5-minute in-memory cache keyed by binary path.
+ */
+export function discoverAgyModels(
+  bin: string,
+  options?: DiscoverAgyModelsOptions,
+): Promise<string> {
+  const resolvedBin = bin.trim() || CLI_DEFAULT_BIN["agy-cli"];
+  if (!resolvedBin || resolvedBin.includes("\0")) {
+    return Promise.reject(new Error('Invalid binary path for CLI provider "agy-cli".'));
+  }
+
+  const now = options?.now ?? Date.now;
+  const cacheTtlMs = options?.cacheTtlMs ?? DEFAULT_AGY_MODELS_CACHE_TTL_MS;
+  if (!options?.forceRefresh && cacheTtlMs > 0) {
+    const cached = agyModelsCache.get(resolvedBin);
+    if (cached && cached.expiresAt > now()) {
+      return Promise.resolve(cached.raw);
+    }
+  }
+
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_AGY_MODELS_TIMEOUT_MS;
+  const maxBytes = options?.maxBytes ?? DEFAULT_AGY_MODELS_MAX_BYTES;
+
+  return new Promise<string>((resolve, reject) => {
+    let settled = false;
+    let totalBytes = 0;
+    let capped = false;
+    const chunks: Buffer[] = [];
+
+    const finish = (err: Error | null, raw?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) {
+        reject(err);
+      } else {
+        const output = raw ?? "";
+        if (cacheTtlMs > 0 && output.trim()) {
+          agyModelsCache.set(resolvedBin, { raw: output, expiresAt: now() + cacheTtlMs });
+        }
+        resolve(output);
+      }
+    };
+
+    const child = nodeSpawn(resolvedBin, ["models"], {
+      shell: false,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    }) as unknown as CliChildProcess;
+
+    const timer = setTimeout(() => {
+      terminateChild(child);
+      finish(new Error(`agy models timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+
+    child.stdout.on("data", (chunk: unknown) => {
+      if (settled || capped) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      const remaining = maxBytes - totalBytes;
+      if (remaining <= 0) {
+        capped = true;
+        terminateChild(child);
+        return;
+      }
+      if (buf.length > remaining) {
+        chunks.push(buf.subarray(0, remaining));
+        totalBytes += remaining;
+        capped = true;
+        terminateChild(child);
+        return;
+      }
+      chunks.push(buf);
+      totalBytes += buf.length;
+    });
+
+    child.on("error", (err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      finish(new Error(`agy models failed: ${msg}`));
+    });
+
+    child.once("close", (code: unknown) => {
+      const output = Buffer.concat(chunks, totalBytes).toString("utf8");
+      if (capped || code === 0) {
+        finish(null, output);
+      } else {
+        finish(new Error(`agy models exited with code ${typeof code === "number" ? code : "unknown"}`));
+      }
+    });
+  });
+}
+
 function isExecutableFile(candidate: string): boolean {
   try {
     const stat = statSync(candidate);

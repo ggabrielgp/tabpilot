@@ -1,8 +1,11 @@
 import { httpUrlProblem, type BrainProvider, type ResolvedBrainProvider } from "@tabpilot/shared";
 import {
+  CLI_DEFAULT_BIN,
   defaultHasBinary,
+  discoverAgyModels,
   normalizeCliEffort,
   normalizeCliModel,
+  pickFastestAgyModel,
   resolveCliBinary,
   streamAgyCli,
   streamClaudeCli,
@@ -36,6 +39,7 @@ export interface BrainProviderConfig {
   bin?: string;
   apiKey?: string;
   baseUrl?: string;
+  fallbackConfig?: BrainProviderConfig;
 }
 
 export interface BrainMessage {
@@ -61,6 +65,13 @@ export interface ResolveBrainProviderOptions {
   clientInfo?: BrainClientInfo;
   hasMcpSampling?: boolean;
   hasBinary?: (bin: string) => boolean;
+}
+
+export interface ResolveBrainProviderForGoalOptions extends ResolveBrainProviderOptions {
+  /** Injectable `agy models` catalog loader for deterministic tests. */
+  listAgyModels?: () => Promise<string>;
+  /** Skip live `agy models` subprocess discovery when `listAgyModels` is absent (for hermetic tests). */
+  skipLiveModelDiscovery?: boolean;
 }
 
 export interface StreamCompletionOptions {
@@ -275,6 +286,84 @@ export function resolveBrainProvider(options?: ResolveBrainProviderOptions): Bra
   throw new Error(
     "No Brain backend available. Install/authenticate agy, claude, or codex CLI, use an MCP client with sampling support, or set GEMINI_API_KEY, OPENAI_API_KEY, or ANTHROPIC_API_KEY in the environment.",
   );
+}
+
+function isSameCliTarget(a: BrainProviderConfig, b: BrainProviderConfig): boolean {
+  return a.provider === b.provider && a.cliModel === b.cliModel && a.model === b.model;
+}
+
+/**
+ * Resolves the Brain provider for a `runGoal` call with 3-layer fast-model selection:
+ * 1. Explicit `model` (from calling agent) or `TABPILOT_BRAIN_MODEL` is honored; when
+ *    `options.model` overrides a CLI provider, the inherited session model is attached as
+ *    `fallbackConfig` so a bad slug recovers cleanly on turn 1.
+ * 2. When no explicit model is set, dynamically selects the fastest available model
+ *    (`agy models` catalog discovery for `agy-cli`, stable `haiku` alias for `claude-cli`),
+ *    defaulting effort to `"medium"` and preserving the inherited model as `fallbackConfig`.
+ * 3. `codex-cli`, `mcp-sampling`, and API providers keep `baseConfig`.
+ */
+export async function resolveBrainProviderForGoal(
+  options?: ResolveBrainProviderForGoalOptions,
+): Promise<BrainProviderConfig> {
+  const env = options?.env ?? process.env;
+  const explicitInputModel = options?.model?.trim() || undefined;
+  const explicitEnvModel = env.TABPILOT_BRAIN_MODEL?.trim() || undefined;
+
+  if (explicitInputModel || explicitEnvModel) {
+    const primary = resolveBrainProvider(options);
+    if (explicitInputModel && isCliProvider(primary.provider)) {
+      const inherited = resolveBrainProvider({ ...options, model: undefined, effort: undefined });
+      if (!isSameCliTarget(primary, inherited)) {
+        return { ...primary, fallbackConfig: inherited };
+      }
+    }
+    return primary;
+  }
+
+  const baseConfig = resolveBrainProvider(options);
+  const fastEffort = normalizeCliEffort(options?.effort) ?? "medium";
+
+  if (baseConfig.provider === "agy-cli") {
+    let catalog = "";
+    try {
+      if (options?.listAgyModels) {
+        catalog = await options.listAgyModels();
+      } else if (!options?.skipLiveModelDiscovery) {
+        catalog = await discoverAgyModels(baseConfig.bin ?? CLI_DEFAULT_BIN["agy-cli"]);
+      }
+    } catch {
+      return baseConfig;
+    }
+
+    const fastSlug = pickFastestAgyModel(catalog);
+    if (!fastSlug) return baseConfig;
+
+    const fastConfig: BrainProviderConfig = {
+      ...baseConfig,
+      model: fastSlug,
+      cliModel: fastSlug,
+      effort: fastEffort,
+    };
+    if (!isSameCliTarget(fastConfig, baseConfig) || fastConfig.effort !== baseConfig.effort) {
+      return { ...fastConfig, fallbackConfig: baseConfig };
+    }
+    return fastConfig;
+  }
+
+  if (baseConfig.provider === "claude-cli") {
+    const fastConfig: BrainProviderConfig = {
+      ...baseConfig,
+      model: "haiku",
+      cliModel: "haiku",
+      effort: fastEffort,
+    };
+    if (!isSameCliTarget(fastConfig, baseConfig) || fastConfig.effort !== baseConfig.effort) {
+      return { ...fastConfig, fallbackConfig: baseConfig };
+    }
+    return fastConfig;
+  }
+
+  return baseConfig;
 }
 
 function buildProviderRequest(

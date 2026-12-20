@@ -17,7 +17,7 @@ import {
   type SpawnFn,
 } from "./cli-providers.js";
 import {
-  resolveBrainProvider,
+  resolveBrainProviderForGoal,
   streamCompletion,
   type BrainClientInfo,
   type BrainMessage,
@@ -72,6 +72,7 @@ export interface RunGoalDeps {
   hasMcpSampling?: boolean;
   mcpSampling?: McpSamplingFn;
   hasBinary?: (bin: string) => boolean;
+  listAgyModels?: () => Promise<string>;
   spawnFn?: SpawnFn;
   now?: () => number;
   waitTimeoutMs?: number;
@@ -180,16 +181,20 @@ export async function runGoal(input: RunGoalInput, deps: RunGoalDeps): Promise<G
   const waitTimeoutMs = deps.waitTimeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS;
   const streamFn = deps.stream ?? streamCompletion;
 
-  const providerConfig =
+  let providerConfig =
     deps.providerConfig ??
-    resolveBrainProvider({
+    (await resolveBrainProviderForGoal({
       provider: input.provider,
       model: input.model,
+      effort: input.effort,
       env: deps.env,
       clientInfo: deps.clientInfo,
       hasMcpSampling: Boolean(deps.mcpSampling ?? deps.hasMcpSampling),
       hasBinary: deps.hasBinary,
-    });
+      listAgyModels: deps.listAgyModels,
+      skipLiveModelDiscovery: Boolean(deps.spawnFn && !deps.listAgyModels),
+    }));
+  let fallbackConfig = providerConfig.fallbackConfig;
 
   let tabId = input.tabId;
   let currentUrl = input.url;
@@ -355,6 +360,7 @@ export async function runGoal(input: RunGoalInput, deps: RunGoalDeps): Promise<G
       };
 
       const beforeFingerprint = pageFingerprint(lastSnapshot);
+      const turnStartActionsLen = actions.length;
       const remainingMs = Math.max(1, deadline - now());
       let timedOut = false;
       const turnDeadlineTimer = setTimeout(() => {
@@ -416,6 +422,26 @@ export async function runGoal(input: RunGoalInput, deps: RunGoalDeps): Promise<G
       } catch (err) {
         if (!abortController.signal.aborted) {
           await dispatchChain;
+          const canFallback =
+            currentTurn === 1 &&
+            !timedOut &&
+            now() < deadline &&
+            stepsExecuted === 0 &&
+            turnLines.length === 0 &&
+            fallbackConfig !== undefined &&
+            (fallbackConfig.provider !== providerConfig.provider ||
+              fallbackConfig.cliModel !== providerConfig.cliModel ||
+              fallbackConfig.model !== providerConfig.model);
+          if (canFallback && fallbackConfig) {
+            agySession?.close();
+            agySession = undefined;
+            providerConfig = fallbackConfig;
+            fallbackConfig = undefined;
+            actions.length = turnStartActionsLen;
+            lastFeedback = undefined;
+            turns -= 1;
+            continue;
+          }
           const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err), deps.env);
           return makeResult("error", `Brain stream failed: ${safeMsg}`);
         }

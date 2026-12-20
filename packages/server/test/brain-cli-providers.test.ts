@@ -5,6 +5,7 @@ import {
   createAgyCliSession,
   normalizeCliEffort,
   normalizeCliModel,
+  pickFastestAgyModel,
   resolveCliBinary,
   streamAgyCli,
   streamClaudeCli,
@@ -114,6 +115,56 @@ describe("CLI security validation helpers", () => {
     expect(resolveCliBinary("agy-cli", { AGY_BIN: "/opt/bin/agy" })).toBe("/opt/bin/agy");
     expect(resolveCliBinary("claude-cli", { CLAUDE_BIN: "/usr/local/bin/claude" })).toBe("/usr/local/bin/claude");
     expect(resolveCliBinary("codex-cli", { CODEX_BIN: "/usr/local/bin/codex" })).toBe("/usr/local/bin/codex");
+  });
+});
+
+describe("pickFastestAgyModel", () => {
+  it("strips reasoning suffixes, skips headers/invalid lines, and picks by priority helium > hydrogen > flash > mini/lite/fast", () => {
+    const fullCatalog = [
+      "Available models:",
+      "SLUG                          DISPLAY NAME",
+      "---------------------------   -----------------------",
+      "--injected-flag               Bad Flag",
+      "gemini-4-neon-high            Gemini Neon (High)",
+      "gpt-5-mini-low                GPT 5 Mini (Low)",
+      "gemini-2.5-flash-medium       Gemini 2.5 Flash (Medium)",
+      "gemini-hydrogen-high          Gemini Hydrogen (High)",
+      "gemini-helium-low             Gemini Helium (Low)",
+      "gemini-helium-high            Gemini Helium (High)",
+    ].join("\n");
+    expect(pickFastestAgyModel(fullCatalog)).toBe("gemini-helium");
+
+    const hydrogenCatalog = [
+      "gemini-4-neon-high   Gemini Neon",
+      "gemini-2.5-flash     Gemini Flash",
+      "gemini-hydrogen-low  Gemini Hydrogen",
+    ].join("\n");
+    expect(pickFastestAgyModel(hydrogenCatalog)).toBe("gemini-hydrogen");
+
+    const flashCatalog = [
+      "gemini-4-neon-high   Gemini Neon",
+      "gpt-4o-mini          GPT 4o Mini",
+      "gemini-2.5-flash-high Gemini Flash",
+    ].join("\n");
+    expect(pickFastestAgyModel(flashCatalog)).toBe("gemini-2.5-flash");
+
+    const miniCatalog = [
+      "gemini-4-neon-high   Gemini Neon",
+      "gemini-lite-medium   Gemini Lite",
+    ].join("\n");
+    expect(pickFastestAgyModel(miniCatalog)).toBe("gemini-lite");
+  });
+
+  it("returns undefined when no fast model matches or catalog has only invalid/banner lines", () => {
+    expect(pickFastestAgyModel("")).toBeUndefined();
+    expect(pickFastestAgyModel("No models found\n---")).toBeUndefined();
+    expect(
+      pickFastestAgyModel([
+        "gemini-4-neon-high   Gemini Neon",
+        "gemini-4-carbon-high Gemini Carbon",
+        "invalid;slug         Bad",
+      ].join("\n")),
+    ).toBeUndefined();
   });
 });
 
