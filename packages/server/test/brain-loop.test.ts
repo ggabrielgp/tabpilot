@@ -676,4 +676,42 @@ describe("Streaming Brain Loop (runGoal)", () => {
     expect(bridge.snapshot).not.toHaveBeenCalled();
     expect(prompts[1]).toContain("First result");
   });
+
+  it("preserves visible page text (such as prices) ahead of large element lists without truncating it away", async () => {
+    const prompts: string[] = [];
+    const manyElements = Array.from({ length: 100 }, (_, i) => ({
+      ref: `e${i + 1}`,
+      role: "link",
+      name: `Navigation item number ${i + 1} with a long descriptive label`,
+    }));
+    const bridge: BrainBridge = {
+      open: vi.fn(async (url) => ({ tabId: 7, url })),
+      snapshot: vi.fn(async () => ({
+        url: "https://www.ikea.com/cl/es/p/vesken-estante-esquinero-blanco-70471092/",
+        title: "VESKEN Estante esquinero",
+        elementCount: manyElements.length,
+        elements: manyElements,
+        text: "VESKEN Estante esquinero, Blanco, 33x33x71 cm Precio $ 8990 Precio IVA incl.",
+      })),
+      act: vi.fn(async () => ({ ok: true })),
+    };
+
+    const result = await runGoal(
+      { goal: "Read price", tabId: 7 },
+      {
+        bridge,
+        providerConfig: TEST_PROVIDER,
+        stream: (_cfg, opts) => {
+          prompts.push(opts.messages.map((m) => m.content).join("\n"));
+          return (async function* () {
+            yield 'done "Precio $ 8990"\n';
+          })();
+        },
+      },
+    );
+
+    expect(result.status).toBe("done");
+    expect(prompts[0]).toContain("Precio $ 8990");
+    expect(prompts[0]).toContain("[e1]");
+  });
 });

@@ -208,8 +208,8 @@ function stripAnyHandoffPrefix(title: string): string {
 function buildCursorSvg(doc: Document): SVGSVGElement {
   const svg = doc.createElementNS(SVG_NS, "svg");
   svg.setAttribute("data-tabpilot-ui", "true");
-  svg.setAttribute("width", "26");
-  svg.setAttribute("height", "26");
+  svg.setAttribute("width", "30");
+  svg.setAttribute("height", "30");
   svg.setAttribute("viewBox", "0 0 26 26");
   svg.setAttribute("fill", "none");
   svg.setAttribute("aria-hidden", "true");
@@ -217,15 +217,15 @@ function buildCursorSvg(doc: Document): SVGSVGElement {
   const pointer = doc.createElementNS(SVG_NS, "path");
   pointer.setAttribute("data-tabpilot-ui", "true");
   pointer.setAttribute("d", "M4.5 3.5L20.5 12.2L13.4 14.3L10.2 21.5L4.5 3.5Z");
-  pointer.setAttribute("fill", "#1e1b4b");
+  pointer.setAttribute("fill", "#4f46e5");
   pointer.setAttribute("stroke", "#ffffff");
-  pointer.setAttribute("stroke-width", "1.9");
+  pointer.setAttribute("stroke-width", "2.1");
   pointer.setAttribute("stroke-linejoin", "round");
 
   const accent = doc.createElementNS(SVG_NS, "path");
   accent.setAttribute("data-tabpilot-ui", "true");
   accent.setAttribute("d", "M6.8 6.4L16.5 11.7L12 13L10 17.5L6.8 6.4Z");
-  accent.setAttribute("fill", "#6366f1");
+  accent.setAttribute("fill", "#38bdf8");
 
   svg.appendChild(pointer);
   svg.appendChild(accent);
@@ -388,6 +388,29 @@ export function createLiveOverlay(doc: Document, options: LiveOverlayOptions = {
     filter: "drop-shadow(0 0 6px rgba(56, 189, 248, 0.72)) drop-shadow(0 3px 8px rgba(99, 102, 241, 0.55))",
   });
   cursor.appendChild(buildCursorSvg(doc));
+
+  const cursorTag = createUiElement("span");
+  cursorTag.setAttribute("data-tabpilot-role", "cursor-label");
+  cursorTag.textContent = "TabPilot";
+  Object.assign(cursorTag.style, {
+    position: "absolute",
+    left: "20px",
+    top: "18px",
+    padding: "2px 7px",
+    borderRadius: "9999px",
+    backgroundColor: "#4f46e5",
+    color: "#ffffff",
+    fontFamily: "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+    fontSize: "11px",
+    fontWeight: "700",
+    lineHeight: "1.2",
+    letterSpacing: "0.01em",
+    whiteSpace: "nowrap",
+    border: "1.5px solid rgba(255, 255, 255, 0.92)",
+    boxShadow: "0 4px 12px rgba(79, 70, 229, 0.45)",
+    pointerEvents: "none",
+  });
+  cursor.appendChild(cursorTag);
 
   // Single unified glass pill (standby / active / handoff), draggable to any viewport corner
   const PILL_MARGIN = 18;

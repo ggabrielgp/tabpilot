@@ -32,7 +32,6 @@ export default defineContentScript({
     let domStream: DomStream | null = null;
     let connectionEpoch = 0;
     const actor = createLiveActor(document, {
-      animationMs: 100,
       onPause: () => {
         void browser.runtime
           .sendMessage({ type: "tabpilot:live-event", event: "paused_by_user" })

@@ -411,7 +411,7 @@ describe("resolveBrainProviderForGoal dynamic fast-model selection", () => {
       provider: "agy-cli",
       model: "gemini-helium",
       cliModel: "gemini-helium",
-      effort: "low",
+      effort: "medium",
       fallbackConfig: {
         provider: "agy-cli",
         model: "gemini-4-neon",

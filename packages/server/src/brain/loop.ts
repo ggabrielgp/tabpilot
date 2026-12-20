@@ -120,8 +120,8 @@ function pageFingerprint(snapshot: Record<string, unknown> | undefined): string 
 }
 
 const MAX_PROMPT_ELEMENTS = 120;
-const MAX_PROMPT_TEXT_CHARS = 2000;
-const MAX_FENCED_SNAPSHOT_CHARS = 4000;
+const MAX_PROMPT_TEXT_CHARS = 1600;
+const MAX_FENCED_SNAPSHOT_CHARS = 8000;
 const DIFF_SIZE_RATIO_THRESHOLD = 0.85;
 
 function formatSnapshotElement(el: SnapshotElement): string {
@@ -140,17 +140,17 @@ function formatSnapshotBody(snapshot: Record<string, unknown>): string {
   if (typeof snapshot.url === "string") lines.push(`URL: ${snapshot.url}`);
   if (typeof snapshot.title === "string" && snapshot.title.trim()) lines.push(`Title: ${snapshot.title.trim()}`);
 
+  if (typeof snapshot.text === "string" && snapshot.text.trim()) {
+    lines.push("Text:");
+    lines.push(snapshot.text.trim().slice(0, MAX_PROMPT_TEXT_CHARS));
+  }
+
   const elements = getSnapshotElements(snapshot);
   if (elements.length > 0) {
     lines.push("Elements:");
     for (const el of elements.slice(0, MAX_PROMPT_ELEMENTS)) {
       lines.push(`  ${formatSnapshotElement(el)}`);
     }
-  }
-
-  if (typeof snapshot.text === "string" && snapshot.text.trim()) {
-    lines.push("Text:");
-    lines.push(snapshot.text.trim().slice(0, MAX_PROMPT_TEXT_CHARS));
   }
 
   return lines.join("\n");

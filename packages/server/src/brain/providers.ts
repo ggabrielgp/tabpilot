@@ -321,7 +321,7 @@ export async function resolveBrainProviderForGoal(
   }
 
   const baseConfig = resolveBrainProvider(options);
-  const fastEffort = normalizeCliEffort(options?.effort) ?? "low";
+  const explicitFastEffort = normalizeCliEffort(options?.effort);
   const inheritedConfig =
     options?.effort !== undefined
       ? resolveBrainProvider({ ...options, model: undefined, effort: undefined })
@@ -346,7 +346,7 @@ export async function resolveBrainProviderForGoal(
       ...baseConfig,
       model: fastSlug,
       cliModel: fastSlug,
-      effort: fastEffort,
+      effort: explicitFastEffort ?? "medium",
     };
     if (!isSameCliTarget(fastConfig, inheritedConfig) || fastConfig.effort !== inheritedConfig.effort) {
       return { ...fastConfig, fallbackConfig: inheritedConfig };
@@ -359,7 +359,7 @@ export async function resolveBrainProviderForGoal(
       ...baseConfig,
       model: "haiku",
       cliModel: "haiku",
-      effort: fastEffort,
+      effort: explicitFastEffort ?? "low",
     };
     if (!isSameCliTarget(fastConfig, inheritedConfig) || fastConfig.effort !== inheritedConfig.effort) {
       return { ...fastConfig, fallbackConfig: inheritedConfig };
